@@ -1,0 +1,355 @@
+import { extractNoteSnippet, extractNoteTitle, extractTags } from './tags';
+import type { Note } from './types';
+
+// Minimal TypeScript definitions for the File System Access API
+interface FSPermissionDescriptor {
+  mode?: 'read' | 'readwrite';
+}
+
+interface FSHandle {
+  readonly kind: 'file' | 'directory';
+  readonly name: string;
+}
+
+interface FSFileWritable {
+  write(data: string | Blob | BufferSource): Promise<void>;
+  close(): Promise<void>;
+}
+
+interface FSFileHandle extends FSHandle {
+  readonly kind: 'file';
+  getFile(): Promise<File>;
+  createWritable(): Promise<FSFileWritable>;
+}
+
+export interface FSDirectoryHandle extends FSHandle {
+  readonly kind: 'directory';
+  values(): AsyncIterableIterator<FSHandle>;
+  getDirectoryHandle(name: string, options?: { create?: boolean }): Promise<FSDirectoryHandle>;
+  getFileHandle(name: string, options?: { create?: boolean }): Promise<FSFileHandle>;
+  removeEntry(name: string, options?: { recursive?: boolean }): Promise<void>;
+  queryPermission?(desc?: FSPermissionDescriptor): Promise<'granted' | 'denied' | 'prompt'>;
+  requestPermission?(desc?: FSPermissionDescriptor): Promise<'granted' | 'denied' | 'prompt'>;
+}
+
+declare global {
+  interface Window {
+    showDirectoryPicker?: (options?: {
+      id?: string;
+      mode?: 'read' | 'readwrite';
+    }) => Promise<FSDirectoryHandle>;
+  }
+}
+
+const IGNORED_DIRS = new Set([
+  '.git',
+  '.obsidian',
+  '.trash',
+  '.vscode',
+  'node_modules',
+  '.netlify',
+]);
+
+function isMarkdownFile(name: string): boolean {
+  return /\.(md|markdown)$/i.test(name);
+}
+
+export interface LocalFolderSession {
+  folderName: string;
+  writable: boolean;
+  rootHandle: FSDirectoryHandle | null;
+  fileHandles: Map<string, { fileHandle: FSFileHandle; parentDir: FSDirectoryHandle }>;
+  fallbackFiles: Map<string, File>;
+  blobUrls: Map<string, string>;
+}
+
+let activeSession: LocalFolderSession | null = null;
+
+export function supportsDirectoryPicker(): boolean {
+  return typeof window.showDirectoryPicker === 'function';
+}
+
+export function getLocalSession(): LocalFolderSession | null {
+  return activeSession;
+}
+
+export function closeLocalSession(): void {
+  if (activeSession) {
+    for (const url of activeSession.blobUrls.values()) {
+      URL.revokeObjectURL(url);
+    }
+    activeSession = null;
+  }
+}
+
+function buildLocalNote(
+  pathDisplay: string,
+  name: string,
+  lastModifiedMs: number,
+  content: string,
+): Note {
+  const pathLower = pathDisplay.toLowerCase();
+  const title = extractNoteTitle(content, name);
+  const snippet = extractNoteSnippet(content, title);
+  const tags = extractTags(content);
+  return {
+    id: `local:${pathLower}`,
+    pathLower,
+    pathDisplay,
+    name,
+    rev: String(lastModifiedMs),
+    serverModified: new Date(lastModifiedMs).toISOString(),
+    content,
+    title,
+    snippet,
+    tags,
+  };
+}
+
+async function scanDirectoryHandle(
+  dirHandle: FSDirectoryHandle,
+  prefix: string,
+  notes: Note[],
+  fileHandles: Map<string, { fileHandle: FSFileHandle; parentDir: FSDirectoryHandle }>,
+): Promise<void> {
+  for await (const entry of dirHandle.values()) {
+    if (entry.kind === 'directory') {
+      if (entry.name.startsWith('.') || IGNORED_DIRS.has(entry.name)) continue;
+      await scanDirectoryHandle(
+        entry as FSDirectoryHandle,
+        `${prefix}/${entry.name}`,
+        notes,
+        fileHandles,
+      );
+    } else if (entry.kind === 'file' && isMarkdownFile(entry.name)) {
+      const fh = entry as FSFileHandle;
+      const file = await fh.getFile();
+      const content = await file.text();
+      const pathDisplay = `${prefix}/${entry.name}`;
+      const note = buildLocalNote(pathDisplay, entry.name, file.lastModified, content);
+      notes.push(note);
+      fileHandles.set(note.pathLower, { fileHandle: fh, parentDir: dirHandle });
+    }
+  }
+}
+
+/**
+ * Open a local folder using the native File System Access API (Chrome/Edge/Arc/Brave).
+ */
+export async function openLocalFolderPicker(): Promise<{
+  session: LocalFolderSession;
+  notes: Note[];
+}> {
+  if (!window.showDirectoryPicker) {
+    throw new Error('Your browser does not support direct folder access.');
+  }
+
+  const rootHandle = await window.showDirectoryPicker({
+    id: 'dropbox-bear-local',
+    mode: 'readwrite',
+  });
+
+  let writable = true;
+  if (rootHandle.queryPermission) {
+    const perm = await rootHandle.queryPermission({ mode: 'readwrite' });
+    if (perm !== 'granted' && rootHandle.requestPermission) {
+      const req = await rootHandle.requestPermission({ mode: 'readwrite' });
+      writable = req === 'granted';
+    }
+  }
+
+  closeLocalSession();
+  const fileHandles = new Map<string, { fileHandle: FSFileHandle; parentDir: FSDirectoryHandle }>();
+  const notes: Note[] = [];
+  await scanDirectoryHandle(rootHandle, `/${rootHandle.name}`, notes, fileHandles);
+
+  activeSession = {
+    folderName: rootHandle.name,
+    writable,
+    rootHandle,
+    fileHandles,
+    fallbackFiles: new Map(),
+    blobUrls: new Map(),
+  };
+
+  return { session: activeSession, notes };
+}
+
+/**
+ * Fallback for browsers without showDirectoryPicker (Safari/Firefox):
+ * reads all .md files and assets from a <input type="file" webkitdirectory> FileList.
+ */
+export async function openLocalFolderFromFileList(files: FileList): Promise<{
+  session: LocalFolderSession;
+  notes: Note[];
+}> {
+  closeLocalSession();
+  const fallbackFiles = new Map<string, File>();
+  const notes: Note[] = [];
+  let folderName = 'Local Folder';
+
+  for (const file of Array.from(files)) {
+    const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+    const segments = rel.split('/').filter(Boolean);
+    if (segments.length > 1 && folderName === 'Local Folder') {
+      folderName = segments[0];
+    }
+    // Skip hidden/ignored folders
+    if (segments.slice(0, -1).some((s) => s.startsWith('.') || IGNORED_DIRS.has(s))) {
+      continue;
+    }
+
+    const pathDisplay = '/' + segments.join('/');
+    fallbackFiles.set(pathDisplay.toLowerCase(), file);
+
+    if (isMarkdownFile(file.name)) {
+      const content = await file.text();
+      notes.push(buildLocalNote(pathDisplay, file.name, file.lastModified, content));
+    }
+  }
+
+  activeSession = {
+    folderName,
+    writable: false,
+    rootHandle: null,
+    fileHandles: new Map(),
+    fallbackFiles,
+    blobUrls: new Map(),
+  };
+
+  return { session: activeSession, notes };
+}
+
+export async function rescanLocalFolder(): Promise<Note[]> {
+  if (!activeSession?.rootHandle) {
+    throw new Error('Refresh is only available for folders opened with direct folder access.');
+  }
+  const fileHandles = new Map<string, { fileHandle: FSFileHandle; parentDir: FSDirectoryHandle }>();
+  const notes: Note[] = [];
+  await scanDirectoryHandle(
+    activeSession.rootHandle,
+    `/${activeSession.folderName}`,
+    notes,
+    fileHandles,
+  );
+  activeSession.fileHandles = fileHandles;
+  return notes;
+}
+
+export async function saveLocalNote(note: Note): Promise<Note> {
+  if (!activeSession) throw new Error('No local folder is open.');
+  if (!activeSession.writable || !activeSession.rootHandle) {
+    throw new Error('This folder is read-only in this browser.');
+  }
+
+  const entry = activeSession.fileHandles.get(note.pathLower);
+  if (!entry) {
+    throw new Error(`File handle not found for ${note.pathDisplay}`);
+  }
+
+  const writable = await entry.fileHandle.createWritable();
+  await writable.write(note.content);
+  await writable.close();
+
+  const file = await entry.fileHandle.getFile();
+  return buildLocalNote(note.pathDisplay, note.name, file.lastModified, note.content);
+}
+
+export async function createLocalNote(safeFilename: string, initialContent: string): Promise<Note> {
+  if (!activeSession) throw new Error('No local folder is open.');
+  if (!activeSession.writable || !activeSession.rootHandle) {
+    throw new Error('Creating files requires a browser with File System Access support (Chrome, Edge, Arc, Brave).');
+  }
+
+  const fh = await activeSession.rootHandle.getFileHandle(safeFilename, { create: true });
+  const writable = await fh.createWritable();
+  await writable.write(initialContent);
+  await writable.close();
+
+  const file = await fh.getFile();
+  const pathDisplay = `/${activeSession.folderName}/${safeFilename}`;
+  const note = buildLocalNote(pathDisplay, safeFilename, file.lastModified, initialContent);
+  activeSession.fileHandles.set(note.pathLower, {
+    fileHandle: fh,
+    parentDir: activeSession.rootHandle,
+  });
+  return note;
+}
+
+export async function deleteLocalNote(note: Note): Promise<void> {
+  if (!activeSession) throw new Error('No local folder is open.');
+  if (!activeSession.writable) {
+    throw new Error('Deleting files is not supported in read-only mode.');
+  }
+  const entry = activeSession.fileHandles.get(note.pathLower);
+  if (!entry) return;
+  await entry.parentDir.removeEntry(note.name);
+  activeSession.fileHandles.delete(note.pathLower);
+}
+
+/**
+ * Resolve a relative image path (e.g. "assets/photo.png") inside the currently open local folder.
+ */
+export async function resolveLocalImageUrl(
+  rawSrc: string,
+  currentNotePathDisplay: string,
+): Promise<string | null> {
+  const trimmed = rawSrc.trim();
+  if (!trimmed) return null;
+  if (/^(https?:|data:image\/)/i.test(trimmed)) return trimmed;
+  if (!activeSession) return null;
+
+  // Normalize path relative to current note's directory
+  let fullPath: string;
+  if (trimmed.startsWith('/')) {
+    fullPath = `/${activeSession.folderName}${trimmed}`;
+  } else {
+    const dir = currentNotePathDisplay.replace(/\/[^/]+$/, '');
+    const combined = `${dir}/${trimmed.replace(/^\.\//, '')}`;
+    const parts: string[] = [];
+    for (const seg of combined.split('/')) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') parts.pop();
+      else parts.push(seg);
+    }
+    fullPath = '/' + parts.join('/');
+  }
+
+  const key = fullPath.toLowerCase();
+  const cachedUrl = activeSession.blobUrls.get(key);
+  if (cachedUrl) return cachedUrl;
+
+  // Fallback FileList mode
+  const fallbackFile = activeSession.fallbackFiles.get(key);
+  if (fallbackFile) {
+    const url = URL.createObjectURL(fallbackFile);
+    activeSession.blobUrls.set(key, url);
+    return url;
+  }
+
+  // FileSystemDirectoryHandle mode: walk path segments relative to rootHandle
+  if (activeSession.rootHandle) {
+    const prefix = `/${activeSession.folderName}/`;
+    const rel = fullPath.toLowerCase().startsWith(prefix.toLowerCase())
+      ? fullPath.slice(prefix.length)
+      : fullPath.replace(/^\/+/, '');
+    const segments = rel.split('/').filter(Boolean);
+    if (segments.length === 0) return null;
+
+    try {
+      let dir = activeSession.rootHandle;
+      for (let i = 0; i < segments.length - 1; i++) {
+        dir = await dir.getDirectoryHandle(decodeURIComponent(segments[i]));
+      }
+      const fh = await dir.getFileHandle(decodeURIComponent(segments[segments.length - 1]));
+      const file = await fh.getFile();
+      const url = URL.createObjectURL(file);
+      activeSession.blobUrls.set(key, url);
+      return url;
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
