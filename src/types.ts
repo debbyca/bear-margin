@@ -53,7 +53,10 @@ export type ThemeId =
   | 'tokyo-night'
   | 'gruvbox-dark'
   | 'rose-pine'
-  | 'rose-pine-dawn';
+  | 'rose-pine-dawn'
+  | 'catppuccin-mocha'
+  | 'catppuccin-latte'
+  | 'panic-mode';
 
 export type FontId =
   | 'system'
