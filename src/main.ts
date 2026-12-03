@@ -80,6 +80,7 @@ import type {
 const FOLDER_STORAGE_KEY = 'dropbox_bear_folder';
 const EXPANDED_TAGS_KEY = 'dropbox_bear_expanded_tags';
 const EDITOR_MODE_KEY = 'dropbox_bear_editor_mode';
+const SORT_ORDER_KEY = 'dropbox_bear_sort_order';
 const HIDE_SIDEBAR_KEY = 'dropbox_bear_hide_sidebar';
 const HIDE_LIST_KEY = 'dropbox_bear_hide_list';
 
@@ -141,6 +142,19 @@ function getInitialEditorMode(): EditorMode {
   return 'live';
 }
 
+function getInitialSortOrder(): SortOrder {
+  const saved = localStorage.getItem(SORT_ORDER_KEY);
+  if (
+    saved === 'modified-desc' ||
+    saved === 'modified-asc' ||
+    saved === 'title-asc' ||
+    saved === 'title-desc'
+  ) {
+    return saved;
+  }
+  return 'modified-desc';
+}
+
 const state: AppState = {
   mode: 'auth',
   authError: null,
@@ -150,7 +164,7 @@ const state: AppState = {
   notes: [],
   filter: { kind: 'all' },
   searchQuery: '',
-  sortOrder: 'modified-desc',
+  sortOrder: getInitialSortOrder(),
   selectedNotePath: null,
   editorMode: getInitialEditorMode(),
   saveState: 'saved',
@@ -226,10 +240,17 @@ function getFilteredNotes(): Note[] {
   });
 
   return filtered.sort((a, b) => {
-    if (state.sortOrder === 'title-asc') {
-      return a.title.localeCompare(b.title);
+    switch (state.sortOrder) {
+      case 'modified-asc':
+        return new Date(a.serverModified).getTime() - new Date(b.serverModified).getTime();
+      case 'title-asc':
+        return a.title.localeCompare(b.title);
+      case 'title-desc':
+        return b.title.localeCompare(a.title);
+      case 'modified-desc':
+      default:
+        return new Date(b.serverModified).getTime() - new Date(a.serverModified).getTime();
     }
-    return new Date(b.serverModified).getTime() - new Date(a.serverModified).getTime();
   });
 }
 
@@ -1521,9 +1542,12 @@ function renderWorkspace(): void {
             <button type="button" class="icon-btn mobile-back-btn" id="mobile-to-sidebar" aria-label="Show tags">&lsaquo; Tags</button>
             <h2 class="list-heading">${escapeHtml(getFilterHeading())}</h2>
             <div class="list-header-actions">
-              <button type="button" id="sort-toggle-btn" class="icon-btn" title="Toggle sort order">
-                ${state.sortOrder === 'modified-desc' ? 'Recent' : 'A–Z'}
-              </button>
+              <select id="sort-select" class="sort-select" aria-label="Sort notes" title="Sort notes">
+                <option value="modified-desc" ${state.sortOrder === 'modified-desc' ? 'selected' : ''}>Newest</option>
+                <option value="modified-asc" ${state.sortOrder === 'modified-asc' ? 'selected' : ''}>Oldest</option>
+                <option value="title-asc" ${state.sortOrder === 'title-asc' ? 'selected' : ''}>A &rarr; Z</option>
+                <option value="title-desc" ${state.sortOrder === 'title-desc' ? 'selected' : ''}>Z &rarr; A</option>
+              </select>
               <button type="button" id="new-note-btn" class="btn-primary" style="padding: 5px 10px; font-size: 12.5px;" title="New Note (Cmd/Ctrl+N)">+ New</button>
             </div>
           </div>
@@ -1656,9 +1680,15 @@ function renderWorkspace(): void {
     state.syncMessage = null;
     renderSyncBanner();
   });
-  document.getElementById('sort-toggle-btn')?.addEventListener('click', () => {
-    state.sortOrder = state.sortOrder === 'modified-desc' ? 'title-asc' : 'modified-desc';
-    renderApp();
+  const sortSelect = document.getElementById('sort-select') as HTMLSelectElement | null;
+  sortSelect?.addEventListener('change', () => {
+    state.sortOrder = sortSelect.value as SortOrder;
+    try {
+      localStorage.setItem(SORT_ORDER_KEY, state.sortOrder);
+    } catch {
+      // ignore
+    }
+    renderNoteListOnly();
   });
 
   const searchInput = document.getElementById('search-input') as HTMLInputElement | null;
