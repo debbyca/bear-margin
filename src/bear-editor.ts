@@ -1,6 +1,12 @@
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import { markdown } from '@codemirror/lang-markdown';
-import { HighlightStyle, syntaxHighlighting, syntaxTree } from '@codemirror/language';
+import {
+  foldGutter,
+  foldKeymap,
+  HighlightStyle,
+  syntaxHighlighting,
+  syntaxTree,
+} from '@codemirror/language';
 import { Compartment, EditorState, StateEffect, StateField, type Range } from '@codemirror/state';
 import {
   Decoration,
@@ -848,7 +854,11 @@ export class BearEditor {
         selection: { anchor: initialAnchor },
         extensions: [
           history(),
-          keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap]),
+          foldGutter({
+            openText: '▾',
+            closedText: '▸',
+          }),
+          keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap, ...foldKeymap]),
           markdown({ extensions: GFM }),
           syntaxHighlighting(rawHighlightStyle),
           EditorView.lineWrapping,
