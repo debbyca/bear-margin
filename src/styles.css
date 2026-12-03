@@ -689,13 +689,35 @@ body {
   border-left-color: var(--accent);
 }
 
+.note-card-title-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
 .note-card-title {
+  flex: 1;
+  min-width: 0;
   font-weight: 600;
   font-size: 13.5px;
   color: var(--text-primary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.note-card-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+.icon-btn.starred-active {
+  color: light-dark(#d97706, #fbbf24);
+  background: light-dark(rgba(217, 119, 6, 0.12), rgba(251, 191, 36, 0.16));
 }
 
 .note-card-snippet {

@@ -83,6 +83,8 @@ const EDITOR_MODE_KEY = 'dropbox_bear_editor_mode';
 const SORT_ORDER_KEY = 'dropbox_bear_sort_order';
 const HIDE_SIDEBAR_KEY = 'dropbox_bear_hide_sidebar';
 const HIDE_LIST_KEY = 'dropbox_bear_hide_list';
+const PINNED_NOTES_KEY = 'dropbox_bear_pinned_notes';
+const STARRED_NOTES_KEY = 'dropbox_bear_starred_notes';
 
 marked.setOptions({
   gfm: true,
@@ -105,27 +107,37 @@ interface AppState {
   syncMessage: string | null;
   syncing: boolean;
   expandedTags: Set<string>;
+  pinnedNotes: Set<string>;
+  starredNotes: Set<string>;
   mobilePane: 'sidebar' | 'list' | 'editor';
   hideSidebar: boolean;
   hideList: boolean;
 }
 
-function loadExpandedTags(): Set<string> {
+function loadStringSet(key: string, fallback: string[] = []): Set<string> {
   try {
-    const raw = localStorage.getItem(EXPANDED_TAGS_KEY);
+    const raw = localStorage.getItem(key);
     if (raw) return new Set(JSON.parse(raw) as string[]);
   } catch {
     // ignore
   }
-  return new Set(['work', 'journal', 'reading']);
+  return new Set(fallback);
 }
 
-function saveExpandedTags(set: Set<string>): void {
+function saveStringSet(key: string, set: Set<string>): void {
   try {
-    localStorage.setItem(EXPANDED_TAGS_KEY, JSON.stringify(Array.from(set)));
+    localStorage.setItem(key, JSON.stringify(Array.from(set)));
   } catch {
     // ignore
   }
+}
+
+function loadExpandedTags(): Set<string> {
+  return loadStringSet(EXPANDED_TAGS_KEY, ['work', 'journal', 'reading']);
+}
+
+function saveExpandedTags(set: Set<string>): void {
+  saveStringSet(EXPANDED_TAGS_KEY, set);
 }
 
 function getDefaultFolder(): string {
@@ -171,6 +183,8 @@ const state: AppState = {
   syncMessage: null,
   syncing: false,
   expandedTags: loadExpandedTags(),
+  pinnedNotes: loadStringSet(PINNED_NOTES_KEY),
+  starredNotes: loadStringSet(STARRED_NOTES_KEY),
   mobilePane: 'list',
   hideSidebar: localStorage.getItem(HIDE_SIDEBAR_KEY) === 'true',
   hideList: localStorage.getItem(HIDE_LIST_KEY) === 'true',
@@ -228,6 +242,7 @@ function getSelectedNote(): Note | null {
 function getFilteredNotes(): Note[] {
   const q = state.searchQuery.trim().toLowerCase();
   const filtered = state.notes.filter((note) => {
+    if (state.filter.kind === 'starred' && !state.starredNotes.has(note.pathLower)) return false;
     if (state.filter.kind === 'todo' && !hasOpenTodo(note.content)) return false;
     if (state.filter.kind === 'untagged' && note.tags.length > 0) return false;
     if (state.filter.kind === 'tag' && !noteMatchesTag(note, state.filter.tag)) return false;
@@ -240,6 +255,10 @@ function getFilteredNotes(): Note[] {
   });
 
   return filtered.sort((a, b) => {
+    const aPinned = state.pinnedNotes.has(a.pathLower) ? 1 : 0;
+    const bPinned = state.pinnedNotes.has(b.pathLower) ? 1 : 0;
+    if (aPinned !== bPinned) return bPinned - aPinned;
+
     switch (state.sortOrder) {
       case 'modified-asc':
         return new Date(a.serverModified).getTime() - new Date(b.serverModified).getTime();
@@ -1054,15 +1073,33 @@ function renderNoteCardsHtml(notes: Note[]): string {
   return notes
     .map((note) => {
       const isActive = note.pathLower === state.selectedNotePath;
+      const isPinned = state.pinnedNotes.has(note.pathLower);
+      const isStarred = state.starredNotes.has(note.pathLower);
       const tagBadges = note.tags
         .slice(0, 2)
         .map((t) => `<span class="note-card-tag">#${escapeHtml(t)}</span>`)
         .join('');
       const extraCount = note.tags.length > 2 ? `<span>+${note.tags.length - 2}</span>` : '';
 
+      const statusIcons =
+        isPinned || isStarred
+          ? `<span class="note-card-badges">${
+              isPinned
+                ? '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-label="Pinned"><path d="M16 3l5 5-4 4 1 6-5-5-6 6-1-1 6-6-5-5 6 1 4-4z"/></svg>'
+                : ''
+            }${
+              isStarred
+                ? '<svg width="12" height="12" viewBox="0 0 24 24" fill="#eab308" aria-label="Starred"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>'
+                : ''
+            }</span>`
+          : '';
+
       return `
         <button type="button" class="note-card ${isActive ? 'active' : ''}" data-note-path="${escapeHtml(note.pathLower)}">
-          <div class="note-card-title">${escapeHtml(note.title)}</div>
+          <div class="note-card-title-row">
+            <div class="note-card-title">${escapeHtml(note.title)}</div>
+            ${statusIcons}
+          </div>
           ${note.snippet ? `<div class="note-card-snippet">${escapeHtml(note.snippet)}</div>` : ''}
           <div class="note-card-meta">
             <span>${formatRelativeDate(note.serverModified)}</span>
@@ -1077,6 +1114,7 @@ function renderNoteCardsHtml(notes: Note[]): string {
 
 function getFilterHeading(): string {
   if (state.filter.kind === 'all') return 'All Notes';
+  if (state.filter.kind === 'starred') return 'Starred';
   if (state.filter.kind === 'todo') return 'Todo';
   if (state.filter.kind === 'untagged') return 'Untagged';
   return `#${state.filter.tag}`;
@@ -1300,9 +1338,15 @@ function renderSidebarOnly(): void {
   wireSidebarTagClicks();
 
   const allCount = document.getElementById('count-all');
+  const starredCount = document.getElementById('count-starred');
   const todoCount = document.getElementById('count-todo');
   const untaggedCount = document.getElementById('count-untagged');
   if (allCount) allCount.textContent = String(state.notes.length);
+  if (starredCount) {
+    starredCount.textContent = String(
+      state.notes.filter((n) => state.starredNotes.has(n.pathLower)).length,
+    );
+  }
   if (todoCount) {
     todoCount.textContent = String(state.notes.filter((n) => hasOpenTodo(n.content)).length);
   }
@@ -1475,10 +1519,13 @@ function renderWorkspace(): void {
   }
 
   const tagTree = buildTagTree(state.notes);
+  const starredCount = state.notes.filter((n) => state.starredNotes.has(n.pathLower)).length;
   const todoCount = state.notes.filter((n) => hasOpenTodo(n.content)).length;
   const untaggedCount = state.notes.filter((n) => n.tags.length === 0).length;
   const filteredNotes = getFilteredNotes();
   const activeNote = getSelectedNote();
+  const activePinned = activeNote ? state.pinnedNotes.has(activeNote.pathLower) : false;
+  const activeStarred = activeNote ? state.starredNotes.has(activeNote.pathLower) : false;
 
   appRoot.innerHTML = `
     <div class="workspace" data-mobile-pane="${state.mobilePane}" data-hide-sidebar="${state.hideSidebar}" data-hide-list="${state.hideList}">
@@ -1505,6 +1552,10 @@ function renderWorkspace(): void {
           <button type="button" class="nav-item ${state.filter.kind === 'all' ? 'active' : ''}" id="filter-all-btn">
             <span class="nav-item-label">All Notes</span>
             <span class="nav-item-count" id="count-all">${state.notes.length}</span>
+          </button>
+          <button type="button" class="nav-item ${state.filter.kind === 'starred' ? 'active' : ''}" id="filter-starred-btn">
+            <span class="nav-item-label">Starred</span>
+            <span class="nav-item-count" id="count-starred">${starredCount}</span>
           </button>
           <button type="button" class="nav-item ${state.filter.kind === 'todo' ? 'active' : ''}" id="filter-todo-btn">
             <span class="nav-item-label">Todo</span>
@@ -1611,6 +1662,26 @@ function renderWorkspace(): void {
                 <button type="button" data-editor-mode="preview" class="${state.editorMode === 'preview' ? 'active' : ''}">Read</button>
               </div>
               <button type="button" id="save-now-btn" class="btn-secondary" style="padding: 5px 10px; font-size: 12px;" title="Save (Cmd/Ctrl+S)">Save</button>
+              <button
+                type="button"
+                id="pin-note-btn"
+                class="icon-btn ${activePinned ? 'active' : ''}"
+                title="${activePinned ? 'Unpin note' : 'Pin note to top'}"
+                aria-label="${activePinned ? 'Unpin note' : 'Pin note'}"
+                aria-pressed="${activePinned}"
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="${activePinned ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3l5 5-4 4 1 6-5-5-6 6-1-1 6-6-5-5 6 1 4-4z"/></svg>
+              </button>
+              <button
+                type="button"
+                id="star-note-btn"
+                class="icon-btn ${activeStarred ? 'starred-active' : ''}"
+                title="${activeStarred ? 'Remove star' : 'Star note'}"
+                aria-label="${activeStarred ? 'Remove star' : 'Star note'}"
+                aria-pressed="${activeStarred}"
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="${activeStarred ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+              </button>
               <button type="button" id="delete-note-btn" class="icon-btn" title="Delete note" aria-label="Delete note">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>
               </button>
@@ -1655,6 +1726,15 @@ function renderWorkspace(): void {
   document.getElementById('filter-all-btn')?.addEventListener('click', () => {
     state.filter = { kind: 'all' };
     state.mobilePane = 'list';
+    renderApp();
+  });
+  document.getElementById('filter-starred-btn')?.addEventListener('click', () => {
+    state.filter = { kind: 'starred' };
+    state.mobilePane = 'list';
+    const filtered = getFilteredNotes();
+    if (!filtered.some((n) => n.pathLower === state.selectedNotePath)) {
+      state.selectedNotePath = filtered[0]?.pathLower ?? null;
+    }
     renderApp();
   });
   document.getElementById('filter-todo-btn')?.addEventListener('click', () => {
@@ -1737,6 +1817,24 @@ function renderWorkspace(): void {
     }
 
     document.getElementById('save-now-btn')?.addEventListener('click', () => void saveCurrentNote(false));
+    document.getElementById('pin-note-btn')?.addEventListener('click', () => {
+      if (state.pinnedNotes.has(activeNote.pathLower)) {
+        state.pinnedNotes.delete(activeNote.pathLower);
+      } else {
+        state.pinnedNotes.add(activeNote.pathLower);
+      }
+      saveStringSet(PINNED_NOTES_KEY, state.pinnedNotes);
+      renderWorkspace();
+    });
+    document.getElementById('star-note-btn')?.addEventListener('click', () => {
+      if (state.starredNotes.has(activeNote.pathLower)) {
+        state.starredNotes.delete(activeNote.pathLower);
+      } else {
+        state.starredNotes.add(activeNote.pathLower);
+      }
+      saveStringSet(STARRED_NOTES_KEY, state.starredNotes);
+      renderWorkspace();
+    });
     document.getElementById('delete-note-btn')?.addEventListener('click', openDeleteDialog);
 
     const editorHost = document.getElementById('bear-editor-host');
