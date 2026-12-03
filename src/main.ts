@@ -31,6 +31,22 @@ import {
   startDropboxLogin,
 } from './dropbox-auth';
 import { createEmbedElement, parseEmbedUrl } from './embeds';
+import {
+  clearDriveRuntimeCaches,
+  createDriveNote,
+  deleteDriveNote,
+  getGoogleDriveAccount,
+  listDriveSubfolders,
+  resolveDriveImageUrl,
+  saveDriveNote,
+  syncDriveFolder,
+} from './gdrive-api';
+import {
+  clearGoogleToken,
+  getGoogleClientId,
+  getStoredGoogleToken,
+  requestGoogleAccessToken,
+} from './gdrive-auth';
 import { findBacklinks, resolveNoteByWikilink } from './links';
 import {
   closeLocalSession,
@@ -85,6 +101,8 @@ const HIDE_SIDEBAR_KEY = 'dropbox_bear_hide_sidebar';
 const HIDE_LIST_KEY = 'dropbox_bear_hide_list';
 const PINNED_NOTES_KEY = 'dropbox_bear_pinned_notes';
 const STARRED_NOTES_KEY = 'dropbox_bear_starred_notes';
+const GDRIVE_FOLDER_ID_KEY = 'dropbox_bear_gdrive_folder_id';
+const GDRIVE_FOLDER_NAME_KEY = 'dropbox_bear_gdrive_folder_name';
 
 marked.setOptions({
   gfm: true,
@@ -92,10 +110,13 @@ marked.setOptions({
 });
 
 interface AppState {
-  mode: 'auth' | 'dropbox' | 'local' | 'demo';
+  mode: 'auth' | 'dropbox' | 'gdrive' | 'local' | 'demo';
+  authTab: 'dropbox' | 'gdrive';
   authError: string | null;
   account: DropboxAccount | null;
   folderPath: string;
+  gdriveFolderId: string;
+  gdriveFolderName: string;
   localWritable: boolean;
   notes: Note[];
   filter: FilterSelection;
@@ -169,9 +190,12 @@ function getInitialSortOrder(): SortOrder {
 
 const state: AppState = {
   mode: 'auth',
+  authTab: 'dropbox',
   authError: null,
   account: null,
   folderPath: getDefaultFolder(),
+  gdriveFolderId: localStorage.getItem(GDRIVE_FOLDER_ID_KEY) || 'root',
+  gdriveFolderName: localStorage.getItem(GDRIVE_FOLDER_NAME_KEY) || '/My Drive',
   localWritable: false,
   notes: [],
   filter: { kind: 'all' },
@@ -342,6 +366,49 @@ async function syncWithDropbox(forceFull = false): Promise<void> {
   }
 }
 
+async function syncWithGoogleDrive(forceFull = false): Promise<void> {
+  if (state.mode !== 'gdrive' || state.syncing) return;
+  state.syncing = true;
+  state.syncMessage = 'Syncing with Google Drive...';
+  renderSyncBanner();
+
+  try {
+    const notes = await syncDriveFolder(
+      state.gdriveFolderId,
+      state.gdriveFolderName,
+      forceFull ? [] : state.notes,
+      (loaded, total) => {
+        state.syncMessage = `Downloading Drive notes (${loaded}/${total})...`;
+        renderSyncBanner();
+      },
+    );
+    state.notes = notes;
+    if (state.selectedNotePath && !state.notes.some((n) => n.pathLower === state.selectedNotePath)) {
+      state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
+    } else if (!state.selectedNotePath && state.notes.length > 0) {
+      state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
+    }
+    state.syncMessage = null;
+  } catch (err) {
+    state.syncMessage = err instanceof Error ? err.message : String(err);
+  } finally {
+    state.syncing = false;
+    renderApp();
+  }
+}
+
+function downloadNoteAsFile(note: Note): void {
+  const blob = new Blob([note.content], { type: 'text/markdown;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = note.name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 async function refreshLocalFolder(): Promise<void> {
   if (state.mode !== 'local' || state.syncing) return;
   state.syncing = true;
@@ -446,6 +513,25 @@ async function saveCurrentNote(overwrite = false): Promise<void> {
     return;
   }
 
+  if (state.mode === 'gdrive') {
+    state.saveState = 'saving';
+    updateSaveBadge();
+    try {
+      const updated = await saveDriveNote(note);
+      const idx = state.notes.findIndex((n) => n.pathLower === note.pathLower);
+      if (idx !== -1) state.notes[idx] = updated;
+      state.saveState = 'saved';
+      updateSaveBadge();
+      renderNoteListOnly();
+    } catch (err) {
+      state.saveState = 'error';
+      state.syncMessage = err instanceof Error ? err.message : String(err);
+      updateSaveBadge();
+      renderSyncBanner();
+    }
+    return;
+  }
+
   state.saveState = 'saving';
   updateSaveBadge();
 
@@ -534,6 +620,27 @@ async function createNewNote(rawTitle: string, rawTags: string): Promise<void> {
     return;
   }
 
+  if (state.mode === 'gdrive') {
+    state.saveState = 'saving';
+    try {
+      const created = await createDriveNote(
+        state.gdriveFolderId,
+        state.gdriveFolderName,
+        safeFilename,
+        initialContent,
+      );
+      state.notes.unshift(created);
+      state.selectedNotePath = created.pathLower;
+      state.saveState = 'saved';
+      state.mobilePane = 'editor';
+      renderApp();
+    } catch (err) {
+      state.syncMessage = err instanceof Error ? err.message : String(err);
+      renderSyncBanner();
+    }
+    return;
+  }
+
   state.saveState = 'saving';
   try {
     const created = await uploadNote(targetPath, initialContent);
@@ -557,6 +664,14 @@ async function deleteSelectedNote(): Promise<void> {
     try {
       await deleteDropboxNote(note.pathLower);
       await deleteCachedNote(note.pathLower);
+    } catch (err) {
+      state.syncMessage = err instanceof Error ? err.message : String(err);
+      renderSyncBanner();
+      return;
+    }
+  } else if (state.mode === 'gdrive') {
+    try {
+      await deleteDriveNote(note.id);
     } catch (err) {
       state.syncMessage = err instanceof Error ? err.message : String(err);
       renderSyncBanner();
@@ -596,8 +711,8 @@ function openSettingsDialog(): void {
   const signOutBtn = document.getElementById('sign-out-btn') as HTMLButtonElement;
   const themeGrid = document.getElementById('theme-grid') as HTMLDivElement;
 
-  folderInput.value = state.folderPath;
-  folderInput.disabled = state.mode === 'local';
+  folderInput.value = state.mode === 'gdrive' ? state.gdriveFolderName : state.folderPath;
+  folderInput.disabled = state.mode === 'local' || state.mode === 'gdrive';
   picker.hidden = true;
   picker.innerHTML = '';
   browseBtn.hidden = state.mode === 'demo';
@@ -638,7 +753,12 @@ function openSettingsDialog(): void {
   ).join('');
 
   if (state.mode === 'dropbox' && state.account) {
-    accountInfo.textContent = `${state.account.name} (${state.account.email})`;
+    accountInfo.textContent = `Dropbox: ${state.account.name} (${state.account.email})`;
+    signOutBtn.textContent = 'Sign out';
+  } else if (state.mode === 'gdrive') {
+    accountInfo.textContent = state.account
+      ? `Google Drive: ${state.account.name} (${state.account.email})`
+      : 'Signed in with Google Drive';
     signOutBtn.textContent = 'Sign out';
   } else if (state.mode === 'local') {
     accountInfo.textContent = state.localWritable
@@ -673,7 +793,9 @@ function openDeleteDialog(): void {
   msg.textContent =
     state.mode === 'dropbox'
       ? `Delete "${note.name}" from Dropbox (${note.pathDisplay})?`
-      : state.mode === 'local'
+      : state.mode === 'gdrive'
+        ? `Move "${note.name}" to Google Drive Trash?`
+        : state.mode === 'local'
         ? state.localWritable
           ? `Permanently delete "${note.name}" from your local folder?`
           : `Remove "${note.name}" from this view (read-only mode won't delete the file on disk)?`
@@ -801,6 +923,90 @@ function wireDialogs(): void {
     }
   }
 
+  const driveNavStack: Array<{ id: string; label: string }> = [];
+
+  async function loadDriveFolderPicker(folderId: string, label: string): Promise<void> {
+    picker.hidden = false;
+    picker.innerHTML = `<div class="folder-picker-status">Loading ${escapeHtml(label)}…</div>`;
+    try {
+      const subfolders = await listDriveSubfolders(folderId);
+      picker.innerHTML = '';
+
+      const bar = document.createElement('div');
+      bar.className = 'folder-picker-bar';
+
+      if (driveNavStack.length > 0) {
+        const upBtn = document.createElement('button');
+        upBtn.type = 'button';
+        upBtn.className = 'folder-picker-action';
+        upBtn.textContent = '↑ Up';
+        upBtn.addEventListener('click', () => {
+          const prev = driveNavStack.pop()!;
+          void loadDriveFolderPicker(prev.id, prev.label);
+        });
+        bar.appendChild(upBtn);
+      }
+
+      const useBtn = document.createElement('button');
+      useBtn.type = 'button';
+      useBtn.className = 'folder-picker-action folder-picker-select';
+      useBtn.textContent = `Use ${label}`;
+      useBtn.addEventListener('click', () => {
+        state.gdriveFolderId = folderId;
+        state.gdriveFolderName = label;
+        localStorage.setItem(GDRIVE_FOLDER_ID_KEY, folderId);
+        localStorage.setItem(GDRIVE_FOLDER_NAME_KEY, label);
+        folderInput.value = label;
+        picker.hidden = true;
+      });
+      bar.appendChild(useBtn);
+      picker.appendChild(bar);
+
+      if (subfolders.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'folder-picker-status';
+        empty.textContent = 'No subfolders here.';
+        picker.appendChild(empty);
+      } else {
+        for (const f of subfolders) {
+          const nextLabel = label === '/My Drive' ? `/My Drive/${f.name}` : `${label}/${f.name}`;
+          const row = document.createElement('div');
+          row.className = 'folder-picker-row';
+
+          const openBtn = document.createElement('button');
+          openBtn.type = 'button';
+          openBtn.className = 'folder-picker-open';
+          openBtn.textContent = `📁 ${f.name}`;
+          openBtn.addEventListener('click', () => {
+            driveNavStack.push({ id: folderId, label });
+            void loadDriveFolderPicker(f.id, nextLabel);
+          });
+
+          const pickBtn = document.createElement('button');
+          pickBtn.type = 'button';
+          pickBtn.className = 'folder-picker-pick';
+          pickBtn.textContent = 'Select';
+          pickBtn.addEventListener('click', () => {
+            state.gdriveFolderId = f.id;
+            state.gdriveFolderName = nextLabel;
+            localStorage.setItem(GDRIVE_FOLDER_ID_KEY, f.id);
+            localStorage.setItem(GDRIVE_FOLDER_NAME_KEY, nextLabel);
+            folderInput.value = nextLabel;
+            picker.hidden = true;
+          });
+
+          row.appendChild(openBtn);
+          row.appendChild(pickBtn);
+          picker.appendChild(row);
+        }
+      }
+    } catch (err) {
+      picker.innerHTML = `<div class="folder-picker-status">${escapeHtml(
+        err instanceof Error ? err.message : 'Failed to list Google Drive folders',
+      )}</div>`;
+    }
+  }
+
   browseBtn.addEventListener('click', () => {
     if (state.mode === 'local') {
       settingsDialog.close();
@@ -818,6 +1024,11 @@ function wireDialogs(): void {
       }
       return;
     }
+    if (state.mode === 'gdrive') {
+      driveNavStack.length = 0;
+      void loadDriveFolderPicker('root', '/My Drive');
+      return;
+    }
     void loadFolderPicker('');
   });
 
@@ -825,6 +1036,13 @@ function wireDialogs(): void {
     e.preventDefault();
     if (state.mode === 'local') {
       settingsDialog.close();
+      return;
+    }
+    if (state.mode === 'gdrive') {
+      settingsDialog.close();
+      state.notes = [];
+      state.selectedNotePath = null;
+      await syncWithGoogleDrive(true);
       return;
     }
     const nextFolder = folderInput.value.trim() || '/Notes';
@@ -846,6 +1064,9 @@ function wireDialogs(): void {
     settingsDialog.close();
     if (state.mode === 'local') {
       closeLocalSession();
+    } else if (state.mode === 'gdrive') {
+      clearGoogleToken();
+      clearDriveRuntimeCaches();
     } else {
       clearTokens();
       await clearCache();
@@ -912,7 +1133,9 @@ function wireDialogs(): void {
 // ---------- Rendering ----------
 function renderAuthScreen(): void {
   const existingKey = getAppKey();
+  const existingGoogleId = getGoogleClientId();
   const redirectUri = getRedirectUri();
+  const originUri = window.location.origin;
 
   appRoot.innerHTML = `
     <main class="auth-screen">
@@ -922,28 +1145,57 @@ function renderAuthScreen(): void {
           <h1>Dropbox Bear</h1>
         </div>
         <p class="auth-subtitle">
-          A private, Bear-style Markdown workspace that reads and edits <code>.md</code> files directly in your Dropbox.
+          A private, Bear-style Markdown workspace for <strong>Dropbox</strong>, <strong>Google Drive</strong>, or a <strong>Local Folder</strong>.
         </p>
 
         ${state.authError ? `<div class="auth-error" role="alert">${escapeHtml(state.authError)}</div>` : ''}
 
-        <form id="auth-form" class="auth-form">
-          <div>
-            <label class="field-label" for="dropbox-app-key">Dropbox App Key</label>
-            <input
-              id="dropbox-app-key"
-              type="text"
-              placeholder="e.g. a1b2c3d4e5f6g7h"
-              value="${escapeHtml(existingKey)}"
-              autocomplete="off"
-              required
-            />
-            <p class="field-hint">
-              Uses OAuth 2.0 PKCE directly from your browser — no App Secret required.
-            </p>
-          </div>
-          <button type="submit" class="btn-primary">Sign in with Dropbox</button>
-        </form>
+        <div class="segmented" role="tablist" style="width: 100%; margin-bottom: 16px;">
+          <button type="button" data-auth-tab="dropbox" class="${state.authTab === 'dropbox' ? 'active' : ''}" style="flex: 1;">Dropbox</button>
+          <button type="button" data-auth-tab="gdrive" class="${state.authTab === 'gdrive' ? 'active' : ''}" style="flex: 1;">Google Drive</button>
+        </div>
+
+        ${
+          state.authTab === 'dropbox'
+            ? `
+          <form id="auth-form" class="auth-form">
+            <div>
+              <label class="field-label" for="dropbox-app-key">Dropbox App Key</label>
+              <input
+                id="dropbox-app-key"
+                type="text"
+                placeholder="e.g. a1b2c3d4e5f6g7h"
+                value="${escapeHtml(existingKey)}"
+                autocomplete="off"
+                required
+              />
+              <p class="field-hint">
+                Uses OAuth 2.0 PKCE directly from your browser — no App Secret required.
+              </p>
+            </div>
+            <button type="submit" class="btn-primary">Sign in with Dropbox</button>
+          </form>
+        `
+            : `
+          <form id="gdrive-auth-form" class="auth-form">
+            <div>
+              <label class="field-label" for="google-client-id">Google OAuth Client ID</label>
+              <input
+                id="google-client-id"
+                type="text"
+                placeholder="e.g. 1234567890-abc.apps.googleusercontent.com"
+                value="${escapeHtml(existingGoogleId)}"
+                autocomplete="off"
+                required
+              />
+              <p class="field-hint">
+                Uses Google Identity Services directly from your browser — no Client Secret required.
+              </p>
+            </div>
+            <button type="submit" class="btn-primary">Sign in with Google Drive</button>
+          </form>
+        `
+        }
 
         <div class="auth-divider">or</div>
 
@@ -957,32 +1209,87 @@ function renderAuthScreen(): void {
           </button>
         </div>
 
-        <details class="setup-details">
-          <summary>First-time Dropbox App setup (takes 1 minute)</summary>
-          <ol>
-            <li>Go to <a href="https://www.dropbox.com/developers/apps" target="_blank" rel="noopener noreferrer">Dropbox App Console</a> and click <strong>Create app</strong>.</li>
-            <li>Choose <strong>Scoped access</strong> &rarr; <strong>Full Dropbox</strong> (to pick any folder like <code>/Notes</code>).</li>
-            <li>Under <strong>Permissions</strong>, enable <code>files.metadata.read</code>, <code>files.content.read</code>, <code>files.content.write</code>, and <code>account_info.read</code>, then click <strong>Submit</strong>.</li>
-            <li>Under <strong>Settings &rarr; OAuth 2 &rarr; Redirect URIs</strong>, add this exact URL:
-              <div class="redirect-copy-row">
-                <code id="redirect-uri-code">${escapeHtml(redirectUri)}</code>
-                <button type="button" id="copy-redirect-btn" class="btn-secondary" style="padding: 4px 8px; font-size: 11.5px;">Copy</button>
-              </div>
-            </li>
-            <li>Copy your <strong>App key</strong> and paste it above (or set <code>VITE_DROPBOX_APP_KEY</code> in Netlify).</li>
-          </ol>
-        </details>
+        ${
+          state.authTab === 'dropbox'
+            ? `
+          <details class="setup-details">
+            <summary>First-time Dropbox App setup (takes 1 minute)</summary>
+            <ol>
+              <li>Go to <a href="https://www.dropbox.com/developers/apps" target="_blank" rel="noopener noreferrer">Dropbox App Console</a> and click <strong>Create app</strong>.</li>
+              <li>Choose <strong>Scoped access</strong> &rarr; <strong>Full Dropbox</strong> (to pick any folder like <code>/Notes</code>).</li>
+              <li>Under <strong>Permissions</strong>, enable <code>files.metadata.read</code>, <code>files.content.read</code>, <code>files.content.write</code>, and <code>account_info.read</code>, then click <strong>Submit</strong>.</li>
+              <li>Under <strong>Settings &rarr; OAuth 2 &rarr; Redirect URIs</strong>, add this exact URL:
+                <div class="redirect-copy-row">
+                  <code id="redirect-uri-code">${escapeHtml(redirectUri)}</code>
+                  <button type="button" id="copy-redirect-btn" class="btn-secondary" style="padding: 4px 8px; font-size: 11.5px;">Copy</button>
+                </div>
+              </li>
+              <li>Copy your <strong>App key</strong> and paste it above (or set <code>VITE_DROPBOX_APP_KEY</code> in Netlify).</li>
+            </ol>
+          </details>
+        `
+            : `
+          <details class="setup-details">
+            <summary>First-time Google Drive setup (takes 2 minutes)</summary>
+            <ol>
+              <li>Open <a href="https://console.cloud.google.com/apis/library/drive.googleapis.com" target="_blank" rel="noopener noreferrer">Google Cloud Console</a> and enable the <strong>Google Drive API</strong>.</li>
+              <li>Under <strong>OAuth consent screen</strong>, add your Gmail as a <strong>Test user</strong>.</li>
+              <li>Under <strong>Credentials &rarr; Create Credentials &rarr; OAuth client ID</strong>, choose <strong>Web application</strong>.</li>
+              <li>Under <strong>Authorized JavaScript origins</strong>, add this exact origin:
+                <div class="redirect-copy-row">
+                  <code id="redirect-uri-code">${escapeHtml(originUri)}</code>
+                  <button type="button" id="copy-redirect-btn" class="btn-secondary" style="padding: 4px 8px; font-size: 11.5px;">Copy</button>
+                </div>
+              </li>
+              <li>Copy your <strong>Client ID</strong> and paste it above (or set <code>VITE_GOOGLE_CLIENT_ID</code> in Netlify).</li>
+            </ol>
+          </details>
+        `
+        }
       </div>
     </main>
   `;
 
-  const authForm = document.getElementById('auth-form') as HTMLFormElement;
-  authForm.addEventListener('submit', async (e) => {
+  for (const tabBtn of appRoot.querySelectorAll<HTMLButtonElement>('[data-auth-tab]')) {
+    tabBtn.addEventListener('click', () => {
+      state.authTab = tabBtn.dataset.authTab as 'dropbox' | 'gdrive';
+      state.authError = null;
+      renderAuthScreen();
+    });
+  }
+
+  const authForm = document.getElementById('auth-form') as HTMLFormElement | null;
+  authForm?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const keyInput = document.getElementById('dropbox-app-key') as HTMLInputElement;
     try {
       state.authError = null;
       await startDropboxLogin(keyInput.value);
+    } catch (err) {
+      state.authError = err instanceof Error ? err.message : String(err);
+      renderAuthScreen();
+    }
+  });
+
+  const gdriveForm = document.getElementById('gdrive-auth-form') as HTMLFormElement | null;
+  gdriveForm?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const idInput = document.getElementById('google-client-id') as HTMLInputElement;
+    try {
+      state.authError = null;
+      await requestGoogleAccessToken(idInput.value, 'select_account');
+      state.mode = 'gdrive';
+      state.notes = [];
+      state.selectedNotePath = null;
+      renderApp();
+      getGoogleDriveAccount()
+        .then((acc) => {
+          state.account = acc;
+        })
+        .catch(() => {
+          // non-fatal
+        });
+      await syncWithGoogleDrive(true);
     } catch (err) {
       state.authError = err instanceof Error ? err.message : String(err);
       renderAuthScreen();
@@ -1015,8 +1322,9 @@ function renderAuthScreen(): void {
   });
 
   const copyBtn = document.getElementById('copy-redirect-btn') as HTMLButtonElement;
+  const copyTarget = state.authTab === 'dropbox' ? redirectUri : originUri;
   copyBtn.addEventListener('click', async () => {
-    await navigator.clipboard.writeText(redirectUri);
+    await navigator.clipboard.writeText(copyTarget);
     copyBtn.textContent = 'Copied!';
     window.setTimeout(() => {
       copyBtn.textContent = 'Copy';
@@ -1305,9 +1613,14 @@ async function updatePreview(markdown: string): Promise<void> {
     }
   }
 
-  // 4. Resolve relative Dropbox or Local image URLs
-  if ((state.mode === 'dropbox' || state.mode === 'local') && activeNote) {
-    const resolver = state.mode === 'dropbox' ? resolveDropboxImageUrl : resolveLocalImageUrl;
+  // 4. Resolve relative Dropbox, Google Drive, or Local image URLs
+  if ((state.mode === 'dropbox' || state.mode === 'gdrive' || state.mode === 'local') && activeNote) {
+    const resolver =
+      state.mode === 'dropbox'
+        ? resolveDropboxImageUrl
+        : state.mode === 'gdrive'
+          ? resolveDriveImageUrl
+          : resolveLocalImageUrl;
     for (const img of preview.querySelectorAll<HTMLImageElement>('img[src]')) {
       const rawSrc = img.getAttribute('src') ?? '';
       if (rawSrc && !/^(https?:|data:image\/)/i.test(rawSrc)) {
@@ -1538,9 +1851,11 @@ function renderWorkspace(): void {
             ${
               state.mode === 'demo'
                 ? '<span class="demo-badge">Demo</span>'
-                : state.mode === 'local'
-                  ? `<span class="demo-badge">${state.localWritable ? 'Local' : 'Local · RO'}</span>`
-                  : ''
+                : state.mode === 'gdrive'
+                  ? '<span class="demo-badge">Drive</span>'
+                  : state.mode === 'local'
+                    ? `<span class="demo-badge">${state.localWritable ? 'Local' : 'Local · RO'}</span>`
+                    : ''
             }
           </div>
           <button type="button" id="open-settings-btn" class="icon-btn" title="Settings" aria-label="Open settings">
@@ -1577,10 +1892,18 @@ function renderWorkspace(): void {
         </nav>
 
         <div class="sidebar-footer">
-          <span class="sidebar-folder-pill" title="${escapeHtml(state.folderPath)}">${escapeHtml(state.folderPath)}</span>
+          <span class="sidebar-folder-pill" title="${escapeHtml(state.mode === 'gdrive' ? state.gdriveFolderName : state.folderPath)}">${escapeHtml(state.mode === 'gdrive' ? state.gdriveFolderName : state.folderPath)}</span>
           ${
-            state.mode === 'dropbox' || (state.mode === 'local' && getLocalSession()?.rootHandle)
-              ? `<button type="button" id="sync-now-btn" class="icon-btn" title="${state.mode === 'dropbox' ? 'Sync with Dropbox' : 'Rescan local folder'}" aria-label="Refresh notes">${state.syncing ? '…' : '↻'}</button>`
+            state.mode === 'dropbox' ||
+            state.mode === 'gdrive' ||
+            (state.mode === 'local' && getLocalSession()?.rootHandle)
+              ? `<button type="button" id="sync-now-btn" class="icon-btn" title="${
+                  state.mode === 'dropbox'
+                    ? 'Sync with Dropbox'
+                    : state.mode === 'gdrive'
+                      ? 'Sync with Google Drive'
+                      : 'Rescan local folder'
+                }" aria-label="Refresh notes">${state.syncing ? '…' : '↻'}</button>`
               : ''
           }
         </div>
@@ -1661,7 +1984,9 @@ function renderWorkspace(): void {
                 <button type="button" data-editor-mode="source" class="${state.editorMode === 'source' ? 'active' : ''}">Source</button>
                 <button type="button" data-editor-mode="preview" class="${state.editorMode === 'preview' ? 'active' : ''}">Read</button>
               </div>
-              <button type="button" id="save-now-btn" class="btn-secondary" style="padding: 5px 10px; font-size: 12px;" title="Save (Cmd/Ctrl+S)">Save</button>
+              <button type="button" id="save-now-btn" class="btn-secondary" style="padding: 5px 10px; font-size: 12px;" title="${
+                state.mode === 'local' && !state.localWritable ? 'Download edited .md file' : 'Save (Cmd/Ctrl+S)'
+              }">${state.mode === 'local' && !state.localWritable ? 'Download .md' : 'Save'}</button>
               <button
                 type="button"
                 id="pin-note-btn"
@@ -1721,6 +2046,7 @@ function renderWorkspace(): void {
   document.getElementById('open-settings-btn')?.addEventListener('click', openSettingsDialog);
   document.getElementById('sync-now-btn')?.addEventListener('click', () => {
     if (state.mode === 'dropbox') void syncWithDropbox(false);
+    else if (state.mode === 'gdrive') void syncWithGoogleDrive(false);
     else if (state.mode === 'local') void refreshLocalFolder();
   });
   document.getElementById('filter-all-btn')?.addEventListener('click', () => {
@@ -1816,7 +2142,13 @@ function renderWorkspace(): void {
       });
     }
 
-    document.getElementById('save-now-btn')?.addEventListener('click', () => void saveCurrentNote(false));
+    document.getElementById('save-now-btn')?.addEventListener('click', () => {
+      if (state.mode === 'local' && !state.localWritable) {
+        downloadNoteAsFile(activeNote);
+      } else {
+        void saveCurrentNote(false);
+      }
+    });
     document.getElementById('pin-note-btn')?.addEventListener('click', () => {
       if (state.pinnedNotes.has(activeNote.pathLower)) {
         state.pinnedNotes.delete(activeNote.pathLower);
@@ -1872,9 +2204,11 @@ function renderWorkspace(): void {
         resolveImageUrl:
           state.mode === 'dropbox'
             ? (src) => resolveDropboxImageUrl(src, activeNote.pathDisplay)
-            : state.mode === 'local'
-              ? (src) => resolveLocalImageUrl(src, activeNote.pathDisplay)
-              : undefined,
+            : state.mode === 'gdrive'
+              ? (src) => resolveDriveImageUrl(src, activeNote.pathDisplay)
+              : state.mode === 'local'
+                ? (src) => resolveLocalImageUrl(src, activeNote.pathDisplay)
+                : undefined,
       });
     }
 
@@ -1941,6 +2275,7 @@ async function init(): Promise<void> {
   }
 
   const tokens = getStoredTokens();
+  const googleToken = getStoredGoogleToken();
   if (tokens) {
     state.mode = 'dropbox';
     // Hydrate from IndexedDB cache immediately and refresh derived inline tags
@@ -1961,6 +2296,17 @@ async function init(): Promise<void> {
         // Ignore non-fatal account display fetch errors
       });
     await syncWithDropbox(false);
+  } else if (googleToken && Date.now() < googleToken.expiresAt) {
+    state.mode = 'gdrive';
+    renderApp();
+    getGoogleDriveAccount()
+      .then((acc) => {
+        state.account = acc;
+      })
+      .catch(() => {
+        // Ignore non-fatal account display fetch errors
+      });
+    await syncWithGoogleDrive(true);
   } else {
     state.mode = 'auth';
     renderApp();
