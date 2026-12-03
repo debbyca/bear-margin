@@ -1,0 +1,950 @@
+import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
+import { markdown } from '@codemirror/lang-markdown';
+import { HighlightStyle, syntaxHighlighting, syntaxTree } from '@codemirror/language';
+import { Compartment, EditorState, StateEffect, StateField, type Range } from '@codemirror/state';
+import {
+  Decoration,
+  type DecorationSet,
+  EditorView,
+  keymap,
+  ViewPlugin,
+  type ViewUpdate,
+  WidgetType,
+} from '@codemirror/view';
+import { tags as lezerTags } from '@lezer/highlight';
+import { GFM } from '@lezer/markdown';
+import { createEmbedElement, extractStandaloneEmbed, type EmbedInfo } from './embeds';
+import { getCachedMermaidSvg, renderMermaidSvg } from './mermaid-render';
+import { isActiveThemeDark } from './themes';
+
+class CheckboxWidget extends WidgetType {
+  constructor(
+    readonly checked: boolean,
+    readonly pos: number,
+  ) {
+    super();
+  }
+
+  eq(other: CheckboxWidget): boolean {
+    return other.checked === this.checked && other.pos === this.pos;
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.checked = this.checked;
+    input.className = 'cm-bear-checkbox';
+    input.setAttribute('aria-label', this.checked ? 'Mark incomplete' : 'Mark complete');
+    input.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      const replacement = this.checked ? '[ ]' : '[x]';
+      view.dispatch({
+        changes: { from: this.pos, to: this.pos + 3, insert: replacement },
+      });
+    });
+    return input;
+  }
+
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+class FrontmatterWidget extends WidgetType {
+  constructor(readonly lineCount: number) {
+    super();
+  }
+
+  eq(other: FrontmatterWidget): boolean {
+    return other.lineCount === this.lineCount;
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'cm-bear-frontmatter-pill';
+    btn.textContent = `YAML Frontmatter (${this.lineCount} ${this.lineCount === 1 ? 'line' : 'lines'})`;
+    btn.title = 'Click to edit YAML frontmatter';
+    btn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      view.dispatch({ selection: { anchor: 0 } });
+      view.focus();
+    });
+    return btn;
+  }
+
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+interface CalloutMeta {
+  category: 'info' | 'tip' | 'warning' | 'danger' | 'important' | 'quote';
+  icon: string;
+  label: string;
+}
+
+const CALLOUT_MAP: Record<string, CalloutMeta> = {
+  note: { category: 'info', icon: '📝', label: 'Note' },
+  info: { category: 'info', icon: 'ℹ️', label: 'Info' },
+  todo: { category: 'info', icon: '☑️', label: 'Todo' },
+  abstract: { category: 'info', icon: '📋', label: 'Summary' },
+  summary: { category: 'info', icon: '📋', label: 'Summary' },
+  tip: { category: 'tip', icon: '💡', label: 'Tip' },
+  hint: { category: 'tip', icon: '💡', label: 'Hint' },
+  success: { category: 'tip', icon: '✅', label: 'Success' },
+  check: { category: 'tip', icon: '✅', label: 'Check' },
+  important: { category: 'important', icon: '📌', label: 'Important' },
+  example: { category: 'important', icon: '🧪', label: 'Example' },
+  warning: { category: 'warning', icon: '⚠️', label: 'Warning' },
+  caution: { category: 'warning', icon: '⚠️', label: 'Caution' },
+  attention: { category: 'warning', icon: '⚠️', label: 'Attention' },
+  question: { category: 'warning', icon: '❓', label: 'Question' },
+  danger: { category: 'danger', icon: '🚨', label: 'Danger' },
+  error: { category: 'danger', icon: '❌', label: 'Error' },
+  bug: { category: 'danger', icon: '🐛', label: 'Bug' },
+  failure: { category: 'danger', icon: '❌', label: 'Failure' },
+  quote: { category: 'quote', icon: '❝', label: 'Quote' },
+  cite: { category: 'quote', icon: '❝', label: 'Quote' },
+};
+
+export function getCalloutMeta(rawType: string): CalloutMeta {
+  const key = rawType.trim().toLowerCase();
+  return CALLOUT_MAP[key] ?? { category: 'info', icon: '📝', label: rawType.trim() };
+}
+
+class CalloutHeaderWidget extends WidgetType {
+  constructor(
+    readonly icon: string,
+    readonly title: string,
+    readonly category: CalloutMeta['category'],
+    readonly lineFrom: number,
+  ) {
+    super();
+  }
+
+  eq(other: CalloutHeaderWidget): boolean {
+    return (
+      other.icon === this.icon &&
+      other.title === this.title &&
+      other.category === this.category &&
+      other.lineFrom === this.lineFrom
+    );
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const span = document.createElement('span');
+    span.className = `cm-bear-callout-title cm-bear-callout-title-${this.category}`;
+    span.textContent = `${this.icon} ${this.title}`;
+    span.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      view.dispatch({ selection: { anchor: this.lineFrom } });
+      view.focus();
+    });
+    return span;
+  }
+
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+class HrWidget extends WidgetType {
+  toDOM(): HTMLElement {
+    const hr = document.createElement('hr');
+    hr.className = 'cm-bear-hr';
+    return hr;
+  }
+}
+
+class MermaidWidget extends WidgetType {
+  constructor(
+    readonly code: string,
+    readonly blockFrom: number,
+    readonly dark: boolean,
+  ) {
+    super();
+  }
+
+  eq(other: MermaidWidget): boolean {
+    return (
+      other.code === this.code &&
+      other.blockFrom === this.blockFrom &&
+      other.dark === this.dark
+    );
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const wrapper = document.createElement('div');
+    wrapper.className = 'mermaid-diagram';
+    wrapper.title = 'Click to edit Mermaid source';
+
+    const cached = getCachedMermaidSvg(this.code);
+    if (cached) {
+      wrapper.innerHTML = cached;
+    } else {
+      wrapper.innerHTML = '<span class="mermaid-loading">Rendering Mermaid diagram…</span>';
+      void renderMermaidSvg(this.code)
+        .then((svg) => {
+          if (wrapper.isConnected) {
+            wrapper.innerHTML = svg;
+          }
+        })
+        .catch((err) => {
+          if (wrapper.isConnected) {
+            const msg = err instanceof Error ? err.message : String(err);
+            wrapper.innerHTML = `<div class="mermaid-error">Mermaid error: ${msg.replace(/</g, '&lt;')}</div>`;
+          }
+        });
+    }
+
+    wrapper.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      // Place cursor inside the mermaid block so the user can edit it
+      const targetPos = Math.min(this.blockFrom + 10, view.state.doc.length);
+      view.dispatch({ selection: { anchor: targetPos } });
+      view.focus();
+    });
+
+    return wrapper;
+  }
+
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+const refreshMermaidEffect = StateEffect.define<void>();
+
+class ImageWidget extends WidgetType {
+  constructor(
+    readonly src: string,
+    readonly alt: string,
+    readonly blockFrom: number,
+    readonly resolveImageUrl?: (src: string) => Promise<string | null>,
+  ) {
+    super();
+  }
+
+  eq(other: ImageWidget): boolean {
+    return (
+      other.src === this.src &&
+      other.alt === this.alt &&
+      other.blockFrom === this.blockFrom
+    );
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const figure = document.createElement('figure');
+    figure.className = 'cm-bear-image-wrap';
+    figure.title = 'Click to edit image Markdown';
+
+    const img = document.createElement('img');
+    img.className = 'cm-bear-image';
+    img.alt = this.alt;
+    img.loading = 'lazy';
+
+    if (/^(https?:|data:image\/)/i.test(this.src)) {
+      img.src = this.src;
+    } else if (this.resolveImageUrl) {
+      img.alt = this.alt || 'Loading image...';
+      void this.resolveImageUrl(this.src).then((resolved) => {
+        if (resolved && img.isConnected) {
+          img.src = resolved;
+        }
+      });
+    } else {
+      img.src = this.src;
+    }
+
+    img.addEventListener('error', () => {
+      if (!figure.querySelector('.cm-bear-image-error')) {
+        const err = document.createElement('div');
+        err.className = 'cm-bear-image-error';
+        err.textContent = `Could not load image: ${this.src}`;
+        figure.appendChild(err);
+      }
+    });
+
+    figure.appendChild(img);
+    if (this.alt) {
+      const cap = document.createElement('figcaption');
+      cap.className = 'cm-bear-image-caption';
+      cap.textContent = this.alt;
+      figure.appendChild(cap);
+    }
+
+    figure.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      view.dispatch({ selection: { anchor: this.blockFrom } });
+      view.focus();
+    });
+
+    return figure;
+  }
+
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+class EmbedWidget extends WidgetType {
+  constructor(
+    readonly embed: EmbedInfo,
+    readonly lineFrom: number,
+  ) {
+    super();
+  }
+
+  eq(other: EmbedWidget): boolean {
+    return (
+      other.embed.embedUrl === this.embed.embedUrl &&
+      other.lineFrom === this.lineFrom
+    );
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const container = document.createElement('div');
+    container.className = 'cm-bear-embed-block';
+
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'cm-bear-embed-edit-btn';
+    editBtn.textContent = 'Edit URL';
+    editBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      view.dispatch({ selection: { anchor: this.lineFrom } });
+      view.focus();
+    });
+
+    container.appendChild(createEmbedElement(this.embed));
+    container.appendChild(editBtn);
+    return container;
+  }
+
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+function createBlockLiveField(
+  resolveImageUrl?: (src: string) => Promise<string | null>,
+) {
+  function buildBlockDecorations(state: EditorState): DecorationSet {
+    const decos: Range<Decoration>[] = [];
+    const dark = isActiveThemeDark();
+    const codeLineRanges: Array<[number, number]> = [];
+
+    // 0. Collapse YAML frontmatter at top of document when cursor is outside
+    const docText = state.doc.toString();
+    const fmMatch = docText.match(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/);
+    let fmEnd = 0;
+    if (fmMatch) {
+      fmEnd = fmMatch[0].length;
+      const fmReplaceEnd = fmMatch[0].replace(/\r?\n$/, '').length;
+      if (!isRangeActive(state, 0, fmReplaceEnd) && fmReplaceEnd > 0) {
+        const innerLines = Math.max(0, state.doc.lineAt(fmReplaceEnd).number - 2);
+        decos.push(
+          Decoration.replace({
+            widget: new FrontmatterWidget(innerLines),
+            block: true,
+          }).range(0, fmReplaceEnd),
+        );
+      }
+    }
+
+    syntaxTree(state).iterate({
+      enter(node) {
+        if (node.from < fmEnd) return;
+        // 1. Mermaid fenced code blocks
+        if (node.name === 'FencedCode') {
+          codeLineRanges.push([
+            state.doc.lineAt(node.from).number,
+            state.doc.lineAt(node.to).number,
+          ]);
+          const info = node.node.getChild('CodeInfo');
+          if (!info) return;
+          const lang = state.doc.sliceString(info.from, info.to).trim().toLowerCase();
+          if (lang !== 'mermaid') return;
+
+          const textNode = node.node.getChild('CodeText');
+          const code = textNode ? state.doc.sliceString(textNode.from, textNode.to).trim() : '';
+          if (!code) return;
+
+          const active = isRangeActive(state, node.from, node.to);
+          const widget = new MermaidWidget(code, node.from, dark);
+
+          if (active) {
+            decos.push(Decoration.widget({ widget, block: true, side: 1 }).range(node.to));
+          } else {
+            decos.push(Decoration.replace({ widget, block: true }).range(node.from, node.to));
+          }
+          return;
+        }
+
+        // 2. Markdown images: ![alt](url)
+        if (node.name === 'Image') {
+          const raw = state.doc.sliceString(node.from, node.to);
+          const match = raw.match(/^!\[([^\]]*)\]\(([^)\s]+)(?:\s+["'][^"']*["'])?\)$/);
+          if (!match) return;
+          const alt = match[1];
+          const src = match[2];
+          const line = state.doc.lineAt(node.from);
+          const isStandalone = line.text.trim() === raw.trim();
+          const active = isRangeActive(state, line.from, line.to);
+          const widget = new ImageWidget(src, alt, node.from, resolveImageUrl);
+
+          if (isStandalone && !active) {
+            decos.push(Decoration.replace({ widget, block: true }).range(line.from, line.to));
+          } else {
+            decos.push(Decoration.widget({ widget, block: true, side: 1 }).range(line.to));
+          }
+        }
+      },
+    });
+
+    // 3. Standalone YouTube & Spotify embed URLs (outside fenced code blocks)
+    for (let ln = 1; ln <= state.doc.lines; ln++) {
+      const inCode = codeLineRanges.some(([s, e]) => ln >= s && ln <= e);
+      if (inCode) continue;
+      const line = state.doc.line(ln);
+      if (!line.text.includes('http')) continue;
+      const embed = extractStandaloneEmbed(line.text);
+      if (!embed) continue;
+
+      const active = isRangeActive(state, line.from, line.to);
+      const widget = new EmbedWidget(embed, line.from);
+      if (active) {
+        decos.push(Decoration.widget({ widget, block: true, side: 1 }).range(line.to));
+      } else {
+        decos.push(Decoration.replace({ widget, block: true }).range(line.from, line.to));
+      }
+    }
+
+    return Decoration.set(decos, true);
+  }
+
+  return StateField.define<DecorationSet>({
+    create(state) {
+      return buildBlockDecorations(state);
+    },
+    update(value, tr) {
+      if (
+        tr.docChanged ||
+        tr.selection ||
+        tr.effects.some((e) => e.is(refreshMermaidEffect))
+      ) {
+        return buildBlockDecorations(tr.state);
+      }
+      return value;
+    },
+    provide: (f) => EditorView.decorations.from(f),
+  });
+}
+
+const HEX_COLOR_RE = /^[0-9a-fA-F]{3}([0-9a-fA-F]{3})?([0-9a-fA-F]{2})?$/;
+
+function isRangeActive(state: EditorState, from: number, to: number): boolean {
+  for (const range of state.selection.ranges) {
+    if (range.from <= to && range.to >= from) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isLineActive(state: EditorState, pos: number): boolean {
+  const line = state.doc.lineAt(pos);
+  return isRangeActive(state, line.from, line.to);
+}
+
+function sameLine(state: EditorState, from: number, to: number): boolean {
+  return state.doc.lineAt(from).number === state.doc.lineAt(to).number;
+}
+
+function buildLiveDecorations(view: EditorView): DecorationSet {
+  const { state } = view;
+  const decos: Range<Decoration>[] = [];
+  const codeRanges: Array<[number, number]> = [];
+  const headingLines = new Set<number>();
+
+  for (const { from, to } of view.visibleRanges) {
+    syntaxTree(state).iterate({
+      from,
+      to,
+      enter(node) {
+        const name = node.name;
+
+        // Track code blocks & inline code so we skip #tag styling inside them
+        if (name === 'FencedCode' || name === 'InlineCode' || name === 'CodeBlock') {
+          codeRanges.push([node.from, node.to]);
+        }
+
+        // Headings (ATXHeading1..6)
+        if (/^ATXHeading[1-6]$/.test(name)) {
+          const level = name.slice(-1);
+          const line = state.doc.lineAt(node.from);
+          headingLines.add(line.number);
+          decos.push(
+            Decoration.line({ class: `cm-bear-heading cm-bear-h${level}` }).range(line.from),
+          );
+          if (!isLineActive(state, node.from)) {
+            const mark = node.node.getChild('HeaderMark');
+            if (mark) {
+              // Hide `# ` (the hashes plus the following space if present)
+              const nextChar = state.doc.sliceString(mark.to, mark.to + 1);
+              const hideTo = nextChar === ' ' ? mark.to + 1 : mark.to;
+              if (mark.from < hideTo && sameLine(state, mark.from, hideTo)) {
+                decos.push(Decoration.replace({}).range(mark.from, hideTo));
+              }
+            }
+          }
+          return;
+        }
+
+        // Fenced code blocks
+        if (name === 'FencedCode') {
+          const startLine = state.doc.lineAt(node.from).number;
+          const endLine = state.doc.lineAt(node.to).number;
+          for (let ln = startLine; ln <= endLine; ln++) {
+            const lineObj = state.doc.line(ln);
+            decos.push(Decoration.line({ class: 'cm-bear-codeblock-line' }).range(lineObj.from));
+          }
+          return;
+        }
+
+        // Blockquotes & Callouts (> [!note] Title)
+        if (name === 'Blockquote') {
+          const startLine = state.doc.lineAt(node.from).number;
+          const endLine = state.doc.lineAt(node.to).number;
+          const firstLine = state.doc.line(startLine);
+          const calloutMatch = firstLine.text.match(/^\s*>\s*\[!([a-zA-Z0-9_-]+)\][+-]?(?:\s+(.*))?$/);
+
+          if (calloutMatch) {
+            const meta = getCalloutMeta(calloutMatch[1]);
+            const title = calloutMatch[2]?.trim() || meta.label;
+            for (let ln = startLine; ln <= endLine; ln++) {
+              const lineObj = state.doc.line(ln);
+              const classes = [
+                'cm-bear-callout',
+                `cm-bear-callout-${meta.category}`,
+                ln === startLine ? 'cm-bear-callout-first' : '',
+                ln === endLine ? 'cm-bear-callout-last' : '',
+              ]
+                .filter(Boolean)
+                .join(' ');
+              decos.push(Decoration.line({ class: classes }).range(lineObj.from));
+            }
+            if (!isLineActive(state, firstLine.from) && firstLine.from < firstLine.to) {
+              decos.push(
+                Decoration.replace({
+                  widget: new CalloutHeaderWidget(meta.icon, title, meta.category, firstLine.from),
+                }).range(firstLine.from, firstLine.to),
+              );
+            }
+          } else {
+            for (let ln = startLine; ln <= endLine; ln++) {
+              const lineObj = state.doc.line(ln);
+              decos.push(Decoration.line({ class: 'cm-bear-quote-line' }).range(lineObj.from));
+            }
+          }
+          return;
+        }
+
+        if (name === 'QuoteMark') {
+          if (!isLineActive(state, node.from)) {
+            const nextChar = state.doc.sliceString(node.to, node.to + 1);
+            const hideTo = nextChar === ' ' ? node.to + 1 : node.to;
+            if (node.from < hideTo && sameLine(state, node.from, hideTo)) {
+              decos.push(Decoration.replace({}).range(node.from, hideTo));
+            }
+          }
+          return;
+        }
+
+        // Horizontal rule
+        if (name === 'HorizontalRule') {
+          if (!isLineActive(state, node.from) && sameLine(state, node.from, node.to)) {
+            decos.push(
+              Decoration.replace({ widget: new HrWidget() }).range(node.from, node.to),
+            );
+          }
+          return;
+        }
+
+        // Task list checkboxes: [ ] or [x]
+        if (name === 'TaskMarker') {
+          const text = state.doc.sliceString(node.from, node.to);
+          const checked = text.toLowerCase() === '[x]';
+          if (sameLine(state, node.from, node.to)) {
+            decos.push(
+              Decoration.replace({
+                widget: new CheckboxWidget(checked, node.from),
+              }).range(node.from, node.to),
+            );
+            if (checked) {
+              const line = state.doc.lineAt(node.from);
+              if (node.to + 1 < line.to) {
+                decos.push(
+                  Decoration.mark({ class: 'cm-bear-task-done' }).range(node.to, line.to),
+                );
+              }
+            }
+          }
+          return;
+        }
+
+        // Strong (**bold**)
+        if (name === 'StrongEmphasis') {
+          decos.push(Decoration.mark({ class: 'cm-bear-strong' }).range(node.from, node.to));
+          if (!isRangeActive(state, node.from, node.to)) {
+            for (const mark of node.node.getChildren('EmphasisMark')) {
+              if (mark.from < mark.to && sameLine(state, mark.from, mark.to)) {
+                decos.push(Decoration.replace({}).range(mark.from, mark.to));
+              }
+            }
+          }
+          return;
+        }
+
+        // Emphasis (*italic*)
+        if (name === 'Emphasis') {
+          decos.push(Decoration.mark({ class: 'cm-bear-em' }).range(node.from, node.to));
+          if (!isRangeActive(state, node.from, node.to)) {
+            for (const mark of node.node.getChildren('EmphasisMark')) {
+              if (mark.from < mark.to && sameLine(state, mark.from, mark.to)) {
+                decos.push(Decoration.replace({}).range(mark.from, mark.to));
+              }
+            }
+          }
+          return;
+        }
+
+        // Strikethrough (~~strike~~)
+        if (name === 'Strikethrough') {
+          decos.push(Decoration.mark({ class: 'cm-bear-strike' }).range(node.from, node.to));
+          if (!isRangeActive(state, node.from, node.to)) {
+            for (const mark of node.node.getChildren('StrikethroughMark')) {
+              if (mark.from < mark.to && sameLine(state, mark.from, mark.to)) {
+                decos.push(Decoration.replace({}).range(mark.from, mark.to));
+              }
+            }
+          }
+          return;
+        }
+
+        // Inline code (`code`)
+        if (name === 'InlineCode') {
+          decos.push(Decoration.mark({ class: 'cm-bear-inline-code' }).range(node.from, node.to));
+          if (!isRangeActive(state, node.from, node.to)) {
+            for (const mark of node.node.getChildren('CodeMark')) {
+              if (mark.from < mark.to && sameLine(state, mark.from, mark.to)) {
+                decos.push(Decoration.replace({}).range(mark.from, mark.to));
+              }
+            }
+          }
+          return;
+        }
+
+        // Links ([text](url))
+        if (name === 'Link') {
+          const urlNode = node.node.getChild('URL');
+          const url = urlNode ? state.doc.sliceString(urlNode.from, urlNode.to) : '';
+          const linkMarks = node.node.getChildren('LinkMark');
+          decos.push(
+            Decoration.mark({
+              class: 'cm-bear-link',
+              attributes: url ? { 'data-href': url, title: `${url} (Cmd/Ctrl+Click to open)` } : {},
+            }).range(node.from, node.to),
+          );
+
+          if (!isRangeActive(state, node.from, node.to) && linkMarks.length >= 2 && urlNode) {
+            // Hide opening `[`
+            const openBracket = linkMarks[0];
+            if (openBracket.from < openBracket.to && sameLine(state, openBracket.from, openBracket.to)) {
+              decos.push(Decoration.replace({}).range(openBracket.from, openBracket.to));
+            }
+            // Hide `](url)` from closing `]` to end of Link node
+            const closeBracket = linkMarks[1];
+            if (closeBracket.from < node.to && sameLine(state, closeBracket.from, node.to)) {
+              decos.push(Decoration.replace({}).range(closeBracket.from, node.to));
+            }
+          }
+        }
+      },
+    });
+
+    // Decorate Bear-style inline #tags and #parent/child tags on visible lines
+    const startLine = state.doc.lineAt(from).number;
+    const endLine = state.doc.lineAt(to).number;
+    for (let ln = startLine; ln <= endLine; ln++) {
+      if (headingLines.has(ln)) continue;
+      const lineObj = state.doc.line(ln);
+      if (!lineObj.text.includes('#')) continue;
+
+      const tagRe = /(^|[\s([{"'])(#[\p{L}\p{N}_][\p{L}\p{N}_\-/]*)/gu;
+      for (const match of lineObj.text.matchAll(tagRe)) {
+        const prefixLen = match[1].length;
+        const fullTag = match[2].replace(/\/+$/, '');
+        const tagBody = fullTag.slice(1);
+        if (!tagBody || /^\d+$/.test(tagBody) || HEX_COLOR_RE.test(tagBody)) continue;
+
+        const tagFrom = lineObj.from + (match.index ?? 0) + prefixLen;
+        const tagTo = tagFrom + fullTag.length;
+
+        // Skip if inside code block or inline code
+        const inCode = codeRanges.some(([cf, ct]) => tagFrom >= cf && tagTo <= ct);
+        if (inCode) continue;
+
+        decos.push(
+          Decoration.mark({
+            class: 'cm-bear-tag',
+            attributes: { 'data-bear-tag': tagBody },
+          }).range(tagFrom, tagTo),
+        );
+      }
+
+      // Decorate [[Note Title]] and [[Note Title|Alias]] wikilinks
+      if (lineObj.text.includes('[[')) {
+        const wikiRe = /\[\[([^\]|\n]+?)(?:\|([^\]\n]+?))?\]\]/g;
+        for (const match of lineObj.text.matchAll(wikiRe)) {
+          const target = match[1].trim();
+          if (!target) continue;
+          const alias = match[2];
+          const wFrom = lineObj.from + (match.index ?? 0);
+          const wTo = wFrom + match[0].length;
+          const inCode = codeRanges.some(([cf, ct]) => wFrom >= cf && wTo <= ct);
+          if (inCode) continue;
+
+          decos.push(
+            Decoration.mark({
+              class: 'cm-bear-wikilink',
+              attributes: {
+                'data-wikilink-target': target,
+                title: `Open [[${target}]]`,
+              },
+            }).range(wFrom, wTo),
+          );
+
+          if (!isRangeActive(state, wFrom, wTo) && sameLine(state, wFrom, wTo)) {
+            if (alias !== undefined) {
+              // Hide `[[Target|` so only Alias is visible
+              const pipePos = lineObj.from + (match.index ?? 0) + 2 + match[1].length + 1;
+              decos.push(Decoration.replace({}).range(wFrom, pipePos));
+            } else {
+              // Hide opening `[[`
+              decos.push(Decoration.replace({}).range(wFrom, wFrom + 2));
+            }
+            // Hide closing `]]`
+            decos.push(Decoration.replace({}).range(wTo - 2, wTo));
+          }
+        }
+      }
+
+      // Decorate footnote definitions: [^id]: text
+      const fnDefMatch = lineObj.text.match(/^(\[\^([^\]]+)\]:)\s*/);
+      if (fnDefMatch) {
+        const inCode = codeRanges.some(([cf, ct]) => lineObj.from >= cf && lineObj.to <= ct);
+        if (!inCode) {
+          decos.push(Decoration.line({ class: 'cm-bear-fn-def' }).range(lineObj.from));
+          decos.push(
+            Decoration.mark({ class: 'cm-bear-fn-def-label' }).range(
+              lineObj.from,
+              lineObj.from + fnDefMatch[1].length,
+            ),
+          );
+        }
+      } else if (lineObj.text.includes('[^')) {
+        // Decorate inline footnote references: [^id]
+        const fnRefRe = /\[\^([^\]]+)\]/g;
+        for (const match of lineObj.text.matchAll(fnRefRe)) {
+          const fnId = match[1].trim();
+          if (!fnId) continue;
+          const rFrom = lineObj.from + (match.index ?? 0);
+          const rTo = rFrom + match[0].length;
+          const inCode = codeRanges.some(([cf, ct]) => rFrom >= cf && rTo <= ct);
+          if (inCode) continue;
+
+          decos.push(
+            Decoration.mark({
+              class: 'cm-bear-fn-ref',
+              attributes: {
+                'data-fn-ref': fnId,
+                title: `Jump to footnote [^${fnId}]`,
+              },
+            }).range(rFrom, rTo),
+          );
+
+          if (!isRangeActive(state, rFrom, rTo) && sameLine(state, rFrom, rTo)) {
+            decos.push(Decoration.replace({}).range(rFrom, rFrom + 2)); // hide `[^`
+            decos.push(Decoration.replace({}).range(rTo - 1, rTo)); // hide `]`
+          }
+        }
+      }
+    }
+  }
+
+  return Decoration.set(decos, true);
+}
+
+const livePreviewPlugin = ViewPlugin.fromClass(
+  class {
+    decorations: DecorationSet;
+    constructor(view: EditorView) {
+      this.decorations = buildLiveDecorations(view);
+    }
+    update(update: ViewUpdate) {
+      if (update.docChanged || update.selectionSet || update.viewportChanged) {
+        this.decorations = buildLiveDecorations(update.view);
+      }
+    }
+  },
+  {
+    decorations: (v) => v.decorations,
+  },
+);
+
+const rawHighlightStyle = HighlightStyle.define([
+  { tag: lezerTags.heading, fontWeight: '700', color: 'var(--text-primary)' },
+  { tag: lezerTags.strong, fontWeight: '700' },
+  { tag: lezerTags.emphasis, fontStyle: 'italic' },
+  { tag: lezerTags.strikethrough, textDecoration: 'line-through' },
+  { tag: lezerTags.link, color: 'var(--accent)', textDecoration: 'underline' },
+  { tag: lezerTags.url, color: 'var(--text-muted)' },
+  { tag: lezerTags.monospace, fontFamily: 'var(--font-mono)' },
+  { tag: lezerTags.quote, color: 'var(--text-secondary)' },
+  { tag: lezerTags.processingInstruction, color: 'var(--text-muted)' },
+]);
+
+export interface BearEditorOptions {
+  parent: HTMLElement;
+  doc: string;
+  liveMode: boolean;
+  onChange: (value: string) => void;
+  onTagClick?: (tag: string) => void;
+  onWikilinkClick?: (target: string) => void;
+  resolveImageUrl?: (src: string) => Promise<string | null>;
+}
+
+export class BearEditor {
+  private view: EditorView;
+  private modeCompartment = new Compartment();
+  private blockLiveField: ReturnType<typeof createBlockLiveField>;
+  private suppressChange = false;
+
+  constructor(options: BearEditorOptions) {
+    this.blockLiveField = createBlockLiveField(options.resolveImageUrl);
+    const modeExtension = options.liveMode
+      ? [livePreviewPlugin, this.blockLiveField, EditorView.editorAttributes.of({ class: 'cm-bear-live' })]
+      : [EditorView.editorAttributes.of({ class: 'cm-bear-source' })];
+
+    const fmMatch = options.doc.match(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/);
+    const initialAnchor = fmMatch ? fmMatch[0].length : 0;
+
+    this.view = new EditorView({
+      parent: options.parent,
+      state: EditorState.create({
+        doc: options.doc,
+        selection: { anchor: initialAnchor },
+        extensions: [
+          history(),
+          keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap]),
+          markdown({ extensions: GFM }),
+          syntaxHighlighting(rawHighlightStyle),
+          EditorView.lineWrapping,
+          this.modeCompartment.of(modeExtension),
+          EditorView.updateListener.of((update) => {
+            if (update.docChanged && !this.suppressChange) {
+              options.onChange(update.state.doc.toString());
+            }
+          }),
+          EditorView.domEventHandlers({
+            click(event, view) {
+              const target = event.target as HTMLElement | null;
+              if (!target) return false;
+
+              // Click on inline footnote reference [^id] jumps to its definition
+              const fnEl = target.closest<HTMLElement>('.cm-bear-fn-ref[data-fn-ref]');
+              if (fnEl) {
+                const fnId = fnEl.dataset.fnRef!;
+                const docText = view.state.doc.toString();
+                const escaped = fnId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const defMatch = docText.match(new RegExp(`^\\[\\^${escaped}\\]:`, 'm'));
+                if (defMatch && defMatch.index !== undefined) {
+                  event.preventDefault();
+                  view.dispatch({
+                    selection: { anchor: defMatch.index },
+                    effects: EditorView.scrollIntoView(defMatch.index, { y: 'center' }),
+                  });
+                  view.focus();
+                  return true;
+                }
+              }
+
+              // Click on [[wikilink]] opens the linked note
+              const wikiEl = target.closest<HTMLElement>('.cm-bear-wikilink[data-wikilink-target]');
+              if (wikiEl && options.onWikilinkClick) {
+                event.preventDefault();
+                options.onWikilinkClick(wikiEl.dataset.wikilinkTarget!);
+                return true;
+              }
+
+              // Cmd/Ctrl+Click on a Markdown link opens it in a new tab
+              const linkEl = target.closest<HTMLElement>('.cm-bear-link[data-href]');
+              if (linkEl && (event.metaKey || event.ctrlKey)) {
+                const href = linkEl.dataset.href;
+                if (href && /^https?:\/\//i.test(href)) {
+                  event.preventDefault();
+                  window.open(href, '_blank', 'noopener,noreferrer');
+                  return true;
+                }
+              }
+
+              // Cmd/Ctrl+Click on an inline #tag filters the sidebar
+              const tagEl = target.closest<HTMLElement>('.cm-bear-tag[data-bear-tag]');
+              if (tagEl && (event.metaKey || event.ctrlKey) && options.onTagClick) {
+                event.preventDefault();
+                options.onTagClick(tagEl.dataset.bearTag!);
+                return true;
+              }
+              return false;
+            },
+          }),
+        ],
+      }),
+    });
+  }
+
+  setDoc(doc: string): void {
+    const current = this.view.state.doc.toString();
+    if (current === doc) return;
+    this.suppressChange = true;
+    this.view.dispatch({
+      changes: { from: 0, to: current.length, insert: doc },
+    });
+    this.suppressChange = false;
+  }
+
+  setLiveMode(liveMode: boolean): void {
+    const modeExtension = liveMode
+      ? [livePreviewPlugin, this.blockLiveField, EditorView.editorAttributes.of({ class: 'cm-bear-live' })]
+      : [EditorView.editorAttributes.of({ class: 'cm-bear-source' })];
+    this.view.dispatch({
+      effects: this.modeCompartment.reconfigure(modeExtension),
+    });
+  }
+
+  refreshTheme(): void {
+    this.view.dispatch({
+      effects: refreshMermaidEffect.of(),
+    });
+  }
+
+  focus(): void {
+    this.view.focus();
+  }
+
+  destroy(): void {
+    this.view.destroy();
+  }
+}

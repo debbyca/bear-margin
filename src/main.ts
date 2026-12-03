@@ -1,0 +1,1640 @@
+import { marked } from 'marked';
+import './styles.css';
+import { BearEditor, getCalloutMeta } from './bear-editor';
+import {
+  clearCache,
+  deleteCachedNote,
+  getSavedCursor,
+  loadCachedNotes,
+  saveCachedNote,
+  saveCachedNotes,
+  setSavedCursor,
+} from './cache';
+import { createDemoNotes } from './demo-data';
+import {
+  ConflictError,
+  deleteDropboxNote,
+  downloadFileText,
+  getCurrentAccount,
+  listSubfolders,
+  normalizeFolderPath,
+  resolveDropboxImageUrl,
+  syncFolder,
+  uploadNote,
+} from './dropbox-api';
+import {
+  clearTokens,
+  getAppKey,
+  getRedirectUri,
+  getStoredTokens,
+  handleOAuthCallback,
+  startDropboxLogin,
+} from './dropbox-auth';
+import { createEmbedElement, parseEmbedUrl } from './embeds';
+import { findBacklinks, resolveNoteByWikilink } from './links';
+import { renderMermaidBlocksInContainer } from './mermaid-render';
+import { safeSetHTML } from './sanitize';
+import {
+  buildTagTree,
+  extractNoteSnippet,
+  extractNoteTitle,
+  extractTags,
+  hasOpenTodo,
+  noteMatchesTag,
+} from './tags';
+import {
+  applyFont,
+  applyFontSize,
+  applyTheme,
+  DEFAULT_FONT_SIZE,
+  FONTS,
+  getStoredFont,
+  getStoredFontSize,
+  getStoredTheme,
+  THEMES,
+} from './themes';
+import type {
+  DropboxAccount,
+  EditorMode,
+  FilterSelection,
+  FontId,
+  Note,
+  SaveState,
+  SortOrder,
+  TagNode,
+  ThemeId,
+} from './types';
+
+const FOLDER_STORAGE_KEY = 'dropbox_bear_folder';
+const EXPANDED_TAGS_KEY = 'dropbox_bear_expanded_tags';
+const EDITOR_MODE_KEY = 'dropbox_bear_editor_mode';
+const HIDE_SIDEBAR_KEY = 'dropbox_bear_hide_sidebar';
+const HIDE_LIST_KEY = 'dropbox_bear_hide_list';
+
+marked.setOptions({
+  gfm: true,
+  breaks: true,
+});
+
+interface AppState {
+  mode: 'auth' | 'dropbox' | 'demo';
+  authError: string | null;
+  account: DropboxAccount | null;
+  folderPath: string;
+  notes: Note[];
+  filter: FilterSelection;
+  searchQuery: string;
+  sortOrder: SortOrder;
+  selectedNotePath: string | null;
+  editorMode: EditorMode;
+  saveState: SaveState;
+  syncMessage: string | null;
+  syncing: boolean;
+  expandedTags: Set<string>;
+  mobilePane: 'sidebar' | 'list' | 'editor';
+  hideSidebar: boolean;
+  hideList: boolean;
+}
+
+function loadExpandedTags(): Set<string> {
+  try {
+    const raw = localStorage.getItem(EXPANDED_TAGS_KEY);
+    if (raw) return new Set(JSON.parse(raw) as string[]);
+  } catch {
+    // ignore
+  }
+  return new Set(['work', 'journal', 'reading']);
+}
+
+function saveExpandedTags(set: Set<string>): void {
+  try {
+    localStorage.setItem(EXPANDED_TAGS_KEY, JSON.stringify(Array.from(set)));
+  } catch {
+    // ignore
+  }
+}
+
+function getDefaultFolder(): string {
+  return (
+    localStorage.getItem(FOLDER_STORAGE_KEY) ||
+    (import.meta.env.VITE_DROPBOX_DEFAULT_FOLDER as string | undefined) ||
+    '/Notes'
+  );
+}
+
+function getInitialEditorMode(): EditorMode {
+  const saved = localStorage.getItem(EDITOR_MODE_KEY);
+  if (saved === 'live' || saved === 'source' || saved === 'preview') return saved;
+  return 'live';
+}
+
+const state: AppState = {
+  mode: 'auth',
+  authError: null,
+  account: null,
+  folderPath: getDefaultFolder(),
+  notes: [],
+  filter: { kind: 'all' },
+  searchQuery: '',
+  sortOrder: 'modified-desc',
+  selectedNotePath: null,
+  editorMode: getInitialEditorMode(),
+  saveState: 'saved',
+  syncMessage: null,
+  syncing: false,
+  expandedTags: loadExpandedTags(),
+  mobilePane: 'list',
+  hideSidebar: localStorage.getItem(HIDE_SIDEBAR_KEY) === 'true',
+  hideList: localStorage.getItem(HIDE_LIST_KEY) === 'true',
+};
+
+let autosaveTimer: number | null = null;
+let bearEditor: BearEditor | null = null;
+const appRoot = document.getElementById('app')!;
+
+// ---------- Theme & Font Size Management ----------
+function setAppTheme(themeId: ThemeId): void {
+  applyTheme(themeId);
+  bearEditor?.refreshTheme();
+  const active = getSelectedNote();
+  if (active && state.editorMode === 'preview') {
+    void updatePreview(active.content);
+  }
+}
+
+window.addEventListener('storage', (e) => {
+  if (e.key === 'dropbox_bear_theme' || e.key === 'color-scheme') {
+    setAppTheme(getStoredTheme());
+  } else if (e.key === 'dropbox_bear_font_size') {
+    applyFontSize(getStoredFontSize());
+  } else if (e.key === 'dropbox_bear_font') {
+    applyFont(getStoredFont());
+  }
+});
+
+// Fallback for <dialog closedby="any"> in browsers that lack native closedBy
+function setupDialogClosedByFallback(): void {
+  if (!('closedBy' in HTMLDialogElement.prototype)) {
+    const outside = (e: PointerEvent, dialog: HTMLDialogElement) => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    for (const dialog of document.querySelectorAll<HTMLDialogElement>('dialog[closedby="any"]')) {
+      let pressedOutside = false;
+      dialog.addEventListener('pointerdown', (e) => {
+        pressedOutside = outside(e, dialog);
+      });
+      dialog.addEventListener('pointerup', (e) => {
+        if (pressedOutside && outside(e, dialog)) dialog.close();
+      });
+    }
+  }
+}
+
+// ---------- Helpers ----------
+function getSelectedNote(): Note | null {
+  if (!state.selectedNotePath) return null;
+  return state.notes.find((n) => n.pathLower === state.selectedNotePath) ?? null;
+}
+
+function getFilteredNotes(): Note[] {
+  const q = state.searchQuery.trim().toLowerCase();
+  const filtered = state.notes.filter((note) => {
+    if (state.filter.kind === 'todo' && !hasOpenTodo(note.content)) return false;
+    if (state.filter.kind === 'untagged' && note.tags.length > 0) return false;
+    if (state.filter.kind === 'tag' && !noteMatchesTag(note, state.filter.tag)) return false;
+
+    if (q) {
+      const haystack = `${note.title}\n${note.name}\n${note.tags.join(' ')}\n${note.content}`.toLowerCase();
+      if (!haystack.includes(q)) return false;
+    }
+    return true;
+  });
+
+  return filtered.sort((a, b) => {
+    if (state.sortOrder === 'title-asc') {
+      return a.title.localeCompare(b.title);
+    }
+    return new Date(b.serverModified).getTime() - new Date(a.serverModified).getTime();
+  });
+}
+
+function formatRelativeDate(iso: string): string {
+  const date = new Date(iso);
+  const diffMs = Date.now() - date.getTime();
+  const diffMin = Math.floor(diffMs / 60000);
+  if (diffMin < 1) return 'Just now';
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 7) return `${diffDay}d ago`;
+  return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
+function countWords(text: string): number {
+  const trimmed = text.trim();
+  if (!trimmed) return 0;
+  return trimmed.split(/\s+/).length;
+}
+
+function escapeHtml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+// ---------- Sync & Persistence ----------
+async function syncWithDropbox(forceFull = false): Promise<void> {
+  if (state.mode !== 'dropbox' || state.syncing) return;
+  state.syncing = true;
+  state.syncMessage = 'Syncing with Dropbox...';
+  renderSyncBanner();
+
+  try {
+    const savedCursor = forceFull ? null : await getSavedCursor(state.folderPath);
+    const result = await syncFolder(
+      state.folderPath,
+      forceFull ? [] : state.notes,
+      savedCursor,
+      (loaded, total) => {
+        state.syncMessage = `Downloading notes (${loaded}/${total})...`;
+        renderSyncBanner();
+      },
+    );
+    state.notes = result.notes;
+    await saveCachedNotes(result.notes);
+    await setSavedCursor(state.folderPath, result.cursor);
+
+    if (state.selectedNotePath && !state.notes.some((n) => n.pathLower === state.selectedNotePath)) {
+      state.selectedNotePath = state.notes[0]?.pathLower ?? null;
+    } else if (!state.selectedNotePath && state.notes.length > 0) {
+      state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
+    }
+
+    state.syncMessage = null;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('path/not_found')) {
+      state.syncMessage = `Folder "${state.folderPath}" was not found in Dropbox. Open Settings to pick a folder.`;
+    } else {
+      state.syncMessage = msg;
+    }
+  } finally {
+    state.syncing = false;
+    renderApp();
+  }
+}
+
+async function saveCurrentNote(overwrite = false): Promise<void> {
+  const note = getSelectedNote();
+  if (!note) return;
+
+  if (autosaveTimer !== null) {
+    window.clearTimeout(autosaveTimer);
+    autosaveTimer = null;
+  }
+
+  if (state.mode === 'demo') {
+    note.serverModified = new Date().toISOString();
+    state.saveState = 'saved';
+    updateSaveBadge();
+    return;
+  }
+
+  state.saveState = 'saving';
+  updateSaveBadge();
+
+  try {
+    const updated = await uploadNote(note.pathDisplay, note.content, {
+      rev: overwrite ? undefined : note.rev,
+      overwrite,
+    });
+    const idx = state.notes.findIndex((n) => n.pathLower === note.pathLower);
+    if (idx !== -1) {
+      state.notes[idx] = updated;
+    }
+    state.selectedNotePath = updated.pathLower;
+    await saveCachedNote(updated);
+    state.saveState = 'saved';
+    updateSaveBadge();
+    renderNoteListOnly();
+  } catch (err) {
+    if (err instanceof ConflictError) {
+      state.saveState = 'conflict';
+      updateSaveBadge();
+      openConflictDialog();
+    } else {
+      state.saveState = 'error';
+      state.syncMessage = err instanceof Error ? err.message : String(err);
+      updateSaveBadge();
+      renderSyncBanner();
+    }
+  }
+}
+
+function scheduleAutosave(): void {
+  if (autosaveTimer !== null) {
+    window.clearTimeout(autosaveTimer);
+  }
+  state.saveState = 'unsaved';
+  updateSaveBadge();
+  autosaveTimer = window.setTimeout(() => {
+    void saveCurrentNote(false);
+  }, 1200);
+}
+
+async function createNewNote(rawTitle: string, rawTags: string): Promise<void> {
+  const cleanTitle = rawTitle.trim().replace(/\.md$/i, '') || 'Untitled Note';
+  const safeFilename = cleanTitle.replace(/[\\/:*?"<>|]/g, '-') + '.md';
+  const tagsLine = rawTags.trim() ? `\n\n${rawTags.trim()}` : '';
+  const initialContent = `# ${cleanTitle}${tagsLine}\n\n`;
+
+  const folder = normalizeFolderPath(state.folderPath);
+  const targetPath = `${folder}/${safeFilename}`;
+
+  if (state.mode === 'demo') {
+    const id = `demo-${Date.now()}`;
+    const note: Note = {
+      id,
+      pathLower: targetPath.toLowerCase(),
+      pathDisplay: targetPath,
+      name: safeFilename,
+      rev: id,
+      serverModified: new Date().toISOString(),
+      content: initialContent,
+      title: extractNoteTitle(initialContent, safeFilename),
+      snippet: extractNoteSnippet(initialContent, cleanTitle),
+      tags: extractTags(initialContent),
+    };
+    state.notes.unshift(note);
+    state.selectedNotePath = note.pathLower;
+    state.mobilePane = 'editor';
+    renderApp();
+    return;
+  }
+
+  state.saveState = 'saving';
+  try {
+    const created = await uploadNote(targetPath, initialContent);
+    state.notes.unshift(created);
+    await saveCachedNote(created);
+    state.selectedNotePath = created.pathLower;
+    state.saveState = 'saved';
+    state.mobilePane = 'editor';
+    renderApp();
+  } catch (err) {
+    state.syncMessage = err instanceof Error ? err.message : String(err);
+    renderSyncBanner();
+  }
+}
+
+async function deleteSelectedNote(): Promise<void> {
+  const note = getSelectedNote();
+  if (!note) return;
+
+  if (state.mode === 'dropbox') {
+    try {
+      await deleteDropboxNote(note.pathLower);
+      await deleteCachedNote(note.pathLower);
+    } catch (err) {
+      state.syncMessage = err instanceof Error ? err.message : String(err);
+      renderSyncBanner();
+      return;
+    }
+  }
+
+  state.notes = state.notes.filter((n) => n.pathLower !== note.pathLower);
+  const remaining = getFilteredNotes();
+  state.selectedNotePath = remaining[0]?.pathLower ?? null;
+  state.saveState = 'saved';
+  renderApp();
+}
+
+// ---------- Dialogs ----------
+function syncFontSizeControls(px: number): void {
+  const slider = document.getElementById('settings-font-size') as HTMLInputElement | null;
+  const readout = document.getElementById('font-size-value');
+  if (slider) slider.value = String(px);
+  if (readout) readout.textContent = `${px}px`;
+}
+
+function openSettingsDialog(): void {
+  const dialog = document.getElementById('settings-dialog') as HTMLDialogElement;
+  const folderInput = document.getElementById('settings-folder') as HTMLInputElement;
+  const picker = document.getElementById('folder-picker-list') as HTMLDivElement;
+  const browseBtn = document.getElementById('browse-folders-btn') as HTMLButtonElement;
+  const accountInfo = document.getElementById('settings-account-info') as HTMLDivElement;
+  const signOutBtn = document.getElementById('sign-out-btn') as HTMLButtonElement;
+  const themeGrid = document.getElementById('theme-grid') as HTMLDivElement;
+
+  folderInput.value = state.folderPath;
+  picker.hidden = true;
+  picker.innerHTML = '';
+  browseBtn.hidden = state.mode !== 'dropbox';
+
+  // Populate theme swatch cards
+  const currentTheme = getStoredTheme();
+  const systemDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+  themeGrid.innerHTML = THEMES.map((t) => {
+    const label = t.id === 'system' ? `System (${systemDark ? 'Dark' : 'Light'})` : t.label;
+    const checked = t.id === currentTheme ? 'checked' : '';
+    return `
+      <label class="theme-card">
+        <input type="radio" name="theme" value="${t.id}" ${checked} />
+        <span class="theme-swatch" style="background: ${t.swatches[0]};">
+          <span class="theme-swatch-accent" style="background: ${t.swatches[1]};"></span>
+        </span>
+        <span>${escapeHtml(label)}</span>
+      </label>
+    `;
+  }).join('');
+
+  for (const radio of themeGrid.querySelectorAll<HTMLInputElement>('input[name="theme"]')) {
+    radio.addEventListener('change', () => {
+      if (radio.checked) {
+        setAppTheme(radio.value as ThemeId);
+      }
+    });
+  }
+
+  syncFontSizeControls(getStoredFontSize());
+
+  const fontSelect = document.getElementById('settings-font') as HTMLSelectElement;
+  const currentFont = getStoredFont();
+  fontSelect.innerHTML = FONTS.map(
+    (f) =>
+      `<option value="${f.id}" ${f.id === currentFont ? 'selected' : ''}>${escapeHtml(f.label)} (${f.category})</option>`,
+  ).join('');
+
+  if (state.mode === 'dropbox' && state.account) {
+    accountInfo.textContent = `${state.account.name} (${state.account.email})`;
+    signOutBtn.textContent = 'Sign out';
+  } else if (state.mode === 'demo') {
+    accountInfo.textContent = 'Demo Mode (local sample notes)';
+    signOutBtn.textContent = 'Exit Demo';
+  } else {
+    accountInfo.textContent = 'Signed in with Dropbox';
+    signOutBtn.textContent = 'Sign out';
+  }
+
+  dialog.showModal();
+}
+
+function openNewNoteDialog(): void {
+  const dialog = document.getElementById('new-note-dialog') as HTMLDialogElement;
+  const nameInput = document.getElementById('new-note-name') as HTMLInputElement;
+  const tagsInput = document.getElementById('new-note-tags') as HTMLInputElement;
+  nameInput.value = '';
+  tagsInput.value = state.filter.kind === 'tag' ? `#${state.filter.tag}` : '';
+  dialog.showModal();
+}
+
+function openDeleteDialog(): void {
+  const note = getSelectedNote();
+  if (!note) return;
+  const dialog = document.getElementById('delete-dialog') as HTMLDialogElement;
+  const msg = document.getElementById('delete-message') as HTMLParagraphElement;
+  msg.textContent =
+    state.mode === 'dropbox'
+      ? `Delete "${note.name}" from Dropbox (${note.pathDisplay})?`
+      : `Delete "${note.name}" from Demo Mode?`;
+  dialog.showModal();
+}
+
+function openConflictDialog(): void {
+  const dialog = document.getElementById('conflict-dialog') as HTMLDialogElement;
+  dialog.showModal();
+}
+
+function wireDialogs(): void {
+  // Settings dialog
+  const settingsDialog = document.getElementById('settings-dialog') as HTMLDialogElement;
+  const settingsForm = document.getElementById('settings-form') as HTMLFormElement;
+  const settingsCancel = document.getElementById('settings-cancel-btn') as HTMLButtonElement;
+  const browseBtn = document.getElementById('browse-folders-btn') as HTMLButtonElement;
+  const picker = document.getElementById('folder-picker-list') as HTMLDivElement;
+  const folderInput = document.getElementById('settings-folder') as HTMLInputElement;
+  const signOutBtn = document.getElementById('sign-out-btn') as HTMLButtonElement;
+
+  settingsCancel.addEventListener('click', () => settingsDialog.close());
+
+  const fontSelect = document.getElementById('settings-font') as HTMLSelectElement;
+  fontSelect.addEventListener('change', () => {
+    applyFont(fontSelect.value as FontId);
+  });
+
+  const fontSlider = document.getElementById('settings-font-size') as HTMLInputElement;
+  const fontDec = document.getElementById('font-size-dec') as HTMLButtonElement;
+  const fontInc = document.getElementById('font-size-inc') as HTMLButtonElement;
+  const fontReset = document.getElementById('font-size-reset') as HTMLButtonElement;
+
+  fontSlider.addEventListener('input', () => {
+    const px = applyFontSize(Number(fontSlider.value));
+    syncFontSizeControls(px);
+  });
+  fontDec.addEventListener('click', () => {
+    const px = applyFontSize(getStoredFontSize() - 1);
+    syncFontSizeControls(px);
+  });
+  fontInc.addEventListener('click', () => {
+    const px = applyFontSize(getStoredFontSize() + 1);
+    syncFontSizeControls(px);
+  });
+  fontReset.addEventListener('click', () => {
+    const px = applyFontSize(DEFAULT_FONT_SIZE);
+    syncFontSizeControls(px);
+  });
+
+  async function loadFolderPicker(path: string): Promise<void> {
+    const displayPath = path || '/';
+    picker.hidden = false;
+    picker.innerHTML = `<div class="folder-picker-status">Loading ${escapeHtml(displayPath)}…</div>`;
+    try {
+      const subfolders = await listSubfolders(path);
+      picker.innerHTML = '';
+
+      // Header bar with current path + Use This Folder + Up button
+      const bar = document.createElement('div');
+      bar.className = 'folder-picker-bar';
+
+      if (path) {
+        const upBtn = document.createElement('button');
+        upBtn.type = 'button';
+        upBtn.className = 'folder-picker-action';
+        upBtn.textContent = '↑ Up';
+        upBtn.addEventListener('click', () => {
+          const parent = path.replace(/\/[^/]+$/, '');
+          void loadFolderPicker(parent);
+        });
+        bar.appendChild(upBtn);
+      }
+
+      const useBtn = document.createElement('button');
+      useBtn.type = 'button';
+      useBtn.className = 'folder-picker-action folder-picker-select';
+      useBtn.textContent = `Use ${displayPath}`;
+      useBtn.addEventListener('click', () => {
+        folderInput.value = displayPath;
+        picker.hidden = true;
+      });
+      bar.appendChild(useBtn);
+      picker.appendChild(bar);
+
+      if (subfolders.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'folder-picker-status';
+        empty.textContent = path
+          ? 'No subfolders here.'
+          : 'No folders visible at root (if your Dropbox app uses "App folder" access, only /Apps/<app> is visible).';
+        picker.appendChild(empty);
+      } else {
+        for (const f of subfolders) {
+          const row = document.createElement('div');
+          row.className = 'folder-picker-row';
+
+          const openBtn = document.createElement('button');
+          openBtn.type = 'button';
+          openBtn.className = 'folder-picker-open';
+          openBtn.textContent = `📁 ${f}`;
+          openBtn.addEventListener('click', () => {
+            void loadFolderPicker(f);
+          });
+
+          const pickBtn = document.createElement('button');
+          pickBtn.type = 'button';
+          pickBtn.className = 'folder-picker-pick';
+          pickBtn.textContent = 'Select';
+          pickBtn.addEventListener('click', () => {
+            folderInput.value = f;
+            picker.hidden = true;
+          });
+
+          row.appendChild(openBtn);
+          row.appendChild(pickBtn);
+          picker.appendChild(row);
+        }
+      }
+    } catch (err) {
+      picker.innerHTML = `<div class="folder-picker-status">${escapeHtml(
+        err instanceof Error ? err.message : 'Failed to list folders',
+      )}</div>`;
+    }
+  }
+
+  browseBtn.addEventListener('click', () => {
+    void loadFolderPicker('');
+  });
+
+  settingsForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const nextFolder = folderInput.value.trim() || '/Notes';
+    const changed = normalizeFolderPath(nextFolder) !== normalizeFolderPath(state.folderPath);
+    state.folderPath = nextFolder;
+    localStorage.setItem(FOLDER_STORAGE_KEY, nextFolder);
+    settingsDialog.close();
+    if (state.mode === 'dropbox' && changed) {
+      await clearCache();
+      state.notes = [];
+      state.selectedNotePath = null;
+      await syncWithDropbox(true);
+    } else {
+      renderApp();
+    }
+  });
+
+  signOutBtn.addEventListener('click', async () => {
+    settingsDialog.close();
+    clearTokens();
+    await clearCache();
+    state.mode = 'auth';
+    state.account = null;
+    state.notes = [];
+    state.selectedNotePath = null;
+    state.syncMessage = null;
+    renderApp();
+  });
+
+  // New Note dialog
+  const newNoteDialog = document.getElementById('new-note-dialog') as HTMLDialogElement;
+  const newNoteForm = document.getElementById('new-note-form') as HTMLFormElement;
+  const newNoteCancel = document.getElementById('new-note-cancel-btn') as HTMLButtonElement;
+  newNoteCancel.addEventListener('click', () => newNoteDialog.close());
+  newNoteForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const nameInput = document.getElementById('new-note-name') as HTMLInputElement;
+    const tagsInput = document.getElementById('new-note-tags') as HTMLInputElement;
+    newNoteDialog.close();
+    await createNewNote(nameInput.value, tagsInput.value);
+  });
+
+  // Delete dialog
+  const deleteDialog = document.getElementById('delete-dialog') as HTMLDialogElement;
+  deleteDialog.addEventListener('close', () => {
+    const val = deleteDialog.returnValue;
+    deleteDialog.returnValue = '';
+    if (val === 'delete') {
+      void deleteSelectedNote();
+    }
+  });
+
+  // Conflict dialog
+  const conflictDialog = document.getElementById('conflict-dialog') as HTMLDialogElement;
+  conflictDialog.addEventListener('close', async () => {
+    const val = conflictDialog.returnValue;
+    conflictDialog.returnValue = '';
+    const note = getSelectedNote();
+    if (!note) return;
+
+    if (val === 'overwrite') {
+      await saveCurrentNote(true);
+    } else if (val === 'reload') {
+      try {
+        const freshText = await downloadFileText(note.pathLower);
+        note.content = freshText;
+        note.title = extractNoteTitle(freshText, note.name);
+        note.snippet = extractNoteSnippet(freshText, note.title);
+        note.tags = extractTags(freshText);
+        state.saveState = 'saved';
+        await syncWithDropbox(false);
+      } catch (err) {
+        state.syncMessage = err instanceof Error ? err.message : String(err);
+        renderSyncBanner();
+      }
+    }
+  });
+}
+
+// ---------- Rendering ----------
+function renderAuthScreen(): void {
+  const existingKey = getAppKey();
+  const redirectUri = getRedirectUri();
+
+  appRoot.innerHTML = `
+    <main class="auth-screen">
+      <div class="auth-card">
+        <div class="auth-brand">
+          <div class="auth-logo">#</div>
+          <h1>Dropbox Bear</h1>
+        </div>
+        <p class="auth-subtitle">
+          A private, Bear-style Markdown workspace that reads and edits <code>.md</code> files directly in your Dropbox.
+        </p>
+
+        ${state.authError ? `<div class="auth-error" role="alert">${escapeHtml(state.authError)}</div>` : ''}
+
+        <form id="auth-form" class="auth-form">
+          <div>
+            <label class="field-label" for="dropbox-app-key">Dropbox App Key</label>
+            <input
+              id="dropbox-app-key"
+              type="text"
+              placeholder="e.g. a1b2c3d4e5f6g7h"
+              value="${escapeHtml(existingKey)}"
+              autocomplete="off"
+              required
+            />
+            <p class="field-hint">
+              Uses OAuth 2.0 PKCE directly from your browser — no App Secret required.
+            </p>
+          </div>
+          <button type="submit" class="btn-primary">Sign in with Dropbox</button>
+        </form>
+
+        <div class="auth-divider">or</div>
+
+        <button type="button" id="demo-mode-btn" class="btn-secondary" style="width: 100%;">
+          Try Demo Mode (Sample Notes)
+        </button>
+
+        <details class="setup-details">
+          <summary>First-time Dropbox App setup (takes 1 minute)</summary>
+          <ol>
+            <li>Go to <a href="https://www.dropbox.com/developers/apps" target="_blank" rel="noopener noreferrer">Dropbox App Console</a> and click <strong>Create app</strong>.</li>
+            <li>Choose <strong>Scoped access</strong> &rarr; <strong>Full Dropbox</strong> (to pick any folder like <code>/Notes</code>).</li>
+            <li>Under <strong>Permissions</strong>, enable <code>files.metadata.read</code>, <code>files.content.read</code>, <code>files.content.write</code>, and <code>account_info.read</code>, then click <strong>Submit</strong>.</li>
+            <li>Under <strong>Settings &rarr; OAuth 2 &rarr; Redirect URIs</strong>, add this exact URL:
+              <div class="redirect-copy-row">
+                <code id="redirect-uri-code">${escapeHtml(redirectUri)}</code>
+                <button type="button" id="copy-redirect-btn" class="btn-secondary" style="padding: 4px 8px; font-size: 11.5px;">Copy</button>
+              </div>
+            </li>
+            <li>Copy your <strong>App key</strong> and paste it above (or set <code>VITE_DROPBOX_APP_KEY</code> in Netlify).</li>
+          </ol>
+        </details>
+      </div>
+    </main>
+  `;
+
+  const authForm = document.getElementById('auth-form') as HTMLFormElement;
+  authForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const keyInput = document.getElementById('dropbox-app-key') as HTMLInputElement;
+    try {
+      state.authError = null;
+      await startDropboxLogin(keyInput.value);
+    } catch (err) {
+      state.authError = err instanceof Error ? err.message : String(err);
+      renderAuthScreen();
+    }
+  });
+
+  const demoBtn = document.getElementById('demo-mode-btn') as HTMLButtonElement;
+  demoBtn.addEventListener('click', () => {
+    state.mode = 'demo';
+    state.notes = createDemoNotes();
+    state.selectedNotePath = state.notes[0]?.pathLower ?? null;
+    state.filter = { kind: 'all' };
+    state.saveState = 'saved';
+    renderApp();
+  });
+
+  const copyBtn = document.getElementById('copy-redirect-btn') as HTMLButtonElement;
+  copyBtn.addEventListener('click', async () => {
+    await navigator.clipboard.writeText(redirectUri);
+    copyBtn.textContent = 'Copied!';
+    window.setTimeout(() => {
+      copyBtn.textContent = 'Copy';
+    }, 1500);
+  });
+}
+
+function renderTagTreeHtml(nodes: TagNode[], depth = 0): string {
+  return nodes
+    .map((node) => {
+      const hasChildren = node.children.length > 0;
+      const isExpanded = state.expandedTags.has(node.fullPath.toLowerCase());
+      const isActive =
+        state.filter.kind === 'tag' &&
+        state.filter.tag.toLowerCase() === node.fullPath.toLowerCase();
+      const padLeft = 4 + depth * 14;
+
+      const chevronHtml = hasChildren
+        ? `<button type="button" class="tag-chevron" data-toggle-tag="${escapeHtml(node.fullPath.toLowerCase())}" aria-expanded="${isExpanded}" aria-label="Toggle ${escapeHtml(node.name)}">
+             <svg width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M3 2l4 3-4 3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+           </button>`
+        : `<span class="tag-chevron-spacer"></span>`;
+
+      const childrenHtml =
+        hasChildren && isExpanded ? renderTagTreeHtml(node.children, depth + 1) : '';
+
+      return `
+        <div class="tag-row ${isActive ? 'active' : ''}" style="padding-left: ${padLeft}px;">
+          ${chevronHtml}
+          <button type="button" class="tag-btn" data-select-tag="${escapeHtml(node.fullPath)}">
+            <span class="tag-hash">#</span>
+            <span class="nav-item-label">${escapeHtml(node.name)}</span>
+            <span class="nav-item-count">${node.totalCount}</span>
+          </button>
+        </div>
+        ${childrenHtml}
+      `;
+    })
+    .join('');
+}
+
+function renderNoteCardsHtml(notes: Note[]): string {
+  if (notes.length === 0) {
+    return `
+      <div class="empty-state">
+        <div>
+          <h2>No notes found</h2>
+          <p>${state.searchQuery ? 'Try a different search query.' : 'Create a note or pick another folder in Settings.'}</p>
+        </div>
+      </div>
+    `;
+  }
+
+  return notes
+    .map((note) => {
+      const isActive = note.pathLower === state.selectedNotePath;
+      const tagBadges = note.tags
+        .slice(0, 2)
+        .map((t) => `<span class="note-card-tag">#${escapeHtml(t)}</span>`)
+        .join('');
+      const extraCount = note.tags.length > 2 ? `<span>+${note.tags.length - 2}</span>` : '';
+
+      return `
+        <button type="button" class="note-card ${isActive ? 'active' : ''}" data-note-path="${escapeHtml(note.pathLower)}">
+          <div class="note-card-title">${escapeHtml(note.title)}</div>
+          ${note.snippet ? `<div class="note-card-snippet">${escapeHtml(note.snippet)}</div>` : ''}
+          <div class="note-card-meta">
+            <span>${formatRelativeDate(note.serverModified)}</span>
+            ${tagBadges}
+            ${extraCount}
+          </div>
+        </button>
+      `;
+    })
+    .join('');
+}
+
+function getFilterHeading(): string {
+  if (state.filter.kind === 'all') return 'All Notes';
+  if (state.filter.kind === 'todo') return 'Todo';
+  if (state.filter.kind === 'untagged') return 'Untagged';
+  return `#${state.filter.tag}`;
+}
+
+function updateSaveBadge(): void {
+  const badge = document.getElementById('save-badge');
+  if (!badge) return;
+  badge.dataset.state = state.saveState;
+  const labels: Record<SaveState, string> = {
+    saved: state.mode === 'demo' ? 'Saved (Demo)' : 'Saved',
+    unsaved: 'Unsaved',
+    saving: 'Saving...',
+    error: 'Save failed',
+    conflict: 'Conflict',
+  };
+  badge.textContent = labels[state.saveState];
+}
+
+function renderSyncBanner(): void {
+  const banner = document.getElementById('sync-banner');
+  if (!banner) return;
+  if (state.syncMessage) {
+    banner.hidden = false;
+    banner.querySelector('span')!.textContent = state.syncMessage;
+  } else {
+    banner.hidden = true;
+  }
+}
+
+function preprocessMarkdownForRead(markdown: string): {
+  body: string;
+  footnotes: Array<{ id: string; text: string }>;
+} {
+  // 1. Strip leading YAML frontmatter
+  const withoutFm = markdown.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '');
+
+  // 2. Extract footnote definitions & transform [[wikilinks]] and [^refs] outside code blocks
+  const defs = new Map<string, string>();
+  const refOrder: string[] = [];
+
+  const parts = withoutFm.split(/(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`)/g);
+  const cleanedParts = parts.map((part, idx) => {
+    if (idx % 2 === 1) return part; // Inside code block / inline code
+
+    // Pull out [^id]: definition lines
+    const lines = part.split(/\r?\n/);
+    const keptLines: string[] = [];
+    for (const line of lines) {
+      const defMatch = line.match(/^\[\^([^\]]+)\]:\s*(.+)$/);
+      if (defMatch) {
+        defs.set(defMatch[1].trim(), defMatch[2].trim());
+      } else {
+        keptLines.push(line);
+      }
+    }
+
+    return keptLines
+      .join('\n')
+      // [[Target]] and [[Target|Alias]]
+      .replace(
+        /\[\[([^\]|\n]+?)(?:\|([^\]\n]+?))?\]\]/g,
+        (_m, rawTarget: string, rawAlias?: string) => {
+          const target = rawTarget.trim();
+          const display = (rawAlias ?? target).trim();
+          return `[${display}](#wikilink:${encodeURIComponent(target)})`;
+        },
+      )
+      // Inline footnote references [^id]
+      .replace(/\[\^([^\]]+)\]/g, (_m, rawId: string) => {
+        const id = rawId.trim();
+        if (!refOrder.includes(id)) refOrder.push(id);
+        const safeId = encodeURIComponent(id);
+        return `<sup class="fn-ref" id="fnref-${safeId}"><a href="#fn-${safeId}">${escapeHtml(id)}</a></sup>`;
+      });
+  });
+
+  // Order footnotes by first reference, then any unreferenced definitions
+  const orderedIds = [...refOrder, ...Array.from(defs.keys()).filter((k) => !refOrder.includes(k))];
+  const footnotes = orderedIds
+    .filter((id) => defs.has(id))
+    .map((id) => ({ id, text: defs.get(id)! }));
+
+  return { body: cleanedParts.join(''), footnotes };
+}
+
+async function openOrCreateWikilink(target: string): Promise<void> {
+  if (state.saveState === 'unsaved') {
+    await saveCurrentNote(false);
+  }
+  const existing = resolveNoteByWikilink(target, state.notes);
+  if (existing) {
+    state.selectedNotePath = existing.pathLower;
+    state.filter = { kind: 'all' };
+    state.searchQuery = '';
+    state.saveState = 'saved';
+    state.mobilePane = 'editor';
+    renderApp();
+  } else {
+    await createNewNote(target, '');
+  }
+}
+
+async function updatePreview(markdown: string): Promise<void> {
+  const preview = document.getElementById('markdown-preview');
+  if (!preview) return;
+  const activeNote = getSelectedNote();
+  const { body, footnotes } = preprocessMarkdownForRead(markdown);
+  let html = await marked.parse(body);
+
+  if (footnotes.length > 0) {
+    const items = await Promise.all(
+      footnotes.map(async (fn) => {
+        const safeId = encodeURIComponent(fn.id);
+        const rendered = await marked.parseInline(fn.text);
+        return `<li id="fn-${safeId}"><span class="fn-label">[${escapeHtml(fn.id)}]</span> ${rendered} <a href="#fnref-${safeId}" class="fn-back" aria-label="Back to reference">&larrhk;</a></li>`;
+      }),
+    );
+    html += `<section class="footnotes"><hr /><ol>${items.join('')}</ol></section>`;
+  }
+
+  await safeSetHTML(preview, html);
+
+  // 1. Transform Obsidian / GitHub callout blockquotes (> [!note] Title)
+  for (const bq of Array.from(preview.querySelectorAll<HTMLElement>('blockquote'))) {
+    const firstP = bq.querySelector('p');
+    if (!firstP) continue;
+    const firstText = firstP.innerHTML;
+    const match = firstText.match(/^\s*\[!([a-zA-Z0-9_-]+)\][+-]?(?:[ \t]+([^\n<]+))?(?:<br\s*\/?>|\r?\n)?/i);
+    if (!match) continue;
+
+    const meta = getCalloutMeta(match[1]);
+    const customTitle = match[2]?.trim() || meta.label;
+    const remainder = firstText.slice(match[0].length).trim();
+
+    const callout = document.createElement('div');
+    callout.className = `callout callout-${meta.category}`;
+
+    const header = document.createElement('div');
+    header.className = 'callout-title';
+    header.textContent = `${meta.icon} ${customTitle}`;
+    callout.appendChild(header);
+
+    const contentDiv = document.createElement('div');
+    contentDiv.className = 'callout-body';
+    if (remainder) {
+      firstP.innerHTML = remainder;
+    } else {
+      firstP.remove();
+    }
+    while (bq.firstChild) {
+      contentDiv.appendChild(bq.firstChild);
+    }
+    if (contentDiv.childNodes.length > 0) {
+      callout.appendChild(contentDiv);
+    }
+    bq.replaceWith(callout);
+  }
+
+  // 2. Wire clickable [[wikilinks]]
+  for (const link of preview.querySelectorAll<HTMLAnchorElement>('a[href^="#wikilink:"]')) {
+    link.classList.add('read-wikilink');
+    link.addEventListener('click', (e) => {
+      e.preventDefault();
+      const raw = link.getAttribute('href')!.slice('#wikilink:'.length);
+      void openOrCreateWikilink(decodeURIComponent(raw));
+    });
+  }
+
+  // 3. Render standalone YouTube & Spotify embeds
+  for (const p of Array.from(preview.querySelectorAll<HTMLParagraphElement>('p'))) {
+    const onlyLink =
+      p.children.length === 1 &&
+      p.firstElementChild?.tagName === 'A' &&
+      p.textContent?.trim() === p.firstElementChild.textContent?.trim();
+    if (!onlyLink) continue;
+    const href = p.firstElementChild.getAttribute('href') ?? '';
+    const embed = parseEmbedUrl(href);
+    if (embed) {
+      p.replaceWith(createEmbedElement(embed));
+    }
+  }
+
+  // 4. Resolve relative Dropbox image URLs
+  if (state.mode === 'dropbox' && activeNote) {
+    for (const img of preview.querySelectorAll<HTMLImageElement>('img[src]')) {
+      const rawSrc = img.getAttribute('src') ?? '';
+      if (rawSrc && !/^(https?:|data:image\/)/i.test(rawSrc)) {
+        void resolveDropboxImageUrl(rawSrc, activeNote.pathDisplay).then((resolved) => {
+          if (resolved && img.isConnected) {
+            img.src = resolved;
+          }
+        });
+      }
+    }
+  }
+
+  // 5. Render Mermaid diagrams
+  await renderMermaidBlocksInContainer(preview);
+}
+
+function renderNoteListOnly(): void {
+  const listEl = document.getElementById('note-list');
+  if (!listEl) return;
+  listEl.innerHTML = renderNoteCardsHtml(getFilteredNotes());
+  wireNoteListClicks();
+}
+
+function renderSidebarOnly(): void {
+  const treeEl = document.getElementById('tag-tree');
+  if (!treeEl) return;
+  treeEl.innerHTML = renderTagTreeHtml(buildTagTree(state.notes));
+  wireSidebarTagClicks();
+
+  const allCount = document.getElementById('count-all');
+  const todoCount = document.getElementById('count-todo');
+  const untaggedCount = document.getElementById('count-untagged');
+  if (allCount) allCount.textContent = String(state.notes.length);
+  if (todoCount) {
+    todoCount.textContent = String(state.notes.filter((n) => hasOpenTodo(n.content)).length);
+  }
+  if (untaggedCount) {
+    untaggedCount.textContent = String(state.notes.filter((n) => n.tags.length === 0).length);
+  }
+}
+
+function renderBacklinksPanel(note: Note): void {
+  const container = document.getElementById('backlinks-container');
+  if (!container) return;
+  const backlinks = findBacklinks(note, state.notes);
+  if (backlinks.length === 0) {
+    container.hidden = true;
+    container.innerHTML = '';
+    return;
+  }
+
+  container.hidden = false;
+  container.innerHTML = `
+    <details class="backlinks-panel" open>
+      <summary>Backlinks (${backlinks.length})</summary>
+      <div class="backlinks-list">
+        ${backlinks
+          .map(
+            (b) =>
+              `<button type="button" class="backlink-chip" data-backlink-path="${escapeHtml(b.pathLower)}">
+                 <span class="backlink-arrow">&larr;</span>
+                 <span>${escapeHtml(b.title)}</span>
+               </button>`,
+          )
+          .join('')}
+      </div>
+    </details>
+  `;
+
+  for (const btn of container.querySelectorAll<HTMLButtonElement>('[data-backlink-path]')) {
+    btn.addEventListener('click', async () => {
+      if (state.saveState === 'unsaved') {
+        await saveCurrentNote(false);
+      }
+      state.selectedNotePath = btn.dataset.backlinkPath!;
+      state.saveState = 'saved';
+      state.mobilePane = 'editor';
+      renderApp();
+    });
+  }
+}
+
+function renderEditorFooterTags(note: Note): void {
+  const tagsEl = document.getElementById('editor-tags');
+  const statsEl = document.getElementById('editor-stats');
+  if (tagsEl) {
+    tagsEl.innerHTML = note.tags
+      .map(
+        (t) =>
+          `<button type="button" class="tag-chip" data-chip-tag="${escapeHtml(t)}">#${escapeHtml(t)}</button>`,
+      )
+      .join('');
+    for (const chip of tagsEl.querySelectorAll<HTMLButtonElement>('[data-chip-tag]')) {
+      chip.addEventListener('click', () => {
+        const tag = chip.dataset.chipTag!;
+        state.filter = { kind: 'tag', tag };
+        // Expand parent segments
+        const parts = tag.toLowerCase().split('/');
+        let acc = '';
+        for (let i = 0; i < parts.length - 1; i++) {
+          acc = acc ? `${acc}/${parts[i]}` : parts[i];
+          state.expandedTags.add(acc);
+        }
+        saveExpandedTags(state.expandedTags);
+        renderApp();
+      });
+    }
+  }
+  if (statsEl) {
+    const words = countWords(note.content);
+    statsEl.textContent = `${words} ${words === 1 ? 'word' : 'words'} · ${note.content.length} chars`;
+  }
+}
+
+function wireSidebarTagClicks(): void {
+  for (const btn of appRoot.querySelectorAll<HTMLButtonElement>('[data-toggle-tag]')) {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const key = btn.dataset.toggleTag!;
+      if (state.expandedTags.has(key)) {
+        state.expandedTags.delete(key);
+      } else {
+        state.expandedTags.add(key);
+      }
+      saveExpandedTags(state.expandedTags);
+      renderSidebarOnly();
+    });
+  }
+
+  for (const btn of appRoot.querySelectorAll<HTMLButtonElement>('[data-select-tag]')) {
+    btn.addEventListener('click', () => {
+      state.filter = { kind: 'tag', tag: btn.dataset.selectTag! };
+      state.mobilePane = 'list';
+      const filtered = getFilteredNotes();
+      if (!filtered.some((n) => n.pathLower === state.selectedNotePath)) {
+        state.selectedNotePath = filtered[0]?.pathLower ?? null;
+      }
+      renderApp();
+    });
+  }
+}
+
+function wireNoteListClicks(): void {
+  for (const card of appRoot.querySelectorAll<HTMLButtonElement>('[data-note-path]')) {
+    card.addEventListener('click', async () => {
+      if (state.saveState === 'unsaved') {
+        await saveCurrentNote(false);
+      }
+      state.selectedNotePath = card.dataset.notePath!;
+      state.saveState = 'saved';
+      state.mobilePane = 'editor';
+      renderApp();
+    });
+  }
+}
+
+function applyPaneVisibility(): void {
+  const ws = appRoot.querySelector<HTMLElement>('.workspace');
+  if (!ws) return;
+  ws.dataset.hideSidebar = String(state.hideSidebar);
+  ws.dataset.hideList = String(state.hideList);
+
+  try {
+    localStorage.setItem(HIDE_SIDEBAR_KEY, String(state.hideSidebar));
+    localStorage.setItem(HIDE_LIST_KEY, String(state.hideList));
+  } catch {
+    // ignore
+  }
+
+  const focusBtn = document.getElementById('toggle-focus-btn');
+  const sidebarBtn = document.getElementById('toggle-sidebar-btn');
+  const isFocus = state.hideSidebar && state.hideList;
+  focusBtn?.classList.toggle('active', isFocus);
+  focusBtn?.setAttribute('aria-pressed', String(isFocus));
+  sidebarBtn?.classList.toggle('active', !state.hideSidebar);
+  sidebarBtn?.setAttribute('aria-pressed', String(!state.hideSidebar));
+}
+
+function toggleFocusMode(): void {
+  const isFocus = state.hideSidebar && state.hideList;
+  if (isFocus) {
+    state.hideSidebar = false;
+    state.hideList = false;
+  } else {
+    state.hideSidebar = true;
+    state.hideList = true;
+  }
+  applyPaneVisibility();
+}
+
+function toggleSidebarPane(): void {
+  state.hideSidebar = !state.hideSidebar;
+  if (!state.hideSidebar && state.hideList) {
+    state.hideList = false;
+  }
+  applyPaneVisibility();
+}
+
+function renderWorkspace(): void {
+  if (bearEditor) {
+    bearEditor.destroy();
+    bearEditor = null;
+  }
+
+  const tagTree = buildTagTree(state.notes);
+  const todoCount = state.notes.filter((n) => hasOpenTodo(n.content)).length;
+  const untaggedCount = state.notes.filter((n) => n.tags.length === 0).length;
+  const filteredNotes = getFilteredNotes();
+  const activeNote = getSelectedNote();
+
+  appRoot.innerHTML = `
+    <div class="workspace" data-mobile-pane="${state.mobilePane}" data-hide-sidebar="${state.hideSidebar}" data-hide-list="${state.hideList}">
+      <!-- Pane 1: Nested Tags Sidebar -->
+      <aside class="pane sidebar-pane" aria-label="Tags and collections">
+        <div class="sidebar-header">
+          <div class="sidebar-brand">
+            <span class="sidebar-brand-dot"></span>
+            <span>Dropbox Bear</span>
+            ${state.mode === 'demo' ? '<span class="demo-badge">Demo</span>' : ''}
+          </div>
+          <button type="button" id="open-settings-btn" class="icon-btn" title="Settings" aria-label="Open settings">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          </button>
+        </div>
+
+        <nav class="sidebar-scroll">
+          <button type="button" class="nav-item ${state.filter.kind === 'all' ? 'active' : ''}" id="filter-all-btn">
+            <span class="nav-item-label">All Notes</span>
+            <span class="nav-item-count" id="count-all">${state.notes.length}</span>
+          </button>
+          <button type="button" class="nav-item ${state.filter.kind === 'todo' ? 'active' : ''}" id="filter-todo-btn">
+            <span class="nav-item-label">Todo</span>
+            <span class="nav-item-count" id="count-todo">${todoCount}</span>
+          </button>
+          <button type="button" class="nav-item ${state.filter.kind === 'untagged' ? 'active' : ''}" id="filter-untagged-btn">
+            <span class="nav-item-label">Untagged</span>
+            <span class="nav-item-count" id="count-untagged">${untaggedCount}</span>
+          </button>
+
+          <div class="sidebar-section-label">Tags</div>
+          <div id="tag-tree">
+            ${
+              tagTree.length > 0
+                ? renderTagTreeHtml(tagTree)
+                : '<p style="padding: 4px 10px; font-size: 12px; color: var(--text-muted); margin: 0;">Add #tags or #parent/child in any note.</p>'
+            }
+          </div>
+        </nav>
+
+        <div class="sidebar-footer">
+          <span class="sidebar-folder-pill" title="${escapeHtml(state.folderPath)}">${escapeHtml(state.folderPath)}</span>
+          ${
+            state.mode === 'dropbox'
+              ? `<button type="button" id="sync-now-btn" class="icon-btn" title="Sync with Dropbox" aria-label="Sync with Dropbox">${state.syncing ? '…' : '↻'}</button>`
+              : ''
+          }
+        </div>
+      </aside>
+
+      <!-- Pane 2: Note List -->
+      <section class="pane list-pane" aria-label="Notes list">
+        <div class="list-header">
+          <div class="list-header-top">
+            <button type="button" class="icon-btn mobile-back-btn" id="mobile-to-sidebar" aria-label="Show tags">&lsaquo; Tags</button>
+            <h2 class="list-heading">${escapeHtml(getFilterHeading())}</h2>
+            <div class="list-header-actions">
+              <button type="button" id="sort-toggle-btn" class="icon-btn" title="Toggle sort order">
+                ${state.sortOrder === 'modified-desc' ? 'Recent' : 'A–Z'}
+              </button>
+              <button type="button" id="new-note-btn" class="btn-primary" style="padding: 5px 10px; font-size: 12.5px;" title="New Note (Cmd/Ctrl+N)">+ New</button>
+            </div>
+          </div>
+          <div class="search-wrap">
+            <input
+              id="search-input"
+              class="search-input"
+              type="search"
+              placeholder="Search notes or #tags..."
+              value="${escapeHtml(state.searchQuery)}"
+              aria-label="Search notes"
+            />
+          </div>
+        </div>
+        <div id="sync-banner" class="sync-banner" ${state.syncMessage ? '' : 'hidden'}>
+          <span>${escapeHtml(state.syncMessage ?? '')}</span>
+          <button type="button" id="dismiss-banner-btn" class="icon-btn" style="padding: 0 4px;" aria-label="Dismiss">&times;</button>
+        </div>
+        <div id="note-list" class="note-list">
+          ${renderNoteCardsHtml(filteredNotes)}
+        </div>
+      </section>
+
+      <!-- Pane 3: Markdown Editor & Preview -->
+      <main class="pane editor-pane" aria-label="Note editor">
+        ${
+          activeNote
+            ? `
+          <div class="editor-toolbar">
+            <div class="editor-path">
+              <button type="button" class="icon-btn mobile-back-btn" id="mobile-to-list" aria-label="Back to notes">&lsaquo; Notes</button>
+              <span class="pane-toggle-group">
+                <button
+                  type="button"
+                  id="toggle-sidebar-btn"
+                  class="icon-btn ${!state.hideSidebar ? 'active' : ''}"
+                  title="Toggle Tags Sidebar (Cmd/Ctrl+Shift+\\)"
+                  aria-label="Toggle tags sidebar"
+                  aria-pressed="${!state.hideSidebar}"
+                >
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+                </button>
+                <button
+                  type="button"
+                  id="toggle-focus-btn"
+                  class="icon-btn ${state.hideSidebar && state.hideList ? 'active' : ''}"
+                  title="Focus Mode — Hide Sidebars (Cmd/Ctrl+\\)"
+                  aria-label="Toggle focus mode"
+                  aria-pressed="${state.hideSidebar && state.hideList}"
+                >
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+                </button>
+              </span>
+              <span class="editor-filename" title="${escapeHtml(activeNote.pathDisplay)}">${escapeHtml(activeNote.name)}</span>
+            </div>
+            <div class="editor-toolbar-right">
+              <span id="save-badge" class="save-badge" data-state="${state.saveState}"></span>
+              <div class="segmented" role="group" aria-label="Editor view mode">
+                <button type="button" data-editor-mode="live" class="${state.editorMode === 'live' ? 'active' : ''}">Live</button>
+                <button type="button" data-editor-mode="source" class="${state.editorMode === 'source' ? 'active' : ''}">Source</button>
+                <button type="button" data-editor-mode="preview" class="${state.editorMode === 'preview' ? 'active' : ''}">Read</button>
+              </div>
+              <button type="button" id="save-now-btn" class="btn-secondary" style="padding: 5px 10px; font-size: 12px;" title="Save (Cmd/Ctrl+S)">Save</button>
+              <button type="button" id="delete-note-btn" class="icon-btn" title="Delete note" aria-label="Delete note">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="editor-body" data-mode="${state.editorMode}">
+            ${
+              state.editorMode !== 'preview'
+                ? `<div id="bear-editor-host" class="bear-editor-host"></div>`
+                : `<div class="preview-pane"><article id="markdown-preview" class="markdown-body"></article></div>`
+            }
+          </div>
+
+          <div id="backlinks-container" hidden></div>
+
+          <div class="editor-footer">
+            <div id="editor-tags" class="editor-tags"></div>
+            <div id="editor-stats"></div>
+          </div>
+        `
+            : `
+          <div class="empty-state">
+            <div>
+              <h2>Select or create a note</h2>
+              <p>Your Markdown files in <code>${escapeHtml(state.folderPath)}</code> will appear here.</p>
+              <button type="button" id="empty-new-note-btn" class="btn-primary">+ Create New Note</button>
+            </div>
+          </div>
+        `
+        }
+      </main>
+    </div>
+  `;
+
+  // Wire Sidebar controls
+  document.getElementById('open-settings-btn')?.addEventListener('click', openSettingsDialog);
+  document.getElementById('sync-now-btn')?.addEventListener('click', () => void syncWithDropbox(false));
+  document.getElementById('filter-all-btn')?.addEventListener('click', () => {
+    state.filter = { kind: 'all' };
+    state.mobilePane = 'list';
+    renderApp();
+  });
+  document.getElementById('filter-todo-btn')?.addEventListener('click', () => {
+    state.filter = { kind: 'todo' };
+    state.mobilePane = 'list';
+    const filtered = getFilteredNotes();
+    if (!filtered.some((n) => n.pathLower === state.selectedNotePath)) {
+      state.selectedNotePath = filtered[0]?.pathLower ?? null;
+    }
+    renderApp();
+  });
+  document.getElementById('filter-untagged-btn')?.addEventListener('click', () => {
+    state.filter = { kind: 'untagged' };
+    state.mobilePane = 'list';
+    renderApp();
+  });
+  wireSidebarTagClicks();
+
+  // Wire List controls
+  document.getElementById('new-note-btn')?.addEventListener('click', openNewNoteDialog);
+  document.getElementById('empty-new-note-btn')?.addEventListener('click', openNewNoteDialog);
+  document.getElementById('dismiss-banner-btn')?.addEventListener('click', () => {
+    state.syncMessage = null;
+    renderSyncBanner();
+  });
+  document.getElementById('sort-toggle-btn')?.addEventListener('click', () => {
+    state.sortOrder = state.sortOrder === 'modified-desc' ? 'title-asc' : 'modified-desc';
+    renderApp();
+  });
+
+  const searchInput = document.getElementById('search-input') as HTMLInputElement | null;
+  searchInput?.addEventListener('input', () => {
+    state.searchQuery = searchInput.value;
+    renderNoteListOnly();
+  });
+
+  document.getElementById('mobile-to-sidebar')?.addEventListener('click', () => {
+    state.mobilePane = 'sidebar';
+    renderApp();
+  });
+  document.getElementById('mobile-to-list')?.addEventListener('click', () => {
+    state.mobilePane = 'list';
+    renderApp();
+  });
+
+  wireNoteListClicks();
+
+  // Wire Editor controls
+  if (activeNote) {
+    updateSaveBadge();
+    renderEditorFooterTags(activeNote);
+    renderBacklinksPanel(activeNote);
+
+    document.getElementById('toggle-focus-btn')?.addEventListener('click', toggleFocusMode);
+    document.getElementById('toggle-sidebar-btn')?.addEventListener('click', toggleSidebarPane);
+
+    for (const modeBtn of appRoot.querySelectorAll<HTMLButtonElement>('[data-editor-mode]')) {
+      modeBtn.addEventListener('click', () => {
+        const nextMode = modeBtn.dataset.editorMode as EditorMode;
+        const prevMode = state.editorMode;
+        state.editorMode = nextMode;
+        localStorage.setItem(EDITOR_MODE_KEY, state.editorMode);
+
+        // If switching between live and source while BearEditor is mounted, reconfigure in place
+        if (bearEditor && prevMode !== 'preview' && nextMode !== 'preview') {
+          bearEditor.setLiveMode(nextMode === 'live');
+          for (const b of appRoot.querySelectorAll<HTMLButtonElement>('[data-editor-mode]')) {
+            b.classList.toggle('active', b.dataset.editorMode === nextMode);
+          }
+        } else {
+          renderWorkspace();
+        }
+      });
+    }
+
+    document.getElementById('save-now-btn')?.addEventListener('click', () => void saveCurrentNote(false));
+    document.getElementById('delete-note-btn')?.addEventListener('click', openDeleteDialog);
+
+    const editorHost = document.getElementById('bear-editor-host');
+    if (editorHost) {
+      bearEditor = new BearEditor({
+        parent: editorHost,
+        doc: activeNote.content,
+        liveMode: state.editorMode === 'live',
+        onChange: (val) => {
+          activeNote.content = val;
+          activeNote.title = extractNoteTitle(val, activeNote.name);
+          activeNote.snippet = extractNoteSnippet(val, activeNote.title);
+          activeNote.tags = extractTags(val);
+
+          scheduleAutosave();
+          renderSidebarOnly();
+          renderNoteListOnly();
+          renderEditorFooterTags(activeNote);
+          renderBacklinksPanel(activeNote);
+        },
+        onTagClick: (tag) => {
+          state.filter = { kind: 'tag', tag };
+          const parts = tag.toLowerCase().split('/');
+          let acc = '';
+          for (let i = 0; i < parts.length - 1; i++) {
+            acc = acc ? `${acc}/${parts[i]}` : parts[i];
+            state.expandedTags.add(acc);
+          }
+          saveExpandedTags(state.expandedTags);
+          renderApp();
+        },
+        onWikilinkClick: (target) => {
+          void openOrCreateWikilink(target);
+        },
+        resolveImageUrl:
+          state.mode === 'dropbox'
+            ? (src) => resolveDropboxImageUrl(src, activeNote.pathDisplay)
+            : undefined,
+      });
+    }
+
+    if (state.editorMode === 'preview') {
+      void updatePreview(activeNote.content);
+    }
+  }
+}
+
+function renderApp(): void {
+  if (state.mode === 'auth') {
+    renderAuthScreen();
+  } else {
+    renderWorkspace();
+  }
+}
+
+// ---------- Global Keyboard Shortcuts ----------
+window.addEventListener('keydown', (e) => {
+  if (state.mode === 'auth') return;
+  const mod = e.metaKey || e.ctrlKey;
+  if (mod && e.key.toLowerCase() === 's') {
+    e.preventDefault();
+    void saveCurrentNote(false);
+  } else if (mod && e.key.toLowerCase() === 'n') {
+    e.preventDefault();
+    openNewNoteDialog();
+  } else if (mod && (e.key === '=' || e.key === '+')) {
+    e.preventDefault();
+    syncFontSizeControls(applyFontSize(getStoredFontSize() + 1));
+  } else if (mod && e.key === '-') {
+    e.preventDefault();
+    syncFontSizeControls(applyFontSize(getStoredFontSize() - 1));
+  } else if (mod && e.key === '0') {
+    e.preventDefault();
+    syncFontSizeControls(applyFontSize(DEFAULT_FONT_SIZE));
+  } else if (mod && e.key === '\\') {
+    e.preventDefault();
+    if (e.shiftKey) {
+      toggleSidebarPane();
+    } else {
+      toggleFocusMode();
+    }
+  }
+});
+
+// Auto-sync when returning to the tab
+window.addEventListener('focus', () => {
+  if (state.mode === 'dropbox' && state.saveState === 'saved') {
+    void syncWithDropbox(false);
+  }
+});
+
+// ---------- Bootstrap ----------
+async function init(): Promise<void> {
+  applyFont(getStoredFont());
+  setupDialogClosedByFallback();
+  wireDialogs();
+
+  try {
+    await handleOAuthCallback();
+  } catch (err) {
+    state.authError = err instanceof Error ? err.message : String(err);
+  }
+
+  const tokens = getStoredTokens();
+  if (tokens) {
+    state.mode = 'dropbox';
+    // Hydrate from IndexedDB cache immediately and refresh derived inline tags
+    const cached = await loadCachedNotes();
+    state.notes = cached.map((n) => ({
+      ...n,
+      tags: extractTags(n.content),
+    }));
+    state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
+    renderApp();
+
+    // Fetch account info & run live Dropbox sync in parallel
+    getCurrentAccount()
+      .then((acc) => {
+        state.account = acc;
+      })
+      .catch(() => {
+        // Ignore non-fatal account display fetch errors
+      });
+    await syncWithDropbox(false);
+  } else {
+    state.mode = 'auth';
+    renderApp();
+  }
+}
+
+void init();

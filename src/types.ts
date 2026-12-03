@@ -1,0 +1,65 @@
+export interface Note {
+  id: string;
+  pathLower: string;
+  pathDisplay: string;
+  name: string;
+  rev: string;
+  serverModified: string;
+  content: string;
+  title: string;
+  snippet: string;
+  tags: string[];
+}
+
+export interface TagNode {
+  name: string;
+  fullPath: string;
+  directCount: number;
+  totalCount: number;
+  children: TagNode[];
+}
+
+export interface DropboxTokens {
+  accessToken: string;
+  refreshToken: string;
+  expiresAt: number;
+  accountId?: string;
+}
+
+export interface DropboxAccount {
+  name: string;
+  email: string;
+}
+
+export type FilterSelection =
+  | { kind: 'all' }
+  | { kind: 'todo' }
+  | { kind: 'untagged' }
+  | { kind: 'tag'; tag: string };
+
+export type EditorMode = 'live' | 'source' | 'preview';
+export type SortOrder = 'modified-desc' | 'title-asc';
+export type SaveState = 'saved' | 'unsaved' | 'saving' | 'error' | 'conflict';
+export type ThemeId =
+  | 'system'
+  | 'light'
+  | 'dark'
+  | 'sepia'
+  | 'solarized-light'
+  | 'solarized-dark'
+  | 'nord'
+  | 'dracula'
+  | 'tokyo-night'
+  | 'gruvbox-dark'
+  | 'rose-pine'
+  | 'rose-pine-dawn';
+
+export type FontId =
+  | 'system'
+  | 'inter'
+  | 'lexend'
+  | 'plus-jakarta-sans'
+  | 'source-serif-4'
+  | 'lora'
+  | 'jetbrains-mono'
+  | 'ibm-plex-mono';
