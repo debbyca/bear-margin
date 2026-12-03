@@ -655,6 +655,8 @@ body {
 
 .list-heading {
   margin: 0;
+  flex: 1;
+  min-width: 0;
   font-size: 14px;
   font-weight: 700;
   overflow: hidden;
@@ -666,6 +668,11 @@ body {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-shrink: 0;
+}
+
+.list-header-actions .btn-primary {
+  white-space: nowrap;
 }
 
 .sort-select {
@@ -814,7 +821,8 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 8px 12px;
   padding: 10px 18px;
   border-bottom: 1px solid var(--border);
   min-height: 50px;
@@ -840,8 +848,10 @@ body {
 .editor-toolbar-right {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   flex-shrink: 0;
+  max-width: 100%;
 }
 
 .save-badge {
@@ -2002,6 +2012,7 @@ dialog::backdrop {
 
 .dialog-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
   margin-top: 6px;
@@ -2149,8 +2160,17 @@ dialog::backdrop {
 }
 
 @media (max-width: 720px) {
-  .workspace {
+  .workspace,
+  .workspace[data-hide-sidebar="true"],
+  .workspace[data-hide-list="true"],
+  .workspace[data-hide-sidebar="true"][data-hide-list="true"] {
     grid-template-columns: 1fr;
+  }
+  .workspace[data-mobile-pane="sidebar"] .sidebar-pane {
+    display: flex;
+  }
+  .workspace[data-mobile-pane="list"] .list-pane {
+    display: flex;
   }
   .workspace[data-mobile-pane="sidebar"] .list-pane,
   .workspace[data-mobile-pane="sidebar"] .editor-pane {
@@ -2166,5 +2186,46 @@ dialog::backdrop {
   }
   .mobile-back-btn {
     display: inline-flex;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+  .pane-toggle-group {
+    display: none;
+  }
+  .list-header {
+    padding: 10px 12px;
+  }
+  .list-header-top {
+    gap: 6px;
+  }
+  .editor-toolbar {
+    padding: 8px 12px;
+    gap: 8px;
+  }
+  .editor-path {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+  .editor-toolbar-right {
+    flex: 1 1 100%;
+    flex-shrink: 1;
+    gap: 6px;
+  }
+  .editor-toolbar-right .segmented button {
+    padding: 4px 8px;
+  }
+  .editor-toolbar-right #pin-note-btn {
+    margin-left: auto;
+  }
+  .save-badge[data-state="saved"] {
+    display: none;
+  }
+  .editor-footer {
+    flex-wrap: wrap;
+    padding: 8px 12px;
+    gap: 6px;
+  }
+  .preview-pane {
+    padding: 18px 16px;
   }
 }
