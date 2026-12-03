@@ -39,7 +39,7 @@ Your private Markdown workspace backed directly by **Dropbox**.
 ## What you can do
 - Organize notes with **Bear-style nested tags** like \`#work/projects/web\` or \`#journal/2026/december\`.
 - Edit in **Live** (Bear-style inline Markdown), **Source**, or **Read** mode — changes sync live back to Dropbox.
-- Switch between 10 themes and adjust font size in **Settings** (or press \`Cmd/Ctrl +\` / \`-\`).
+- Switch between 15 themes and adjust font size in **Settings** (or press \`Cmd/Ctrl +\` / \`-\`).
 - Render **Mermaid** diagrams inline:
 
 \`\`\`mermaid

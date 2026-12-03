@@ -20,6 +20,9 @@ export const THEMES: ThemeDefinition[] = [
   { id: 'gruvbox-dark', label: 'Gruvbox Dark', scheme: 'dark', swatches: ['#282828', '#fe8019'] },
   { id: 'rose-pine', label: 'Rosé Pine', scheme: 'dark', swatches: ['#191724', '#ebbcba'] },
   { id: 'rose-pine-dawn', label: 'Rosé Pine Dawn', scheme: 'light', swatches: ['#faf4ed', '#d7827e'] },
+  { id: 'catppuccin-mocha', label: 'Catppuccin Mocha', scheme: 'dark', swatches: ['#1e1e2e', '#cba6f7'] },
+  { id: 'catppuccin-latte', label: 'Catppuccin Latte', scheme: 'light', swatches: ['#eff1f5', '#8839ef'] },
+  { id: 'panic-mode', label: 'Panic Mode', scheme: 'dark', swatches: ['#1e2736', '#ff2e63'] },
 ];
 
 const THEME_STORAGE_KEY = 'dropbox_bear_theme';
