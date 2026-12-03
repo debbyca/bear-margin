@@ -38,7 +38,7 @@ export type FilterSelection =
   | { kind: 'tag'; tag: string };
 
 export type EditorMode = 'live' | 'source' | 'preview';
-export type SortOrder = 'modified-desc' | 'title-asc';
+export type SortOrder = 'modified-desc' | 'modified-asc' | 'title-asc' | 'title-desc';
 export type SaveState = 'saved' | 'unsaved' | 'saving' | 'error' | 'conflict';
 export type ThemeId =
   | 'system'
