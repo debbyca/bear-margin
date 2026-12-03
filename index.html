@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        var savedScheme = localStorage.getItem('color-scheme');
+        if (savedScheme === 'light' || savedScheme === 'dark') {
+          document.querySelector('meta[name="color-scheme"]').content = savedScheme;
+        }
+        var savedTheme = localStorage.getItem('dropbox_bear_theme');
+        if (savedTheme && savedTheme !== 'system') {
+          document.documentElement.setAttribute('data-theme', savedTheme);
+        }
+        var savedSize = Number(localStorage.getItem('dropbox_bear_font_size'));
+        if (savedSize >= 12 && savedSize <= 24) {
+          document.documentElement.style.setProperty('--editor-font-size', savedSize + 'px');
+        }
+      } catch (e) {}
+    </script>
+    <title>Dropbox Bear — Private Markdown Notes</title>
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23d94b4b'/%3E%3Cpath d='M9 11h14M9 16h10M9 21h12' stroke='white' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E" />
+  </head>
+  <body>
+    <div id="app"></div>
+
+    <!-- Settings Dialog -->
+    <dialog id="settings-dialog" closedby="any" aria-labelledby="settings-title">
+      <div class="dialog-header">
+        <h1 id="settings-title">Settings</h1>
+        <form method="dialog">
+          <button type="submit" class="icon-btn" value="close" aria-label="Close settings">&times;</button>
+        </form>
+      </div>
+      <form id="settings-form" class="dialog-body">
+        <section class="settings-section">
+          <label class="field-label" for="settings-folder">Dropbox Notes Folder</label>
+          <div class="input-row">
+            <input id="settings-folder" type="text" placeholder="/Notes" autocomplete="off" />
+            <button type="button" id="browse-folders-btn" class="btn-secondary">Browse</button>
+          </div>
+          <p class="field-hint">Use <code>/</code> for your entire Dropbox, or a folder like <code>/Notes</code>.</p>
+          <div id="folder-picker-list" class="folder-picker" hidden></div>
+        </section>
+
+        <section class="settings-section">
+          <span class="field-label">Theme</span>
+          <div id="theme-grid" class="theme-grid" role="radiogroup" aria-label="Color theme"></div>
+        </section>
+
+        <section class="settings-section">
+          <label class="field-label" for="settings-font">Editor Font</label>
+          <select id="settings-font" class="select-input"></select>
+        </section>
+
+        <section class="settings-section">
+          <div class="field-label-row">
+            <label class="field-label" for="settings-font-size" style="margin-bottom: 0;">Editor Font Size</label>
+            <span id="font-size-value" class="font-size-readout">16px</span>
+          </div>
+          <div class="font-size-controls">
+            <button type="button" id="font-size-dec" class="btn-secondary" aria-label="Decrease font size">A&minus;</button>
+            <input id="settings-font-size" type="range" min="12" max="24" step="1" value="16" />
+            <button type="button" id="font-size-inc" class="btn-secondary" aria-label="Increase font size">A+</button>
+            <button type="button" id="font-size-reset" class="icon-btn" title="Reset to 16px" style="font-size: 12px;">Reset</button>
+          </div>
+          <p class="field-hint">Tip: You can also press <code>Cmd/Ctrl +</code> / <code>-</code> / <code>0</code> while editing.</p>
+        </section>
+
+        <section class="settings-section" id="settings-account-section">
+          <span class="field-label">Account</span>
+          <div class="account-box">
+            <div id="settings-account-info" class="account-info">Not signed in</div>
+            <button type="button" id="sign-out-btn" class="btn-danger-ghost">Sign out</button>
+          </div>
+        </section>
+
+        <div class="dialog-actions">
+          <button type="button" id="settings-cancel-btn" class="btn-secondary">Cancel</button>
+          <button type="submit" class="btn-primary">Save &amp; Sync</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- New Note Dialog -->
+    <dialog id="new-note-dialog" closedby="any" aria-labelledby="new-note-title">
+      <div class="dialog-header">
+        <h1 id="new-note-title">New Note</h1>
+        <form method="dialog">
+          <button type="submit" class="icon-btn" value="close" aria-label="Close">&times;</button>
+        </form>
+      </div>
+      <form id="new-note-form" class="dialog-body">
+        <label class="field-label" for="new-note-name">Title / Filename</label>
+        <input id="new-note-name" type="text" placeholder="Project Ideas" required autofocus autocomplete="off" />
+
+        <label class="field-label" for="new-note-tags">Initial Tags (optional)</label>
+        <input id="new-note-tags" type="text" placeholder="#work/projects #ideas" autocomplete="off" />
+
+        <div class="dialog-actions">
+          <button type="button" id="new-note-cancel-btn" class="btn-secondary">Cancel</button>
+          <button type="submit" class="btn-primary">Create Note</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Delete Confirmation Dialog -->
+    <dialog id="delete-dialog" aria-labelledby="delete-title">
+      <div class="dialog-header">
+        <h1 id="delete-title">Delete note?</h1>
+      </div>
+      <div class="dialog-body">
+        <p id="delete-message">This will delete the Markdown file from your Dropbox folder.</p>
+        <form method="dialog" class="dialog-actions">
+          <button type="submit" value="cancel" class="btn-secondary" autofocus>Cancel</button>
+          <button type="submit" value="delete" class="btn-danger">Delete</button>
+        </form>
+      </div>
+    </dialog>
+
+    <!-- Conflict Resolution Dialog -->
+    <dialog id="conflict-dialog" aria-labelledby="conflict-title">
+      <div class="dialog-header">
+        <h1 id="conflict-title">Sync Conflict Detected</h1>
+      </div>
+      <div class="dialog-body">
+        <p>This note was modified in Dropbox from another device since you opened it. How would you like to resolve it?</p>
+        <form method="dialog" class="dialog-actions">
+          <button type="submit" value="cancel" class="btn-secondary" autofocus>Keep Editing</button>
+          <button type="submit" value="reload" class="btn-secondary">Reload Dropbox Version</button>
+          <button type="submit" value="overwrite" class="btn-danger">Overwrite Dropbox</button>
+        </form>
+      </div>
+    </dialog>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

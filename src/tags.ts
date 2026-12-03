@@ -1,0 +1,183 @@
+import type { Note, TagNode } from './types';
+
+const HEX_COLOR_RE = /^[0-9a-fA-F]{3}([0-9a-fA-F]{3})?([0-9a-fA-F]{2})?$/;
+
+/**
+ * Extract Bear-style inline tags (#tag, #parent/child/sub, #multi word/tag#).
+ * Leading YAML frontmatter is ignored.
+ */
+export function extractTags(markdown: string): string[] {
+  const tags = new Set<string>();
+
+  // 1. Strip optional YAML frontmatter at the very top of the file
+  const body = markdown.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '');
+
+  // 2. Strip fenced code blocks and inline code so # inside code isn't treated as a tag
+  const withoutFences = body
+    .replace(/```[\s\S]*?```/g, '')
+    .replace(/~~~[\s\S]*?~~~/g, '')
+    .replace(/`[^`\n]+`/g, '');
+
+  // 3. Strip markdown links and bare URLs so URL fragments (#section) aren't treated as tags
+  const withoutUrls = withoutFences
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/https?:\/\/\S+/g, '');
+
+  // 4. Process line by line, skipping Markdown headings (# Heading)
+  for (const rawLine of withoutUrls.split(/\r?\n/)) {
+    const line = rawLine.replace(/^\s*#{1,6}\s+.*$/, '');
+    if (!line.includes('#')) continue;
+
+    // Bear multi-word tags with trailing #: #book notes/sci fi#
+    const multiWordRe = /(?:^|[\s([{"'])#([\p{L}\p{N}_][\p{L}\p{N}_\-\s/]*[\p{L}\p{N}_])#(?=$|[\s.,;:!?)\]}"'])/gu;
+    let remaining = line;
+    for (const match of line.matchAll(multiWordRe)) {
+      const cleaned = normalizeTag(match[1]);
+      if (cleaned) tags.add(cleaned);
+      remaining = remaining.replace(match[0], ' ');
+    }
+
+    // Standard single/nested tags: #tag or #parent/child/grandchild
+    const singleRe = /(?:^|[\s([{"'])#([\p{L}\p{N}_][\p{L}\p{N}_\-/]*)/gu;
+    for (const match of remaining.matchAll(singleRe)) {
+      const candidate = match[1].replace(/\/+$/, '');
+      if (!candidate) continue;
+      // Ignore pure numbers (#123) or hex color codes (#ff00aa)
+      if (/^\d+$/.test(candidate) || HEX_COLOR_RE.test(candidate)) continue;
+      const cleaned = normalizeTag(candidate);
+      if (cleaned) tags.add(cleaned);
+    }
+  }
+
+  return Array.from(tags).sort((a, b) => a.localeCompare(b));
+}
+
+export function normalizeTag(raw: string): string {
+  const trimmed = raw
+    .trim()
+    .replace(/^#+|#+$/g, '')
+    .replace(/\s*\/\s*/g, '/')
+    .replace(/^\/+|\/+$/g, '')
+    .replace(/\s+/g, ' ');
+  return trimmed;
+}
+
+export function extractNoteTitle(content: string, filename: string): string {
+  const withoutFm = content.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '');
+  for (const line of withoutFm.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const headingMatch = trimmed.match(/^#{1,6}\s+(.+)$/);
+    if (headingMatch) {
+      return headingMatch[1].replace(/\s*#+\s*$/, '').trim();
+    }
+    // Use first non-empty line if it's not purely tags
+    if (!/^(#[\p{L}\p{N}_\-/]+\s*)+$/u.test(trimmed)) {
+      return trimmed.slice(0, 80);
+    }
+  }
+  return filename.replace(/\.(md|markdown)$/i, '');
+}
+
+export function extractNoteSnippet(content: string, title: string): string {
+  const withoutFm = content.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '');
+  const lines = withoutFm
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => {
+      if (!l) return false;
+      if (/^#{1,6}\s+/.test(l) && l.replace(/^#{1,6}\s+/, '').trim() === title) return false;
+      if (/^(#[\p{L}\p{N}_\-/]+#?\s*)+$/u.test(l)) return false;
+      return true;
+    });
+
+  const plain = lines
+    .slice(0, 3)
+    .join(' ')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/[*_~`>#]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  return plain.slice(0, 140);
+}
+
+/**
+ * Build a Bear-style nested tag tree from all notes.
+ * Parent tags include notes tagged with any of their descendant tags.
+ */
+export function buildTagTree(notes: Note[]): TagNode[] {
+  interface MutableNode {
+    name: string;
+    fullPath: string;
+    directNotes: Set<string>;
+    allNotes: Set<string>;
+    children: Map<string, MutableNode>;
+  }
+
+  const root = new Map<string, MutableNode>();
+
+  for (const note of notes) {
+    for (const tag of note.tags) {
+      const parts = tag.split('/').filter(Boolean);
+      let currentMap = root;
+      let pathSoFar = '';
+
+      parts.forEach((part, idx) => {
+        pathSoFar = pathSoFar ? `${pathSoFar}/${part}` : part;
+        const key = part.toLowerCase();
+        let node = currentMap.get(key);
+        if (!node) {
+          node = {
+            name: part,
+            fullPath: pathSoFar,
+            directNotes: new Set(),
+            allNotes: new Set(),
+            children: new Map(),
+          };
+          currentMap.set(key, node);
+        }
+        node.allNotes.add(note.id);
+        if (idx === parts.length - 1) {
+          node.directNotes.add(note.id);
+        }
+        currentMap = node.children;
+      });
+    }
+  }
+
+  function toTagNodes(map: Map<string, MutableNode>): TagNode[] {
+    return Array.from(map.values())
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((node) => ({
+        name: node.name,
+        fullPath: node.fullPath,
+        directCount: node.directNotes.size,
+        totalCount: node.allNotes.size,
+        children: toTagNodes(node.children),
+      }));
+  }
+
+  return toTagNodes(root);
+}
+
+export function noteMatchesTag(note: Note, selectedTag: string): boolean {
+  const target = selectedTag.toLowerCase();
+  const prefix = `${target}/`;
+  return note.tags.some((t) => {
+    const lower = t.toLowerCase();
+    return lower === target || lower.startsWith(prefix);
+  });
+}
+
+/**
+ * Returns true if the Markdown note contains at least one unchecked task item
+ * (- [ ] ..., * [ ] ..., + [ ] ..., or 1. [ ] ...) outside fenced code blocks.
+ */
+export function hasOpenTodo(markdown: string): boolean {
+  const withoutFences = markdown
+    .replace(/```[\s\S]*?```/g, '')
+    .replace(/~~~[\s\S]*?~~~/g, '');
+  return /^[ \t]*(?:[-*+]|\d+\.)[ \t]+\[ \](?:[ \t]|$)/m.test(withoutFences);
+}
