@@ -22,7 +22,7 @@ export const THEMES: ThemeDefinition[] = [
   { id: 'rose-pine-dawn', label: 'Rosé Pine Dawn', scheme: 'light', swatches: ['#faf4ed', '#d7827e'] },
   { id: 'catppuccin-mocha', label: 'Catppuccin Mocha', scheme: 'dark', swatches: ['#1e1e2e', '#cba6f7'] },
   { id: 'catppuccin-latte', label: 'Catppuccin Latte', scheme: 'light', swatches: ['#eff1f5', '#8839ef'] },
-  { id: 'panic-mode', label: 'Panic Mode', scheme: 'dark', swatches: ['#1e2736', '#ff2e63'] },
+  { id: 'panic-mode', label: 'Panic Mode', scheme: 'dark', swatches: ['#1e2736', '#e89b2d'] },
 ];
 
 const THEME_STORAGE_KEY = 'dropbox_bear_theme';

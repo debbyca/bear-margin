@@ -226,9 +226,9 @@
 }
 
 :root[data-theme="panic-mode"] {
-  --accent: #ff2e63;
-  --accent-hover: #ff527d;
-  --accent-soft: rgba(255, 46, 99, 0.16);
+  --accent: #e89b2d;
+  --accent-hover: #f2b04c;
+  --accent-soft: rgba(232, 155, 45, 0.16);
   --bg-sidebar: #141a24;
   --bg-list: #19212e;
   --bg-editor: #1e2736;
