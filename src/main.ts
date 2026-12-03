@@ -32,6 +32,18 @@ import {
 } from './dropbox-auth';
 import { createEmbedElement, parseEmbedUrl } from './embeds';
 import { findBacklinks, resolveNoteByWikilink } from './links';
+import {
+  closeLocalSession,
+  createLocalNote,
+  deleteLocalNote,
+  getLocalSession,
+  openLocalFolderFromFileList,
+  openLocalFolderPicker,
+  rescanLocalFolder,
+  resolveLocalImageUrl,
+  saveLocalNote,
+  supportsDirectoryPicker,
+} from './local-fs';
 import { renderMermaidBlocksInContainer } from './mermaid-render';
 import { safeSetHTML } from './sanitize';
 import {
@@ -77,10 +89,11 @@ marked.setOptions({
 });
 
 interface AppState {
-  mode: 'auth' | 'dropbox' | 'demo';
+  mode: 'auth' | 'dropbox' | 'local' | 'demo';
   authError: string | null;
   account: DropboxAccount | null;
   folderPath: string;
+  localWritable: boolean;
   notes: Note[];
   filter: FilterSelection;
   searchQuery: string;
@@ -133,6 +146,7 @@ const state: AppState = {
   authError: null,
   account: null,
   folderPath: getDefaultFolder(),
+  localWritable: false,
   notes: [],
   filter: { kind: 'all' },
   searchQuery: '',
@@ -288,6 +302,69 @@ async function syncWithDropbox(forceFull = false): Promise<void> {
   }
 }
 
+async function refreshLocalFolder(): Promise<void> {
+  if (state.mode !== 'local' || state.syncing) return;
+  state.syncing = true;
+  state.syncMessage = 'Rescanning local folder...';
+  renderSyncBanner();
+  try {
+    state.notes = await rescanLocalFolder();
+    if (state.selectedNotePath && !state.notes.some((n) => n.pathLower === state.selectedNotePath)) {
+      state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
+    } else if (!state.selectedNotePath && state.notes.length > 0) {
+      state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
+    }
+    state.syncMessage = null;
+  } catch (err) {
+    state.syncMessage = err instanceof Error ? err.message : String(err);
+  } finally {
+    state.syncing = false;
+    renderApp();
+  }
+}
+
+async function openLocalFolder(): Promise<void> {
+  try {
+    state.authError = null;
+    const { session, notes } = await openLocalFolderPicker();
+    state.mode = 'local';
+    state.folderPath = `/${session.folderName}`;
+    state.localWritable = session.writable;
+    state.notes = notes;
+    state.filter = { kind: 'all' };
+    state.searchQuery = '';
+    state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
+    state.saveState = 'saved';
+    state.syncMessage = null;
+    renderApp();
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') return;
+    const msg = err instanceof Error ? err.message : String(err);
+    if (state.mode === 'auth') {
+      state.authError = msg;
+      renderAuthScreen();
+    } else {
+      state.syncMessage = msg;
+      renderSyncBanner();
+    }
+  }
+}
+
+async function openLocalFolderFallback(files: FileList): Promise<void> {
+  if (!files || files.length === 0) return;
+  const { session, notes } = await openLocalFolderFromFileList(files);
+  state.mode = 'local';
+  state.folderPath = `/${session.folderName}`;
+  state.localWritable = false;
+  state.notes = notes;
+  state.filter = { kind: 'all' };
+  state.searchQuery = '';
+  state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
+  state.saveState = 'saved';
+  state.syncMessage = null;
+  renderApp();
+}
+
 async function saveCurrentNote(overwrite = false): Promise<void> {
   const note = getSelectedNote();
   if (!note) return;
@@ -301,6 +378,31 @@ async function saveCurrentNote(overwrite = false): Promise<void> {
     note.serverModified = new Date().toISOString();
     state.saveState = 'saved';
     updateSaveBadge();
+    return;
+  }
+
+  if (state.mode === 'local') {
+    if (!state.localWritable) {
+      note.serverModified = new Date().toISOString();
+      state.saveState = 'saved';
+      updateSaveBadge();
+      return;
+    }
+    state.saveState = 'saving';
+    updateSaveBadge();
+    try {
+      const updated = await saveLocalNote(note);
+      const idx = state.notes.findIndex((n) => n.pathLower === note.pathLower);
+      if (idx !== -1) state.notes[idx] = updated;
+      state.saveState = 'saved';
+      updateSaveBadge();
+      renderNoteListOnly();
+    } catch (err) {
+      state.saveState = 'error';
+      state.syncMessage = err instanceof Error ? err.message : String(err);
+      updateSaveBadge();
+      renderSyncBanner();
+    }
     return;
   }
 
@@ -355,8 +457,8 @@ async function createNewNote(rawTitle: string, rawTags: string): Promise<void> {
   const folder = normalizeFolderPath(state.folderPath);
   const targetPath = `${folder}/${safeFilename}`;
 
-  if (state.mode === 'demo') {
-    const id = `demo-${Date.now()}`;
+  if (state.mode === 'demo' || (state.mode === 'local' && !state.localWritable)) {
+    const id = `mem-${Date.now()}`;
     const note: Note = {
       id,
       pathLower: targetPath.toLowerCase(),
@@ -373,6 +475,22 @@ async function createNewNote(rawTitle: string, rawTags: string): Promise<void> {
     state.selectedNotePath = note.pathLower;
     state.mobilePane = 'editor';
     renderApp();
+    return;
+  }
+
+  if (state.mode === 'local') {
+    state.saveState = 'saving';
+    try {
+      const created = await createLocalNote(safeFilename, initialContent);
+      state.notes.unshift(created);
+      state.selectedNotePath = created.pathLower;
+      state.saveState = 'saved';
+      state.mobilePane = 'editor';
+      renderApp();
+    } catch (err) {
+      state.syncMessage = err instanceof Error ? err.message : String(err);
+      renderSyncBanner();
+    }
     return;
   }
 
@@ -399,6 +517,14 @@ async function deleteSelectedNote(): Promise<void> {
     try {
       await deleteDropboxNote(note.pathLower);
       await deleteCachedNote(note.pathLower);
+    } catch (err) {
+      state.syncMessage = err instanceof Error ? err.message : String(err);
+      renderSyncBanner();
+      return;
+    }
+  } else if (state.mode === 'local' && state.localWritable) {
+    try {
+      await deleteLocalNote(note);
     } catch (err) {
       state.syncMessage = err instanceof Error ? err.message : String(err);
       renderSyncBanner();
@@ -431,9 +557,11 @@ function openSettingsDialog(): void {
   const themeGrid = document.getElementById('theme-grid') as HTMLDivElement;
 
   folderInput.value = state.folderPath;
+  folderInput.disabled = state.mode === 'local';
   picker.hidden = true;
   picker.innerHTML = '';
-  browseBtn.hidden = state.mode !== 'dropbox';
+  browseBtn.hidden = state.mode === 'demo';
+  browseBtn.textContent = state.mode === 'local' ? 'Switch Folder' : 'Browse';
 
   // Populate theme swatch cards
   const currentTheme = getStoredTheme();
@@ -472,6 +600,11 @@ function openSettingsDialog(): void {
   if (state.mode === 'dropbox' && state.account) {
     accountInfo.textContent = `${state.account.name} (${state.account.email})`;
     signOutBtn.textContent = 'Sign out';
+  } else if (state.mode === 'local') {
+    accountInfo.textContent = state.localWritable
+      ? `Local Folder: ${state.folderPath} (Read & Write)`
+      : `Local Folder: ${state.folderPath} (Read-only)`;
+    signOutBtn.textContent = 'Close Folder';
   } else if (state.mode === 'demo') {
     accountInfo.textContent = 'Demo Mode (local sample notes)';
     signOutBtn.textContent = 'Exit Demo';
@@ -500,7 +633,11 @@ function openDeleteDialog(): void {
   msg.textContent =
     state.mode === 'dropbox'
       ? `Delete "${note.name}" from Dropbox (${note.pathDisplay})?`
-      : `Delete "${note.name}" from Demo Mode?`;
+      : state.mode === 'local'
+        ? state.localWritable
+          ? `Permanently delete "${note.name}" from your local folder?`
+          : `Remove "${note.name}" from this view (read-only mode won't delete the file on disk)?`
+        : `Delete "${note.name}" from Demo Mode?`;
   dialog.showModal();
 }
 
@@ -625,11 +762,31 @@ function wireDialogs(): void {
   }
 
   browseBtn.addEventListener('click', () => {
+    if (state.mode === 'local') {
+      settingsDialog.close();
+      if (supportsDirectoryPicker()) {
+        void openLocalFolder();
+      } else {
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.setAttribute('webkitdirectory', '');
+        input.multiple = true;
+        input.addEventListener('change', () => {
+          if (input.files) void openLocalFolderFallback(input.files);
+        });
+        input.click();
+      }
+      return;
+    }
     void loadFolderPicker('');
   });
 
   settingsForm.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (state.mode === 'local') {
+      settingsDialog.close();
+      return;
+    }
     const nextFolder = folderInput.value.trim() || '/Notes';
     const changed = normalizeFolderPath(nextFolder) !== normalizeFolderPath(state.folderPath);
     state.folderPath = nextFolder;
@@ -647,10 +804,15 @@ function wireDialogs(): void {
 
   signOutBtn.addEventListener('click', async () => {
     settingsDialog.close();
-    clearTokens();
-    await clearCache();
+    if (state.mode === 'local') {
+      closeLocalSession();
+    } else {
+      clearTokens();
+      await clearCache();
+    }
     state.mode = 'auth';
     state.account = null;
+    state.localWritable = false;
     state.notes = [];
     state.selectedNotePath = null;
     state.syncMessage = null;
@@ -745,9 +907,15 @@ function renderAuthScreen(): void {
 
         <div class="auth-divider">or</div>
 
-        <button type="button" id="demo-mode-btn" class="btn-secondary" style="width: 100%;">
-          Try Demo Mode (Sample Notes)
-        </button>
+        <div style="display: flex; flex-direction: column; gap: 8px;">
+          <button type="button" id="open-local-folder-btn" class="btn-secondary" style="width: 100%;">
+            Open Local Folder
+          </button>
+          <input id="local-folder-input" type="file" webkitdirectory multiple hidden />
+          <button type="button" id="demo-mode-btn" class="btn-secondary" style="width: 100%;">
+            Try Demo Mode (Sample Notes)
+          </button>
+        </div>
 
         <details class="setup-details">
           <summary>First-time Dropbox App setup (takes 1 minute)</summary>
@@ -778,6 +946,21 @@ function renderAuthScreen(): void {
     } catch (err) {
       state.authError = err instanceof Error ? err.message : String(err);
       renderAuthScreen();
+    }
+  });
+
+  const localBtn = document.getElementById('open-local-folder-btn') as HTMLButtonElement;
+  const localInput = document.getElementById('local-folder-input') as HTMLInputElement;
+  localBtn.addEventListener('click', () => {
+    if (supportsDirectoryPicker()) {
+      void openLocalFolder();
+    } else {
+      localInput.click();
+    }
+  });
+  localInput.addEventListener('change', () => {
+    if (localInput.files) {
+      void openLocalFolderFallback(localInput.files);
     }
   });
 
@@ -883,7 +1066,14 @@ function updateSaveBadge(): void {
   if (!badge) return;
   badge.dataset.state = state.saveState;
   const labels: Record<SaveState, string> = {
-    saved: state.mode === 'demo' ? 'Saved (Demo)' : 'Saved',
+    saved:
+      state.mode === 'demo'
+        ? 'Saved (Demo)'
+        : state.mode === 'local'
+          ? state.localWritable
+            ? 'Saved'
+            : 'Read-only'
+          : 'Saved',
     unsaved: 'Unsaved',
     saving: 'Saving...',
     error: 'Save failed',
@@ -1056,12 +1246,13 @@ async function updatePreview(markdown: string): Promise<void> {
     }
   }
 
-  // 4. Resolve relative Dropbox image URLs
-  if (state.mode === 'dropbox' && activeNote) {
+  // 4. Resolve relative Dropbox or Local image URLs
+  if ((state.mode === 'dropbox' || state.mode === 'local') && activeNote) {
+    const resolver = state.mode === 'dropbox' ? resolveDropboxImageUrl : resolveLocalImageUrl;
     for (const img of preview.querySelectorAll<HTMLImageElement>('img[src]')) {
       const rawSrc = img.getAttribute('src') ?? '';
       if (rawSrc && !/^(https?:|data:image\/)/i.test(rawSrc)) {
-        void resolveDropboxImageUrl(rawSrc, activeNote.pathDisplay).then((resolved) => {
+        void resolver(rawSrc, activeNote.pathDisplay).then((resolved) => {
           if (resolved && img.isConnected) {
             img.src = resolved;
           }
@@ -1276,7 +1467,13 @@ function renderWorkspace(): void {
           <div class="sidebar-brand">
             <span class="sidebar-brand-dot"></span>
             <span>Dropbox Bear</span>
-            ${state.mode === 'demo' ? '<span class="demo-badge">Demo</span>' : ''}
+            ${
+              state.mode === 'demo'
+                ? '<span class="demo-badge">Demo</span>'
+                : state.mode === 'local'
+                  ? `<span class="demo-badge">${state.localWritable ? 'Local' : 'Local · RO'}</span>`
+                  : ''
+            }
           </div>
           <button type="button" id="open-settings-btn" class="icon-btn" title="Settings" aria-label="Open settings">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
@@ -1310,8 +1507,8 @@ function renderWorkspace(): void {
         <div class="sidebar-footer">
           <span class="sidebar-folder-pill" title="${escapeHtml(state.folderPath)}">${escapeHtml(state.folderPath)}</span>
           ${
-            state.mode === 'dropbox'
-              ? `<button type="button" id="sync-now-btn" class="icon-btn" title="Sync with Dropbox" aria-label="Sync with Dropbox">${state.syncing ? '…' : '↻'}</button>`
+            state.mode === 'dropbox' || (state.mode === 'local' && getLocalSession()?.rootHandle)
+              ? `<button type="button" id="sync-now-btn" class="icon-btn" title="${state.mode === 'dropbox' ? 'Sync with Dropbox' : 'Rescan local folder'}" aria-label="Refresh notes">${state.syncing ? '…' : '↻'}</button>`
               : ''
           }
         </div>
@@ -1427,7 +1624,10 @@ function renderWorkspace(): void {
 
   // Wire Sidebar controls
   document.getElementById('open-settings-btn')?.addEventListener('click', openSettingsDialog);
-  document.getElementById('sync-now-btn')?.addEventListener('click', () => void syncWithDropbox(false));
+  document.getElementById('sync-now-btn')?.addEventListener('click', () => {
+    if (state.mode === 'dropbox') void syncWithDropbox(false);
+    else if (state.mode === 'local') void refreshLocalFolder();
+  });
   document.getElementById('filter-all-btn')?.addEventListener('click', () => {
     state.filter = { kind: 'all' };
     state.mobilePane = 'list';
@@ -1544,7 +1744,9 @@ function renderWorkspace(): void {
         resolveImageUrl:
           state.mode === 'dropbox'
             ? (src) => resolveDropboxImageUrl(src, activeNote.pathDisplay)
-            : undefined,
+            : state.mode === 'local'
+              ? (src) => resolveLocalImageUrl(src, activeNote.pathDisplay)
+              : undefined,
       });
     }
 
