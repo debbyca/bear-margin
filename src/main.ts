@@ -1635,6 +1635,141 @@ async function updatePreview(markdown: string): Promise<void> {
 
   // 5. Render Mermaid diagrams
   await renderMermaidBlocksInContainer(preview);
+
+  // 6. Wire collapsible headings & Table of Contents in Read view
+  setupReadHeadingsAndToc(preview);
+}
+
+function recomputeHeadingVisibility(preview: HTMLElement): void {
+  const children = Array.from(preview.children) as HTMLElement[];
+  // Stack of active collapsed heading levels
+  const collapsedStack: number[] = [];
+
+  for (const el of children) {
+    const tagMatch = el.tagName.match(/^H([1-6])$/);
+    if (tagMatch) {
+      const level = Number(tagMatch[1]);
+      // Pop any collapsed headings at the same or deeper level
+      while (collapsedStack.length > 0 && collapsedStack[collapsedStack.length - 1] >= level) {
+        collapsedStack.pop();
+      }
+      const hiddenByAncestor = collapsedStack.length > 0;
+      el.classList.toggle('section-hidden', hiddenByAncestor);
+      if (el.dataset.collapsed === 'true') {
+        collapsedStack.push(level);
+      }
+    } else {
+      el.classList.toggle('section-hidden', collapsedStack.length > 0);
+    }
+  }
+}
+
+function setupReadHeadingsAndToc(preview: HTMLElement): void {
+  const tocEl = document.getElementById('read-toc');
+  const headings = Array.from(preview.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6'));
+
+  // Make each top-level heading in the preview collapsible
+  headings.forEach((h, idx) => {
+    const id = `read-h-${idx}`;
+    h.id = id;
+    h.classList.add('collapsible-heading');
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'heading-collapse-btn';
+    btn.setAttribute('aria-expanded', 'true');
+    btn.setAttribute('aria-label', `Toggle section ${h.textContent?.trim() ?? ''}`);
+    btn.innerHTML =
+      '<svg width="11" height="11" viewBox="0 0 10 10" fill="none"><path d="M3 2l4 3-4 3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const nextCollapsed = h.dataset.collapsed !== 'true';
+      h.dataset.collapsed = nextCollapsed ? 'true' : 'false';
+      btn.setAttribute('aria-expanded', String(!nextCollapsed));
+      recomputeHeadingVisibility(preview);
+    });
+
+    h.prepend(btn);
+  });
+
+  if (!tocEl) return;
+
+  if (headings.length === 0) {
+    tocEl.hidden = true;
+    tocEl.innerHTML = '';
+    return;
+  }
+
+  const minLevel = Math.min(...headings.map((h) => Number(h.tagName.slice(1))));
+  const itemsHtml = headings
+    .map((h) => {
+      const level = Number(h.tagName.slice(1));
+      const indent = (level - minLevel) * 12;
+      const text = h.textContent?.trim() ?? '';
+      return `<button type="button" class="toc-item" data-toc-target="${h.id}" style="padding-left: ${8 + indent}px;" title="${escapeHtml(text)}">${escapeHtml(text)}</button>`;
+    })
+    .join('');
+
+  tocEl.hidden = false;
+  tocEl.innerHTML = `
+    <div class="toc-header">
+      <span class="toc-title">Contents</span>
+      <div class="toc-actions">
+        <button type="button" id="toc-fold-all" class="toc-action-btn" title="Collapse all sections">Fold</button>
+        <button type="button" id="toc-expand-all" class="toc-action-btn" title="Expand all sections">Expand</button>
+      </div>
+    </div>
+    <nav class="toc-list" aria-label="Table of contents">
+      ${itemsHtml}
+    </nav>
+  `;
+
+  document.getElementById('toc-fold-all')?.addEventListener('click', () => {
+    for (const h of headings) {
+      h.dataset.collapsed = 'true';
+      h.querySelector('.heading-collapse-btn')?.setAttribute('aria-expanded', 'false');
+    }
+    recomputeHeadingVisibility(preview);
+  });
+
+  document.getElementById('toc-expand-all')?.addEventListener('click', () => {
+    for (const h of headings) {
+      h.dataset.collapsed = 'false';
+      h.querySelector('.heading-collapse-btn')?.setAttribute('aria-expanded', 'true');
+    }
+    recomputeHeadingVisibility(preview);
+  });
+
+  for (const btn of tocEl.querySelectorAll<HTMLButtonElement>('[data-toc-target]')) {
+    btn.addEventListener('click', () => {
+      const targetId = btn.dataset.tocTarget!;
+      const target = document.getElementById(targetId);
+      if (!target) return;
+
+      // Expand any collapsed ancestor headings so the target heading is visible
+      const targetLevel = Number(target.tagName.slice(1));
+      const targetIdx = headings.indexOf(target);
+      let minSeen = targetLevel;
+      for (let i = targetIdx - 1; i >= 0; i--) {
+        const h = headings[i];
+        const lvl = Number(h.tagName.slice(1));
+        if (lvl < minSeen) {
+          minSeen = lvl;
+          if (h.dataset.collapsed === 'true') {
+            h.dataset.collapsed = 'false';
+            h.querySelector('.heading-collapse-btn')?.setAttribute('aria-expanded', 'true');
+          }
+        }
+      }
+      recomputeHeadingVisibility(preview);
+
+      for (const b of tocEl.querySelectorAll<HTMLButtonElement>('.toc-item')) {
+        b.classList.toggle('active', b === btn);
+      }
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  }
 }
 
 function renderNoteListOnly(): void {
@@ -2017,7 +2152,10 @@ function renderWorkspace(): void {
             ${
               state.editorMode !== 'preview'
                 ? `<div id="bear-editor-host" class="bear-editor-host"></div>`
-                : `<div class="preview-pane"><article id="markdown-preview" class="markdown-body"></article></div>`
+                : `<div class="read-layout">
+                     <div class="preview-pane"><article id="markdown-preview" class="markdown-body"></article></div>
+                     <aside id="read-toc" class="read-toc" hidden></aside>
+                   </div>`
             }
           </div>
 
