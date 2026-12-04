@@ -1028,10 +1028,13 @@ export class BearEditor {
     const current = this.view.state.doc.toString();
     if (current === doc) return;
     this.suppressChange = true;
-    this.view.dispatch({
-      changes: { from: 0, to: current.length, insert: doc },
-    });
-    this.suppressChange = false;
+    try {
+      this.view.dispatch({
+        changes: { from: 0, to: current.length, insert: doc },
+      });
+    } finally {
+      this.suppressChange = false;
+    }
   }
 
   setLiveMode(liveMode: boolean): void {

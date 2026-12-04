@@ -237,6 +237,10 @@ const state: AppState = {
 };
 
 let autosaveTimer: number | null = null;
+const dirtyNotePaths = new Set<string>();
+let activeSavePromise: Promise<void> | null = null;
+let pendingSaveRequested = false;
+let pendingSaveOverwrite = false;
 const INSIDE_PANEL_OPEN_KEY = 'dropbox_bear_inside_panel_open';
 const READ_TOC_COLLAPSED_KEY = 'dropbox_bear_read_toc_collapsed';
 let bearEditor: BearEditor | null = null;
@@ -365,11 +369,108 @@ function escapeHtml(str: string): string {
 }
 
 // ---------- Sync & Persistence ----------
+function updateSyncButtonUi(): void {
+  const btn = document.getElementById('sync-now-btn');
+  if (btn) {
+    btn.textContent = state.syncing ? '…' : '↻';
+  }
+}
+
+function mergeSyncedNotes(incomingNotes: Note[]): {
+  selectionChanged: boolean;
+  selectedContentChangedRemotely: boolean;
+} {
+  const prevSelectedPath = state.selectedNotePath;
+  const prevSelectedNote = getSelectedNote();
+  const prevSelectedContent = prevSelectedNote?.content ?? null;
+
+  // Preserve any locally edited (dirty) notes so a background sync never wipes in-progress typing
+  const existingByPath = new Map(state.notes.map((n) => [n.pathLower, n]));
+  const seenPaths = new Set<string>();
+  const merged: Note[] = [];
+
+  for (const incoming of incomingNotes) {
+    seenPaths.add(incoming.pathLower);
+    const local = existingByPath.get(incoming.pathLower);
+    if (local && dirtyNotePaths.has(incoming.pathLower)) {
+      merged.push(local);
+    } else {
+      merged.push(incoming);
+    }
+  }
+  for (const dirtyPath of dirtyNotePaths) {
+    if (!seenPaths.has(dirtyPath)) {
+      const local = existingByPath.get(dirtyPath);
+      if (local) merged.push(local);
+    }
+  }
+
+  state.notes = merged;
+
+  if (state.selectedNotePath && !state.notes.some((n) => n.pathLower === state.selectedNotePath)) {
+    state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? state.notes[0]?.pathLower ?? null;
+  } else if (!state.selectedNotePath && state.notes.length > 0) {
+    state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
+  }
+
+  const nextSelectedNote = getSelectedNote();
+  const selectionChanged =
+    state.selectedNotePath !== prevSelectedPath ||
+    Boolean(prevSelectedNote) !== Boolean(nextSelectedNote);
+  const selectedContentChangedRemotely =
+    !selectionChanged &&
+    nextSelectedNote !== null &&
+    prevSelectedContent !== null &&
+    nextSelectedNote.content !== prevSelectedContent &&
+    !dirtyNotePaths.has(nextSelectedNote.pathLower);
+
+  return { selectionChanged, selectedContentChangedRemotely };
+}
+
+function refreshAfterSync(
+  selectionChanged: boolean,
+  selectedContentChangedRemotely: boolean,
+): void {
+  updateSyncButtonUi();
+  renderSyncBanner();
+
+  const workspaceMounted = Boolean(appRoot.querySelector('.workspace'));
+  if (!workspaceMounted || selectionChanged) {
+    renderApp();
+    return;
+  }
+
+  renderSidebarOnly();
+  renderNoteListOnly();
+
+  const active = getSelectedNote();
+  if (!active) return;
+
+  renderNoteBreadcrumbs(active);
+  renderNoteInsidePanel(active);
+  renderEditorFooterTags(active);
+  renderBacklinksPanel(active);
+
+  if (selectedContentChangedRemotely) {
+    if (isCanvasFile(active.name) && state.editorMode !== 'source') {
+      renderWorkspace();
+    } else if (bearEditor) {
+      bearEditor.setDoc(active.content);
+    } else if (state.editorMode === 'preview') {
+      void updatePreview(active.content);
+    }
+  }
+}
+
 async function syncWithDropbox(forceFull = false): Promise<void> {
   if (state.mode !== 'dropbox' || state.syncing) return;
   state.syncing = true;
   state.syncMessage = 'Syncing with Dropbox...';
+  updateSyncButtonUi();
   renderSyncBanner();
+
+  let selectionChanged = false;
+  let selectedContentChangedRemotely = false;
 
   try {
     const savedCursor = forceFull ? null : await getSavedCursor(state.folderPath);
@@ -383,16 +484,10 @@ async function syncWithDropbox(forceFull = false): Promise<void> {
       },
       forceFull ? [] : state.folders,
     );
-    state.notes = result.notes;
     state.folders = result.folders;
+    ({ selectionChanged, selectedContentChangedRemotely } = mergeSyncedNotes(result.notes));
     await saveCachedNotes(result.notes);
     await setSavedCursor(state.folderPath, result.cursor);
-
-    if (state.selectedNotePath && !state.notes.some((n) => n.pathLower === state.selectedNotePath)) {
-      state.selectedNotePath = state.notes[0]?.pathLower ?? null;
-    } else if (!state.selectedNotePath && state.notes.length > 0) {
-      state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
-    }
 
     state.syncMessage = null;
   } catch (err) {
@@ -404,7 +499,7 @@ async function syncWithDropbox(forceFull = false): Promise<void> {
     }
   } finally {
     state.syncing = false;
-    renderApp();
+    refreshAfterSync(selectionChanged, selectedContentChangedRemotely);
   }
 }
 
@@ -412,7 +507,11 @@ async function syncWithGoogleDrive(forceFull = false): Promise<void> {
   if (state.mode !== 'gdrive' || state.syncing) return;
   state.syncing = true;
   state.syncMessage = 'Syncing with Google Drive...';
+  updateSyncButtonUi();
   renderSyncBanner();
+
+  let selectionChanged = false;
+  let selectedContentChangedRemotely = false;
 
   try {
     const notes = await syncDriveFolder(
@@ -424,19 +523,14 @@ async function syncWithGoogleDrive(forceFull = false): Promise<void> {
         renderSyncBanner();
       },
     );
-    state.notes = notes;
     state.folders = getDiscoveredDriveFolders();
-    if (state.selectedNotePath && !state.notes.some((n) => n.pathLower === state.selectedNotePath)) {
-      state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
-    } else if (!state.selectedNotePath && state.notes.length > 0) {
-      state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
-    }
+    ({ selectionChanged, selectedContentChangedRemotely } = mergeSyncedNotes(notes));
     state.syncMessage = null;
   } catch (err) {
     state.syncMessage = err instanceof Error ? err.message : String(err);
   } finally {
     state.syncing = false;
-    renderApp();
+    refreshAfterSync(selectionChanged, selectedContentChangedRemotely);
   }
 }
 
@@ -459,21 +553,22 @@ async function refreshLocalFolder(): Promise<void> {
   if (state.mode !== 'local' || state.syncing) return;
   state.syncing = true;
   state.syncMessage = 'Rescanning local folder...';
+  updateSyncButtonUi();
   renderSyncBanner();
+
+  let selectionChanged = false;
+  let selectedContentChangedRemotely = false;
+
   try {
-    state.notes = await rescanLocalFolder();
+    const notes = await rescanLocalFolder();
     state.folders = getLocalSession()?.folders ?? [];
-    if (state.selectedNotePath && !state.notes.some((n) => n.pathLower === state.selectedNotePath)) {
-      state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
-    } else if (!state.selectedNotePath && state.notes.length > 0) {
-      state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
-    }
+    ({ selectionChanged, selectedContentChangedRemotely } = mergeSyncedNotes(notes));
     state.syncMessage = null;
   } catch (err) {
     state.syncMessage = err instanceof Error ? err.message : String(err);
   } finally {
     state.syncing = false;
-    renderApp();
+    refreshAfterSync(selectionChanged, selectedContentChangedRemotely);
   }
 }
 
@@ -481,6 +576,7 @@ async function openLocalFolder(): Promise<void> {
   try {
     state.authError = null;
     const { session, notes } = await openLocalFolderPicker();
+    dirtyNotePaths.clear();
     state.mode = 'local';
     state.folderPath = `/${session.folderName}`;
     state.localWritable = session.writable;
@@ -508,6 +604,7 @@ async function openLocalFolder(): Promise<void> {
 async function openLocalFolderFallback(files: FileList): Promise<void> {
   if (!files || files.length === 0) return;
   const { session, notes } = await openLocalFolderFromFileList(files);
+  dirtyNotePaths.clear();
   state.mode = 'local';
   state.folderPath = `/${session.folderName}`;
   state.localWritable = false;
@@ -521,7 +618,55 @@ async function openLocalFolderFallback(files: FileList): Promise<void> {
   renderApp();
 }
 
-async function saveCurrentNote(overwrite = false): Promise<void> {
+function applySavedMetadata(
+  targetPath: string,
+  snapshotContent: string,
+  updated: Note,
+): { editedDuringSave: boolean; liveNote: Note | null } {
+  const liveNote = state.notes.find((n) => n.pathLower === targetPath) ?? null;
+  if (!liveNote) {
+    dirtyNotePaths.delete(targetPath);
+    return { editedDuringSave: false, liveNote: null };
+  }
+
+  const editedDuringSave = liveNote.content !== snapshotContent;
+
+  // Update metadata in place so any closures/references stay attached and newer edits are preserved
+  liveNote.id = updated.id;
+  liveNote.pathLower = updated.pathLower;
+  liveNote.pathDisplay = updated.pathDisplay;
+  liveNote.name = updated.name;
+  liveNote.rev = updated.rev;
+  liveNote.serverModified = updated.serverModified;
+
+  if (updated.pathLower !== targetPath) {
+    dirtyNotePaths.delete(targetPath);
+    if (state.selectedNotePath === targetPath) {
+      state.selectedNotePath = updated.pathLower;
+    }
+  }
+
+  if (editedDuringSave) {
+    dirtyNotePaths.add(liveNote.pathLower);
+    if (state.selectedNotePath === liveNote.pathLower) {
+      state.saveState = 'unsaved';
+      updateSaveBadge();
+      if (autosaveTimer === null) {
+        scheduleAutosave();
+      }
+    }
+  } else {
+    dirtyNotePaths.delete(liveNote.pathLower);
+    if (state.selectedNotePath === liveNote.pathLower) {
+      state.saveState = 'saved';
+      updateSaveBadge();
+    }
+  }
+
+  return { editedDuringSave, liveNote };
+}
+
+async function performSaveCurrentNote(overwrite: boolean): Promise<void> {
   const note = getSelectedNote();
   if (!note) return;
 
@@ -530,8 +675,13 @@ async function saveCurrentNote(overwrite = false): Promise<void> {
     autosaveTimer = null;
   }
 
+  const targetPath = note.pathLower;
+  const snapshotContent = note.content;
+  const snapshotNote: Note = { ...note };
+
   if (state.mode === 'demo') {
     note.serverModified = new Date().toISOString();
+    dirtyNotePaths.delete(targetPath);
     state.saveState = 'saved';
     updateSaveBadge();
     return;
@@ -540,6 +690,7 @@ async function saveCurrentNote(overwrite = false): Promise<void> {
   if (state.mode === 'local') {
     if (!state.localWritable) {
       note.serverModified = new Date().toISOString();
+      dirtyNotePaths.delete(targetPath);
       state.saveState = 'saved';
       updateSaveBadge();
       return;
@@ -547,16 +698,15 @@ async function saveCurrentNote(overwrite = false): Promise<void> {
     state.saveState = 'saving';
     updateSaveBadge();
     try {
-      const updated = await saveLocalNote(note);
-      const idx = state.notes.findIndex((n) => n.pathLower === note.pathLower);
-      if (idx !== -1) state.notes[idx] = updated;
-      state.saveState = 'saved';
-      updateSaveBadge();
+      const updated = await saveLocalNote(snapshotNote);
+      applySavedMetadata(targetPath, snapshotContent, updated);
       renderNoteListOnly();
     } catch (err) {
-      state.saveState = 'error';
+      if (state.selectedNotePath === targetPath) {
+        state.saveState = 'error';
+        updateSaveBadge();
+      }
       state.syncMessage = err instanceof Error ? err.message : String(err);
-      updateSaveBadge();
       renderSyncBanner();
     }
     return;
@@ -566,16 +716,15 @@ async function saveCurrentNote(overwrite = false): Promise<void> {
     state.saveState = 'saving';
     updateSaveBadge();
     try {
-      const updated = await saveDriveNote(note);
-      const idx = state.notes.findIndex((n) => n.pathLower === note.pathLower);
-      if (idx !== -1) state.notes[idx] = updated;
-      state.saveState = 'saved';
-      updateSaveBadge();
+      const updated = await saveDriveNote(snapshotNote);
+      applySavedMetadata(targetPath, snapshotContent, updated);
       renderNoteListOnly();
     } catch (err) {
-      state.saveState = 'error';
+      if (state.selectedNotePath === targetPath) {
+        state.saveState = 'error';
+        updateSaveBadge();
+      }
       state.syncMessage = err instanceof Error ? err.message : String(err);
-      updateSaveBadge();
       renderSyncBanner();
     }
     return;
@@ -585,31 +734,81 @@ async function saveCurrentNote(overwrite = false): Promise<void> {
   updateSaveBadge();
 
   try {
-    const updated = await uploadNote(note.pathDisplay, note.content, {
-      rev: overwrite ? undefined : note.rev,
+    const updated = await uploadNote(snapshotNote.pathDisplay, snapshotContent, {
+      rev: overwrite ? undefined : snapshotNote.rev,
       overwrite,
     });
-    const idx = state.notes.findIndex((n) => n.pathLower === note.pathLower);
-    if (idx !== -1) {
-      state.notes[idx] = updated;
-    }
-    state.selectedNotePath = updated.pathLower;
+    applySavedMetadata(targetPath, snapshotContent, updated);
     await saveCachedNote(updated);
-    state.saveState = 'saved';
-    updateSaveBadge();
     renderNoteListOnly();
   } catch (err) {
     if (err instanceof ConflictError) {
-      state.saveState = 'conflict';
-      updateSaveBadge();
-      openConflictDialog();
+      if (state.selectedNotePath === targetPath) {
+        state.saveState = 'conflict';
+        updateSaveBadge();
+        openConflictDialog();
+      }
     } else {
-      state.saveState = 'error';
+      if (state.selectedNotePath === targetPath) {
+        state.saveState = 'error';
+        updateSaveBadge();
+      }
       state.syncMessage = err instanceof Error ? err.message : String(err);
-      updateSaveBadge();
       renderSyncBanner();
     }
   }
+}
+
+async function saveCurrentNote(overwrite = false): Promise<void> {
+  if (activeSavePromise) {
+    pendingSaveRequested = true;
+    pendingSaveOverwrite = pendingSaveOverwrite || overwrite;
+    await activeSavePromise;
+    return;
+  }
+
+  const run = (async () => {
+    await performSaveCurrentNote(overwrite);
+  })();
+  activeSavePromise = run;
+
+  try {
+    await run;
+  } finally {
+    activeSavePromise = null;
+  }
+
+  if (pendingSaveRequested) {
+    const nextOverwrite = pendingSaveOverwrite;
+    pendingSaveRequested = false;
+    pendingSaveOverwrite = false;
+    const active = getSelectedNote();
+    if (active && (dirtyNotePaths.has(active.pathLower) || nextOverwrite)) {
+      await saveCurrentNote(nextOverwrite);
+    }
+  }
+}
+
+async function flushPendingSave(): Promise<void> {
+  if (
+    state.saveState === 'unsaved' ||
+    state.saveState === 'saving' ||
+    activeSavePromise !== null ||
+    (state.selectedNotePath !== null && dirtyNotePaths.has(state.selectedNotePath))
+  ) {
+    await saveCurrentNote(false);
+  }
+}
+
+function applyNoteEdit(notePath: string, val: string): Note | null {
+  const liveNote = state.notes.find((n) => n.pathLower === notePath) ?? null;
+  if (!liveNote) return null;
+  liveNote.content = val;
+  liveNote.title = extractNoteTitle(val, liveNote.name);
+  liveNote.snippet = extractNoteSnippet(val, liveNote.title, liveNote.name);
+  liveNote.tags = extractTags(val, liveNote.name);
+  dirtyNotePaths.add(liveNote.pathLower);
+  return liveNote;
 }
 
 function scheduleAutosave(): void {
@@ -826,6 +1025,7 @@ async function deleteSelectedNote(): Promise<void> {
     }
   }
 
+  dirtyNotePaths.delete(note.pathLower);
   state.notes = state.notes.filter((n) => n.pathLower !== note.pathLower);
   const remaining = getFilteredNotes();
   state.selectedNotePath = remaining[0]?.pathLower ?? null;
@@ -1195,6 +1395,7 @@ function wireDialogs(): void {
     }
     if (state.mode === 'gdrive') {
       settingsDialog.close();
+      dirtyNotePaths.clear();
       state.notes = [];
       state.selectedNotePath = null;
       await syncWithGoogleDrive(true);
@@ -1207,6 +1408,7 @@ function wireDialogs(): void {
     settingsDialog.close();
     if (state.mode === 'dropbox' && changed) {
       await clearCache();
+      dirtyNotePaths.clear();
       state.notes = [];
       state.selectedNotePath = null;
       await syncWithDropbox(true);
@@ -1217,6 +1419,7 @@ function wireDialogs(): void {
 
   signOutBtn.addEventListener('click', async () => {
     settingsDialog.close();
+    dirtyNotePaths.clear();
     if (state.mode === 'local') {
       closeLocalSession();
     } else if (state.mode === 'gdrive') {
@@ -1282,7 +1485,14 @@ function wireDialogs(): void {
         note.title = extractNoteTitle(freshText, note.name);
         note.snippet = extractNoteSnippet(freshText, note.title, note.name);
         note.tags = extractTags(freshText, note.name);
+        dirtyNotePaths.delete(note.pathLower);
         state.saveState = 'saved';
+        updateSaveBadge();
+        if (bearEditor && state.editorMode !== 'preview' && !isCanvasFile(note.name)) {
+          bearEditor.setDoc(freshText);
+        } else if (state.editorMode === 'preview' && !isCanvasFile(note.name)) {
+          void updatePreview(freshText);
+        }
         await syncWithDropbox(false);
       } catch (err) {
         state.syncMessage = err instanceof Error ? err.message : String(err);
@@ -1751,9 +1961,7 @@ function preprocessMarkdownForRead(markdown: string): {
 }
 
 async function openOrCreateWikilink(target: string): Promise<void> {
-  if (state.saveState === 'unsaved') {
-    await saveCurrentNote(false);
-  }
+  await flushPendingSave();
   const existing = resolveNoteByWikilink(target, state.notes);
   if (existing) {
     state.selectedNotePath = existing.pathLower;
@@ -2093,9 +2301,7 @@ function renderNoteBreadcrumbs(note: Note): void {
 
   for (const btn of container.querySelectorAll<HTMLButtonElement>('[data-crumb-note]')) {
     btn.addEventListener('click', async () => {
-      if (state.saveState === 'unsaved') {
-        await saveCurrentNote(false);
-      }
+      await flushPendingSave();
       state.selectedNotePath = btn.dataset.crumbNote!;
       state.filter = { kind: 'all' };
       state.searchQuery = '';
@@ -2264,9 +2470,7 @@ function renderNoteInsidePanel(
   // Open child note clicks
   for (const btn of container.querySelectorAll<HTMLButtonElement>('[data-inside-note]')) {
     btn.addEventListener('click', async () => {
-      if (state.saveState === 'unsaved') {
-        await saveCurrentNote(false);
-      }
+      await flushPendingSave();
       state.selectedNotePath = btn.dataset.insideNote!;
       state.filter = { kind: 'all' };
       state.searchQuery = '';
@@ -2344,9 +2548,7 @@ function renderNoteInsidePanel(
       e.preventDefault();
       const val = input?.value.trim() ?? '';
       if (!val) return;
-      if (state.saveState === 'unsaved') {
-        await saveCurrentNote(false);
-      }
+      await flushPendingSave();
       if (inlineCreate.mode === 'folder') {
         await createFolderInside(inlineCreate.targetFolder, val);
       } else {
@@ -2388,9 +2590,7 @@ function renderBacklinksPanel(note: Note): void {
 
   for (const btn of container.querySelectorAll<HTMLButtonElement>('[data-backlink-path]')) {
     btn.addEventListener('click', async () => {
-      if (state.saveState === 'unsaved') {
-        await saveCurrentNote(false);
-      }
+      await flushPendingSave();
       state.selectedNotePath = btn.dataset.backlinkPath!;
       state.saveState = 'saved';
       state.mobilePane = 'editor';
@@ -2481,11 +2681,18 @@ function wireNoteListClicks(): void {
 
   for (const card of appRoot.querySelectorAll<HTMLElement>('[data-note-path]')) {
     const openCard = async () => {
-      if (state.saveState === 'unsaved') {
-        await saveCurrentNote(false);
+      const targetPath = card.dataset.notePath!;
+      if (targetPath === state.selectedNotePath) {
+        if (state.mobilePane !== 'editor') {
+          state.mobilePane = 'editor';
+          const ws = appRoot.querySelector<HTMLElement>('.workspace');
+          if (ws) ws.dataset.mobilePane = 'editor';
+        }
+        return;
       }
-      state.selectedNotePath = card.dataset.notePath!;
-      state.saveState = 'saved';
+      await flushPendingSave();
+      state.selectedNotePath = targetPath;
+      state.saveState = dirtyNotePaths.has(targetPath) ? 'unsaved' : 'saved';
       state.mobilePane = 'editor';
       renderApp();
     };
@@ -2895,22 +3102,43 @@ function renderWorkspace(): void {
       }
     });
     document.getElementById('pin-note-btn')?.addEventListener('click', () => {
-      if (state.pinnedNotes.has(activeNote.pathLower)) {
-        state.pinnedNotes.delete(activeNote.pathLower);
+      const currentPath = state.selectedNotePath ?? activeNote.pathLower;
+      if (state.pinnedNotes.has(currentPath)) {
+        state.pinnedNotes.delete(currentPath);
       } else {
-        state.pinnedNotes.add(activeNote.pathLower);
+        state.pinnedNotes.add(currentPath);
       }
       saveStringSet(PINNED_NOTES_KEY, state.pinnedNotes);
-      renderWorkspace();
+      const pinned = state.pinnedNotes.has(currentPath);
+      const btn = document.getElementById('pin-note-btn');
+      if (btn) {
+        btn.classList.toggle('active', pinned);
+        btn.setAttribute('aria-pressed', String(pinned));
+        btn.setAttribute('title', pinned ? 'Unpin note' : 'Pin note to top');
+        btn.setAttribute('aria-label', pinned ? 'Unpin note' : 'Pin note');
+        btn.querySelector('svg')?.setAttribute('fill', pinned ? 'currentColor' : 'none');
+      }
+      renderNoteListOnly();
     });
     document.getElementById('star-note-btn')?.addEventListener('click', () => {
-      if (state.starredNotes.has(activeNote.pathLower)) {
-        state.starredNotes.delete(activeNote.pathLower);
+      const currentPath = state.selectedNotePath ?? activeNote.pathLower;
+      if (state.starredNotes.has(currentPath)) {
+        state.starredNotes.delete(currentPath);
       } else {
-        state.starredNotes.add(activeNote.pathLower);
+        state.starredNotes.add(currentPath);
       }
       saveStringSet(STARRED_NOTES_KEY, state.starredNotes);
-      renderWorkspace();
+      const starred = state.starredNotes.has(currentPath);
+      const btn = document.getElementById('star-note-btn');
+      if (btn) {
+        btn.classList.toggle('starred-active', starred);
+        btn.setAttribute('aria-pressed', String(starred));
+        btn.setAttribute('title', starred ? 'Remove star' : 'Star note');
+        btn.setAttribute('aria-label', starred ? 'Remove star' : 'Star note');
+        btn.querySelector('svg')?.setAttribute('fill', starred ? 'currentColor' : 'none');
+      }
+      renderSidebarOnly();
+      renderNoteListOnly();
     });
     document.getElementById('delete-note-btn')?.addEventListener('click', openDeleteDialog);
 
@@ -2930,16 +3158,14 @@ function renderWorkspace(): void {
         doc: activeNote.content,
         editable: true,
         onChange: (val) => {
-          activeNote.content = val;
-          activeNote.title = extractNoteTitle(val, activeNote.name);
-          activeNote.snippet = extractNoteSnippet(val, activeNote.title, activeNote.name);
-          activeNote.tags = extractTags(val, activeNote.name);
+          const liveNote = applyNoteEdit(state.selectedNotePath ?? activeNote.pathLower, val);
+          if (!liveNote) return;
 
           scheduleAutosave();
           renderSidebarOnly();
           renderNoteListOnly();
-          renderEditorFooterTags(activeNote);
-          renderBacklinksPanel(activeNote);
+          renderEditorFooterTags(liveNote);
+          renderBacklinksPanel(liveNote);
         },
         onWikilinkClick: (target) => {
           void openOrCreateWikilink(target);
@@ -2957,16 +3183,14 @@ function renderWorkspace(): void {
         doc: activeNote.content,
         liveMode: !activeIsCanvas && state.editorMode === 'live',
         onChange: (val) => {
-          activeNote.content = val;
-          activeNote.title = extractNoteTitle(val, activeNote.name);
-          activeNote.snippet = extractNoteSnippet(val, activeNote.title, activeNote.name);
-          activeNote.tags = extractTags(val, activeNote.name);
+          const liveNote = applyNoteEdit(state.selectedNotePath ?? activeNote.pathLower, val);
+          if (!liveNote) return;
 
           scheduleAutosave();
           renderSidebarOnly();
           renderNoteListOnly();
-          renderEditorFooterTags(activeNote);
-          renderBacklinksPanel(activeNote);
+          renderEditorFooterTags(liveNote);
+          renderBacklinksPanel(liveNote);
         },
         onTagClick: (tag) => {
           state.filter = { kind: 'tag', tag };
@@ -3031,7 +3255,12 @@ window.addEventListener('keydown', (e) => {
 
 // Auto-sync when returning to the tab
 window.addEventListener('focus', () => {
-  if (state.mode === 'dropbox' && state.saveState === 'saved') {
+  if (
+    state.mode === 'dropbox' &&
+    state.saveState === 'saved' &&
+    activeSavePromise === null &&
+    dirtyNotePaths.size === 0
+  ) {
     void syncWithDropbox(false);
   }
 });
