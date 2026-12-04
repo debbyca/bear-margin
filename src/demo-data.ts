@@ -9,8 +9,8 @@ function makeDemoNote(
 ): Note {
   const pathDisplay = `/Notes/${name}`;
   const title = extractNoteTitle(content, name);
-  const snippet = extractNoteSnippet(content, title);
-  const tags = extractTags(content);
+  const snippet = extractNoteSnippet(content, title, name);
+  const tags = extractTags(content, name);
   const modified = new Date(Date.now() - hoursAgo * 3600 * 1000).toISOString();
   return {
     id,
@@ -122,6 +122,92 @@ Favorite quote this week:
 This note has no tags yet, so it appears under **Untagged** in the sidebar.
 
 Try adding \`#ideas/app\` anywhere in this text and watch the tag tree update live!`,
+    ),
+    makeDemoNote(
+      'demo-7',
+      'Product Architecture.canvas',
+      1,
+      JSON.stringify(
+        {
+          nodes: [
+            {
+              id: 'grp-workspace',
+              type: 'group',
+              x: -40,
+              y: -50,
+              width: 720,
+              height: 410,
+              color: '5',
+              label: 'Workspace Architecture',
+            },
+            {
+              id: 'node-intro',
+              type: 'text',
+              x: 0,
+              y: 10,
+              width: 280,
+              height: 150,
+              color: '6',
+              text: '### Visual Canvas\n\nDouble-click any card to edit Markdown, drag corners to resize, or click **Draw Arrow** to connect cards.\n\nSee [[Q4 Launch Checklist]] #work/projects/dropbox-bear',
+            },
+            {
+              id: 'node-file',
+              type: 'file',
+              x: 340,
+              y: 10,
+              width: 300,
+              height: 180,
+              file: 'Welcome to Dropbox Bear.md',
+            },
+            {
+              id: 'node-link',
+              type: 'link',
+              x: 0,
+              y: 210,
+              width: 280,
+              height: 110,
+              color: '4',
+              url: 'https://jsoncanvas.org',
+            },
+            {
+              id: 'node-sync',
+              type: 'text',
+              x: 340,
+              y: 225,
+              width: 300,
+              height: 100,
+              color: '3',
+              text: '**Portable Format**\n\nSaved as standard `.canvas` JSON compatible with Obsidian.',
+            },
+          ],
+          edges: [
+            {
+              id: 'edge-1',
+              fromNode: 'node-intro',
+              fromSide: 'right',
+              toNode: 'node-file',
+              toSide: 'left',
+              label: 'references',
+            },
+            {
+              id: 'edge-2',
+              fromNode: 'node-intro',
+              fromSide: 'bottom',
+              toNode: 'node-link',
+              toSide: 'top',
+            },
+            {
+              id: 'edge-3',
+              fromNode: 'node-file',
+              fromSide: 'bottom',
+              toNode: 'node-sync',
+              toSide: 'top',
+            },
+          ],
+        },
+        null,
+        2,
+      ),
     ),
   ];
 }

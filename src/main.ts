@@ -1,6 +1,7 @@
 import { marked } from 'marked';
 import './styles.css';
 import { BearEditor, getCalloutMeta } from './bear-editor';
+import { CanvasEditor, getCanvasCounts } from './canvas-editor';
 import {
   clearCache,
   deleteCachedNote,
@@ -68,6 +69,7 @@ import {
   extractNoteTitle,
   extractTags,
   hasOpenTodo,
+  isCanvasFile,
   noteMatchesTag,
 } from './tags';
 import {
@@ -216,6 +218,8 @@ const state: AppState = {
 
 let autosaveTimer: number | null = null;
 let bearEditor: BearEditor | null = null;
+let canvasEditor: CanvasEditor | null = null;
+let newFileKind: 'markdown' | 'canvas' = 'markdown';
 const appRoot = document.getElementById('app')!;
 
 // ---------- Theme & Font Size Management ----------
@@ -398,7 +402,10 @@ async function syncWithGoogleDrive(forceFull = false): Promise<void> {
 }
 
 function downloadNoteAsFile(note: Note): void {
-  const blob = new Blob([note.content], { type: 'text/markdown;charset=utf-8' });
+  const mime = isCanvasFile(note.name)
+    ? 'application/json;charset=utf-8'
+    : 'text/markdown;charset=utf-8';
+  const blob = new Blob([note.content], { type: mime });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -574,11 +581,45 @@ function scheduleAutosave(): void {
   }, 1200);
 }
 
-async function createNewNote(rawTitle: string, rawTags: string): Promise<void> {
-  const cleanTitle = rawTitle.trim().replace(/\.md$/i, '') || 'Untitled Note';
-  const safeFilename = cleanTitle.replace(/[\\/:*?"<>|]/g, '-') + '.md';
-  const tagsLine = rawTags.trim() ? `\n\n${rawTags.trim()}` : '';
-  const initialContent = `# ${cleanTitle}${tagsLine}\n\n`;
+async function createNewNote(
+  rawTitle: string,
+  rawTags: string,
+  kind: 'markdown' | 'canvas' = 'markdown',
+): Promise<void> {
+  const inferredCanvas = kind === 'canvas' || /\.canvas$/i.test(rawTitle.trim());
+  const cleanTitle =
+    rawTitle.trim().replace(/\.(md|markdown|canvas)$/i, '') ||
+    (inferredCanvas ? 'Untitled Canvas' : 'Untitled Note');
+  const ext = inferredCanvas ? '.canvas' : '.md';
+  const safeFilename = cleanTitle.replace(/[\\/:*?"<>|]/g, '-') + ext;
+
+  let initialContent: string;
+  if (inferredCanvas) {
+    const starterText = rawTags.trim()
+      ? `# ${cleanTitle}\n\n${rawTags.trim()}`
+      : `# ${cleanTitle}\n\nDouble-click to edit`;
+    initialContent = JSON.stringify(
+      {
+        nodes: [
+          {
+            id: Math.random().toString(16).slice(2, 18),
+            type: 'text',
+            x: 0,
+            y: 0,
+            width: 280,
+            height: 140,
+            text: starterText,
+          },
+        ],
+        edges: [],
+      },
+      null,
+      2,
+    );
+  } else {
+    const tagsLine = rawTags.trim() ? `\n\n${rawTags.trim()}` : '';
+    initialContent = `# ${cleanTitle}${tagsLine}\n\n`;
+  }
 
   const folder = normalizeFolderPath(state.folderPath);
   const targetPath = `${folder}/${safeFilename}`;
@@ -594,8 +635,8 @@ async function createNewNote(rawTitle: string, rawTags: string): Promise<void> {
       serverModified: new Date().toISOString(),
       content: initialContent,
       title: extractNoteTitle(initialContent, safeFilename),
-      snippet: extractNoteSnippet(initialContent, cleanTitle),
-      tags: extractTags(initialContent),
+      snippet: extractNoteSnippet(initialContent, cleanTitle, safeFilename),
+      tags: extractTags(initialContent, safeFilename),
     };
     state.notes.unshift(note);
     state.selectedNotePath = note.pathLower;
@@ -776,10 +817,26 @@ function openSettingsDialog(): void {
   dialog.showModal();
 }
 
+function setNewFileKind(kind: 'markdown' | 'canvas'): void {
+  newFileKind = kind;
+  const dialog = document.getElementById('new-note-dialog');
+  if (!dialog) return;
+  for (const btn of dialog.querySelectorAll<HTMLButtonElement>('[data-new-file-kind]')) {
+    btn.classList.toggle('active', btn.dataset.newFileKind === kind);
+  }
+  const titleEl = document.getElementById('new-note-title');
+  const submitBtn = document.getElementById('new-note-submit-btn');
+  const nameInput = document.getElementById('new-note-name') as HTMLInputElement | null;
+  if (titleEl) titleEl.textContent = kind === 'canvas' ? 'New Canvas' : 'New Note';
+  if (submitBtn) submitBtn.textContent = kind === 'canvas' ? 'Create Canvas' : 'Create Note';
+  if (nameInput) nameInput.placeholder = kind === 'canvas' ? 'System Diagram' : 'Project Ideas';
+}
+
 function openNewNoteDialog(): void {
   const dialog = document.getElementById('new-note-dialog') as HTMLDialogElement;
   const nameInput = document.getElementById('new-note-name') as HTMLInputElement;
   const tagsInput = document.getElementById('new-note-tags') as HTMLInputElement;
+  setNewFileKind('markdown');
   nameInput.value = '';
   tagsInput.value = state.filter.kind === 'tag' ? `#${state.filter.tag}` : '';
   dialog.showModal();
@@ -1084,13 +1141,19 @@ function wireDialogs(): void {
   const newNoteDialog = document.getElementById('new-note-dialog') as HTMLDialogElement;
   const newNoteForm = document.getElementById('new-note-form') as HTMLFormElement;
   const newNoteCancel = document.getElementById('new-note-cancel-btn') as HTMLButtonElement;
+  for (const btn of newNoteDialog.querySelectorAll<HTMLButtonElement>('[data-new-file-kind]')) {
+    btn.addEventListener('click', () => {
+      setNewFileKind((btn.dataset.newFileKind as 'markdown' | 'canvas') || 'markdown');
+    });
+  }
   newNoteCancel.addEventListener('click', () => newNoteDialog.close());
   newNoteForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const nameInput = document.getElementById('new-note-name') as HTMLInputElement;
     const tagsInput = document.getElementById('new-note-tags') as HTMLInputElement;
+    const chosenKind = newFileKind;
     newNoteDialog.close();
-    await createNewNote(nameInput.value, tagsInput.value);
+    await createNewNote(nameInput.value, tagsInput.value, chosenKind);
   });
 
   // Delete dialog
@@ -1118,8 +1181,8 @@ function wireDialogs(): void {
         const freshText = await downloadFileText(note.pathLower);
         note.content = freshText;
         note.title = extractNoteTitle(freshText, note.name);
-        note.snippet = extractNoteSnippet(freshText, note.title);
-        note.tags = extractTags(freshText);
+        note.snippet = extractNoteSnippet(freshText, note.title, note.name);
+        note.tags = extractTags(freshText, note.name);
         state.saveState = 'saved';
         await syncWithDropbox(false);
       } catch (err) {
@@ -1383,6 +1446,7 @@ function renderNoteCardsHtml(notes: Note[]): string {
       const isActive = note.pathLower === state.selectedNotePath;
       const isPinned = state.pinnedNotes.has(note.pathLower);
       const isStarred = state.starredNotes.has(note.pathLower);
+      const isCanvas = isCanvasFile(note.name);
       const tagBadges = note.tags
         .slice(0, 2)
         .map((t) => `<span class="note-card-tag">#${escapeHtml(t)}</span>`)
@@ -1390,8 +1454,10 @@ function renderNoteCardsHtml(notes: Note[]): string {
       const extraCount = note.tags.length > 2 ? `<span>+${note.tags.length - 2}</span>` : '';
 
       const statusIcons =
-        isPinned || isStarred
+        isPinned || isStarred || isCanvas
           ? `<span class="note-card-badges">${
+              isCanvas ? '<span class="note-card-kind-badge">Canvas</span>' : ''
+            }${
               isPinned
                 ? '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-label="Pinned"><path d="M16 3l5 5-4 4 1 6-5-5-6 6-1-1 6-6-5-5 6 1 4-4z"/></svg>'
                 : ''
@@ -1890,8 +1956,13 @@ function renderEditorFooterTags(note: Note): void {
     }
   }
   if (statsEl) {
-    const words = countWords(note.content);
-    statsEl.textContent = `${words} ${words === 1 ? 'word' : 'words'} · ${note.content.length} chars`;
+    if (isCanvasFile(note.name)) {
+      const counts = getCanvasCounts(note.content);
+      statsEl.textContent = `${counts.nodes} ${counts.nodes === 1 ? 'card' : 'cards'} · ${counts.edges} ${counts.edges === 1 ? 'link' : 'links'}`;
+    } else {
+      const words = countWords(note.content);
+      statsEl.textContent = `${words} ${words === 1 ? 'word' : 'words'} · ${note.content.length} chars`;
+    }
   }
 }
 
@@ -1984,13 +2055,18 @@ function renderWorkspace(): void {
     bearEditor.destroy();
     bearEditor = null;
   }
+  if (canvasEditor) {
+    canvasEditor.destroy();
+    canvasEditor = null;
+  }
 
   const tagTree = buildTagTree(state.notes);
   const starredCount = state.notes.filter((n) => state.starredNotes.has(n.pathLower)).length;
-  const todoCount = state.notes.filter((n) => hasOpenTodo(n.content)).length;
+  const todoCount = state.notes.filter((n) => hasOpenTodo(n.content, n.name)).length;
   const untaggedCount = state.notes.filter((n) => n.tags.length === 0).length;
   const filteredNotes = getFilteredNotes();
   const activeNote = getSelectedNote();
+  const activeIsCanvas = activeNote ? isCanvasFile(activeNote.name) : false;
   const activePinned = activeNote ? state.pinnedNotes.has(activeNote.pathLower) : false;
   const activeStarred = activeNote ? state.starredNotes.has(activeNote.pathLower) : false;
 
@@ -2134,13 +2210,24 @@ function renderWorkspace(): void {
             <div class="editor-toolbar-right">
               <span id="save-badge" class="save-badge" data-state="${state.saveState}"></span>
               <div class="segmented" role="group" aria-label="Editor view mode">
-                <button type="button" data-editor-mode="live" class="${state.editorMode === 'live' ? 'active' : ''}">Live</button>
-                <button type="button" data-editor-mode="source" class="${state.editorMode === 'source' ? 'active' : ''}">Source</button>
-                <button type="button" data-editor-mode="preview" class="${state.editorMode === 'preview' ? 'active' : ''}">Read</button>
+                ${
+                  activeIsCanvas
+                    ? `
+                  <button type="button" data-editor-mode="live" class="${state.editorMode !== 'source' ? 'active' : ''}">Canvas</button>
+                  <button type="button" data-editor-mode="source" class="${state.editorMode === 'source' ? 'active' : ''}">JSON</button>
+                `
+                    : `
+                  <button type="button" data-editor-mode="live" class="${state.editorMode === 'live' ? 'active' : ''}">Live</button>
+                  <button type="button" data-editor-mode="source" class="${state.editorMode === 'source' ? 'active' : ''}">Source</button>
+                  <button type="button" data-editor-mode="preview" class="${state.editorMode === 'preview' ? 'active' : ''}">Read</button>
+                `
+                }
               </div>
               <button type="button" id="save-now-btn" class="btn-secondary" style="padding: 5px 10px; font-size: 12px;" title="${
-                state.mode === 'local' && !state.localWritable ? 'Download edited .md file' : 'Save (Cmd/Ctrl+S)'
-              }">${state.mode === 'local' && !state.localWritable ? 'Download .md' : 'Save'}</button>
+                state.mode === 'local' && !state.localWritable
+                  ? `Download edited ${activeIsCanvas ? '.canvas' : '.md'} file`
+                  : 'Save (Cmd/Ctrl+S)'
+              }">${state.mode === 'local' && !state.localWritable ? (activeIsCanvas ? 'Download .canvas' : 'Download .md') : 'Save'}</button>
               <button
                 type="button"
                 id="pin-note-btn"
@@ -2167,14 +2254,16 @@ function renderWorkspace(): void {
             </div>
           </div>
 
-          <div class="editor-body" data-mode="${state.editorMode}">
+          <div class="editor-body ${activeIsCanvas && state.editorMode !== 'source' ? 'is-canvas' : ''}" data-mode="${state.editorMode}">
             ${
-              state.editorMode !== 'preview'
-                ? `<div id="bear-editor-host" class="bear-editor-host"></div>`
-                : `<div class="read-layout">
-                     <div class="preview-pane"><article id="markdown-preview" class="markdown-body"></article></div>
-                     <aside id="read-toc" class="read-toc" hidden></aside>
-                   </div>`
+              activeIsCanvas && state.editorMode !== 'source'
+                ? `<div id="canvas-editor-host" class="canvas-editor-host"></div>`
+                : state.editorMode !== 'preview'
+                  ? `<div id="bear-editor-host" class="bear-editor-host"></div>`
+                  : `<div class="read-layout">
+                       <div class="preview-pane"><article id="markdown-preview" class="markdown-body"></article></div>
+                       <aside id="read-toc" class="read-toc" hidden></aside>
+                     </div>`
             }
           </div>
 
@@ -2287,8 +2376,8 @@ function renderWorkspace(): void {
         state.editorMode = nextMode;
         localStorage.setItem(EDITOR_MODE_KEY, state.editorMode);
 
-        // If switching between live and source while BearEditor is mounted, reconfigure in place
-        if (bearEditor && prevMode !== 'preview' && nextMode !== 'preview') {
+        // If switching between live and source while BearEditor is mounted on a Markdown note, reconfigure in place
+        if (!activeIsCanvas && bearEditor && prevMode !== 'preview' && nextMode !== 'preview') {
           bearEditor.setLiveMode(nextMode === 'live');
           for (const b of appRoot.querySelectorAll<HTMLButtonElement>('[data-editor-mode]')) {
             b.classList.toggle('active', b.dataset.editorMode === nextMode);
@@ -2326,17 +2415,53 @@ function renderWorkspace(): void {
     });
     document.getElementById('delete-note-btn')?.addEventListener('click', openDeleteDialog);
 
+    const resolveImg =
+      state.mode === 'dropbox'
+        ? (src: string) => resolveDropboxImageUrl(src, activeNote.pathDisplay)
+        : state.mode === 'gdrive'
+          ? (src: string) => resolveDriveImageUrl(src, activeNote.pathDisplay)
+          : state.mode === 'local'
+            ? (src: string) => resolveLocalImageUrl(src, activeNote.pathDisplay)
+            : undefined;
+
+    const canvasHost = document.getElementById('canvas-editor-host');
+    if (canvasHost && activeIsCanvas) {
+      canvasEditor = new CanvasEditor({
+        parent: canvasHost,
+        doc: activeNote.content,
+        editable: true,
+        onChange: (val) => {
+          activeNote.content = val;
+          activeNote.title = extractNoteTitle(val, activeNote.name);
+          activeNote.snippet = extractNoteSnippet(val, activeNote.title, activeNote.name);
+          activeNote.tags = extractTags(val, activeNote.name);
+
+          scheduleAutosave();
+          renderSidebarOnly();
+          renderNoteListOnly();
+          renderEditorFooterTags(activeNote);
+          renderBacklinksPanel(activeNote);
+        },
+        onWikilinkClick: (target) => {
+          void openOrCreateWikilink(target);
+        },
+        resolveFileNote: (filePath) => resolveNoteByWikilink(filePath, state.notes),
+        resolveImageUrl: resolveImg,
+        listVaultFiles: () => state.notes,
+      });
+    }
+
     const editorHost = document.getElementById('bear-editor-host');
     if (editorHost) {
       bearEditor = new BearEditor({
         parent: editorHost,
         doc: activeNote.content,
-        liveMode: state.editorMode === 'live',
+        liveMode: !activeIsCanvas && state.editorMode === 'live',
         onChange: (val) => {
           activeNote.content = val;
           activeNote.title = extractNoteTitle(val, activeNote.name);
-          activeNote.snippet = extractNoteSnippet(val, activeNote.title);
-          activeNote.tags = extractTags(val);
+          activeNote.snippet = extractNoteSnippet(val, activeNote.title, activeNote.name);
+          activeNote.tags = extractTags(val, activeNote.name);
 
           scheduleAutosave();
           renderSidebarOnly();
@@ -2358,18 +2483,11 @@ function renderWorkspace(): void {
         onWikilinkClick: (target) => {
           void openOrCreateWikilink(target);
         },
-        resolveImageUrl:
-          state.mode === 'dropbox'
-            ? (src) => resolveDropboxImageUrl(src, activeNote.pathDisplay)
-            : state.mode === 'gdrive'
-              ? (src) => resolveDriveImageUrl(src, activeNote.pathDisplay)
-              : state.mode === 'local'
-                ? (src) => resolveLocalImageUrl(src, activeNote.pathDisplay)
-                : undefined,
+        resolveImageUrl: resolveImg,
       });
     }
 
-    if (state.editorMode === 'preview') {
+    if (!activeIsCanvas && state.editorMode === 'preview') {
       void updatePreview(activeNote.content);
     }
   }
@@ -2437,10 +2555,15 @@ async function init(): Promise<void> {
     state.mode = 'dropbox';
     // Hydrate from IndexedDB cache immediately and refresh derived inline tags
     const cached = await loadCachedNotes();
-    state.notes = cached.map((n) => ({
-      ...n,
-      tags: extractTags(n.content),
-    }));
+    state.notes = cached.map((n) => {
+      const title = extractNoteTitle(n.content, n.name);
+      return {
+        ...n,
+        title,
+        snippet: extractNoteSnippet(n.content, title, n.name),
+        tags: extractTags(n.content, n.name),
+      };
+    });
     state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
     renderApp();
 

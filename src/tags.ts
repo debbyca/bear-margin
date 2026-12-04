@@ -2,11 +2,59 @@ import type { Note, TagNode } from './types';
 
 const HEX_COLOR_RE = /^[0-9a-fA-F]{3}([0-9a-fA-F]{3})?([0-9a-fA-F]{2})?$/;
 
+export function isCanvasFile(name: string): boolean {
+  return /\.canvas$/i.test(name);
+}
+
+export function isSupportedNoteFile(name: string): boolean {
+  return /\.(md|markdown|canvas)$/i.test(name);
+}
+
+interface ParsedCanvasSummary {
+  nodes: Array<{
+    type?: string;
+    text?: string;
+    label?: string;
+    file?: string;
+    url?: string;
+  }>;
+  edges: unknown[];
+}
+
+function tryParseCanvasJson(content: string): ParsedCanvasSummary | null {
+  const trimmed = content.trim();
+  if (!trimmed.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as { nodes?: unknown; edges?: unknown };
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (!Array.isArray(parsed.nodes) && !Array.isArray(parsed.edges)) return null;
+    return {
+      nodes: Array.isArray(parsed.nodes) ? parsed.nodes : [],
+      edges: Array.isArray(parsed.edges) ? parsed.edges : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function getCanvasPlainText(content: string): string {
+  const parsed = tryParseCanvasJson(content);
+  if (!parsed) return '';
+  return parsed.nodes
+    .map((n) => [n.text, n.label].filter((v): v is string => typeof v === 'string' && v.trim().length > 0).join('\n'))
+    .filter(Boolean)
+    .join('\n\n');
+}
+
 /**
  * Extract Bear-style inline tags (#tag, #parent/child/sub, #multi word/tag#).
- * Leading YAML frontmatter is ignored.
+ * Leading YAML frontmatter is ignored. For .canvas files, extracts tags from node text/labels.
  */
-export function extractTags(markdown: string): string[] {
+export function extractTags(content: string, filename?: string): string[] {
+  const isCanvas = filename ? isCanvasFile(filename) : Boolean(tryParseCanvasJson(content));
+  const markdown = isCanvas ? getCanvasPlainText(content) : content;
+  if (!markdown) return [];
+
   const tags = new Set<string>();
 
   // 1. Strip optional YAML frontmatter at the very top of the file
@@ -63,6 +111,9 @@ export function normalizeTag(raw: string): string {
 }
 
 export function extractNoteTitle(content: string, filename: string): string {
+  if (isCanvasFile(filename)) {
+    return filename.replace(/\.canvas$/i, '');
+  }
   const withoutFm = content.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '');
   for (const line of withoutFm.split(/\r?\n/)) {
     const trimmed = line.trim();
@@ -76,10 +127,29 @@ export function extractNoteTitle(content: string, filename: string): string {
       return trimmed.slice(0, 80);
     }
   }
-  return filename.replace(/\.(md|markdown)$/i, '');
+  return filename.replace(/\.(md|markdown|canvas)$/i, '');
 }
 
-export function extractNoteSnippet(content: string, title: string): string {
+export function extractNoteSnippet(content: string, title: string, filename?: string): string {
+  const isCanvas = filename ? isCanvasFile(filename) : Boolean(tryParseCanvasJson(content));
+  if (isCanvas) {
+    const parsed = tryParseCanvasJson(content);
+    if (!parsed) return 'Invalid canvas JSON';
+    const nodeCount = parsed.nodes.length;
+    const edgeCount = parsed.edges.length;
+    if (nodeCount === 0 && edgeCount === 0) return 'Empty canvas';
+    const parts: string[] = [];
+    parts.push(`${nodeCount} ${nodeCount === 1 ? 'card' : 'cards'}`);
+    if (edgeCount > 0) {
+      parts.push(`${edgeCount} ${edgeCount === 1 ? 'link' : 'links'}`);
+    }
+    const firstText = parsed.nodes
+      .map((n) => (typeof n.text === 'string' ? n.text : typeof n.label === 'string' ? n.label : ''))
+      .map((t) => t.replace(/[#*_~`>\[\]]/g, '').replace(/\s+/g, ' ').trim())
+      .find(Boolean);
+    return firstText ? `${parts.join(' · ')} — ${firstText}`.slice(0, 140) : parts.join(' · ');
+  }
+
   const withoutFm = content.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '');
   const lines = withoutFm
     .split(/\r?\n/)
@@ -175,7 +245,9 @@ export function noteMatchesTag(note: Note, selectedTag: string): boolean {
  * Returns true if the Markdown note contains at least one unchecked task item
  * (- [ ] ..., * [ ] ..., + [ ] ..., or 1. [ ] ...) outside fenced code blocks.
  */
-export function hasOpenTodo(markdown: string): boolean {
+export function hasOpenTodo(content: string, filename?: string): boolean {
+  const isCanvas = filename ? isCanvasFile(filename) : Boolean(tryParseCanvasJson(content));
+  const markdown = isCanvas ? getCanvasPlainText(content) : content;
   const withoutFences = markdown
     .replace(/```[\s\S]*?```/g, '')
     .replace(/~~~[\s\S]*?~~~/g, '');

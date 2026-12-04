@@ -1,5 +1,5 @@
 import { getValidAccessToken, refreshAccessToken } from './dropbox-auth';
-import { extractNoteSnippet, extractNoteTitle, extractTags } from './tags';
+import { extractNoteSnippet, extractNoteTitle, extractTags, isSupportedNoteFile } from './tags';
 import type { DropboxAccount, Note } from './types';
 
 export class ConflictError extends Error {
@@ -135,10 +135,6 @@ export async function downloadFileText(pathLower: string): Promise<string> {
   return await resp.text();
 }
 
-function isMarkdownFile(name: string): boolean {
-  return /\.(md|markdown)$/i.test(name);
-}
-
 function buildNote(meta: {
   id: string;
   pathLower: string;
@@ -148,8 +144,8 @@ function buildNote(meta: {
   serverModified: string;
 }, content: string): Note {
   const title = extractNoteTitle(content, meta.name);
-  const snippet = extractNoteSnippet(content, title);
-  const tags = extractTags(content);
+  const snippet = extractNoteSnippet(content, title, meta.name);
+  const tags = extractTags(content, meta.name);
   return {
     ...meta,
     content,
@@ -232,7 +228,7 @@ export async function syncFolder(
     // Remove cached notes that no longer exist in the full listing
     const livePaths = new Set(
       entries
-        .filter((e) => e['.tag'] === 'file' && isMarkdownFile(e.name))
+        .filter((e) => e['.tag'] === 'file' && isSupportedNoteFile(e.name))
         .map((e) => e.path_lower),
     );
     for (const key of Array.from(noteMap.keys())) {
@@ -249,7 +245,7 @@ export async function syncFolder(
       noteMap.delete(entry.path_lower);
       continue;
     }
-    if (entry['.tag'] !== 'file' || !isMarkdownFile(entry.name)) {
+    if (entry['.tag'] !== 'file' || !isSupportedNoteFile(entry.name)) {
       continue;
     }
     const cached = noteMap.get(entry.path_lower);

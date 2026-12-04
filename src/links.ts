@@ -1,3 +1,4 @@
+import { getCanvasPlainText, isCanvasFile } from './tags';
 import type { Note } from './types';
 
 export interface WikilinkMatch {
@@ -33,18 +34,32 @@ export function extractWikilinks(markdown: string): WikilinkMatch[] {
 }
 
 function normalizeLinkKey(s: string): string {
-  return s.trim().replace(/\.(md|markdown)$/i, '').toLowerCase();
+  return s.trim().replace(/\.(md|markdown|canvas)$/i, '').toLowerCase();
 }
 
 export function resolveNoteByWikilink(target: string, notes: Note[]): Note | null {
-  const key = normalizeLinkKey(target);
+  const trimmed = target.trim();
+  if (!trimmed) return null;
+  const lowerTarget = trimmed.toLowerCase();
+
+  // 0. If the target explicitly specifies an extension (.md/.markdown/.canvas), prefer exact filename/path match
+  if (/\.(md|markdown|canvas)$/i.test(lowerTarget)) {
+    const byExactName = notes.find((n) => n.name.toLowerCase() === lowerTarget);
+    if (byExactName) return byExactName;
+    const byExactPath = notes.find(
+      (n) => n.pathLower === lowerTarget || n.pathLower.endsWith(`/${lowerTarget}`),
+    );
+    if (byExactPath) return byExactPath;
+  }
+
+  const key = normalizeLinkKey(trimmed);
   if (!key) return null;
 
   // 1. Exact title match
   const byTitle = notes.find((n) => n.title.trim().toLowerCase() === key);
   if (byTitle) return byTitle;
 
-  // 2. Exact filename match (without .md)
+  // 2. Exact filename match (without extension)
   const byName = notes.find((n) => normalizeLinkKey(n.name) === key);
   if (byName) return byName;
 
@@ -53,13 +68,37 @@ export function resolveNoteByWikilink(target: string, notes: Note[]): Note | nul
   return byPath ?? null;
 }
 
+function extractCanvasLinkedTargets(content: string): string[] {
+  const targets: string[] = [];
+  try {
+    const parsed = JSON.parse(content) as { nodes?: Array<{ type?: string; file?: string }> };
+    if (Array.isArray(parsed?.nodes)) {
+      for (const node of parsed.nodes) {
+        if (node.type === 'file' && typeof node.file === 'string' && node.file.trim()) {
+          targets.push(node.file.trim());
+        }
+      }
+    }
+  } catch {
+    // ignore malformed JSON
+  }
+  const plainText = getCanvasPlainText(content);
+  for (const link of extractWikilinks(plainText)) {
+    targets.push(link.target);
+  }
+  return targets;
+}
+
 export function findBacklinks(currentNote: Note, allNotes: Note[]): Note[] {
   const results: Note[] = [];
   for (const note of allNotes) {
     if (note.pathLower === currentNote.pathLower) continue;
-    const links = extractWikilinks(note.content);
-    const pointsHere = links.some((link) => {
-      const resolved = resolveNoteByWikilink(link.target, allNotes);
+    const targets = isCanvasFile(note.name)
+      ? extractCanvasLinkedTargets(note.content)
+      : extractWikilinks(note.content).map((l) => l.target);
+
+    const pointsHere = targets.some((target) => {
+      const resolved = resolveNoteByWikilink(target, allNotes);
       return resolved?.pathLower === currentNote.pathLower;
     });
     if (pointsHere) {

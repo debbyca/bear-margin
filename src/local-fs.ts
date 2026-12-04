@@ -1,4 +1,4 @@
-import { extractNoteSnippet, extractNoteTitle, extractTags } from './tags';
+import { extractNoteSnippet, extractNoteTitle, extractTags, isSupportedNoteFile } from './tags';
 import type { Note } from './types';
 
 // Minimal TypeScript definitions for the File System Access API
@@ -50,10 +50,6 @@ const IGNORED_DIRS = new Set([
   '.netlify',
 ]);
 
-function isMarkdownFile(name: string): boolean {
-  return /\.(md|markdown)$/i.test(name);
-}
-
 export interface LocalFolderSession {
   folderName: string;
   writable: boolean;
@@ -90,8 +86,8 @@ function buildLocalNote(
 ): Note {
   const pathLower = pathDisplay.toLowerCase();
   const title = extractNoteTitle(content, name);
-  const snippet = extractNoteSnippet(content, title);
-  const tags = extractTags(content);
+  const snippet = extractNoteSnippet(content, title, name);
+  const tags = extractTags(content, name);
   return {
     id: `local:${pathLower}`,
     pathLower,
@@ -121,7 +117,7 @@ async function scanDirectoryHandle(
         notes,
         fileHandles,
       );
-    } else if (entry.kind === 'file' && isMarkdownFile(entry.name)) {
+    } else if (entry.kind === 'file' && isSupportedNoteFile(entry.name)) {
       const fh = entry as FSFileHandle;
       const file = await fh.getFile();
       const content = await file.text();
@@ -202,7 +198,7 @@ export async function openLocalFolderFromFileList(files: FileList): Promise<{
     const pathDisplay = '/' + segments.join('/');
     fallbackFiles.set(pathDisplay.toLowerCase(), file);
 
-    if (isMarkdownFile(file.name)) {
+    if (isSupportedNoteFile(file.name)) {
       const content = await file.text();
       notes.push(buildLocalNote(pathDisplay, file.name, file.lastModified, content));
     }

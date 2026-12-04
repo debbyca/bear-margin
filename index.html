@@ -93,15 +93,23 @@
         </form>
       </div>
       <form id="new-note-form" class="dialog-body">
+        <span class="field-label">File Type</span>
+        <div class="segmented" role="radiogroup" aria-label="New file type" style="width: 100%; margin-bottom: 14px;">
+          <button type="button" data-new-file-kind="markdown" class="active" style="flex: 1;">Markdown (.md)</button>
+          <button type="button" data-new-file-kind="canvas" style="flex: 1;">Canvas (.canvas)</button>
+        </div>
+
         <label class="field-label" for="new-note-name">Title / Filename</label>
         <input id="new-note-name" type="text" placeholder="Project Ideas" required autofocus autocomplete="off" />
 
-        <label class="field-label" for="new-note-tags">Initial Tags (optional)</label>
-        <input id="new-note-tags" type="text" placeholder="#work/projects #ideas" autocomplete="off" />
+        <div id="new-note-tags-wrap">
+          <label class="field-label" for="new-note-tags">Initial Tags (optional)</label>
+          <input id="new-note-tags" type="text" placeholder="#work/projects #ideas" autocomplete="off" />
+        </div>
 
         <div class="dialog-actions">
           <button type="button" id="new-note-cancel-btn" class="btn-secondary">Cancel</button>
-          <button type="submit" class="btn-primary">Create Note</button>
+          <button type="submit" id="new-note-submit-btn" class="btn-primary">Create Note</button>
         </div>
       </form>
     </dialog>
