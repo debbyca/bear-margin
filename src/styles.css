@@ -467,6 +467,11 @@ body {
   grid-template-columns: 1fr;
 }
 
+.workspace[data-hide-sidebar="true"][data-hide-list="true"] #note-inside-container,
+.workspace[data-hide-sidebar="true"][data-hide-list="true"] #backlinks-container {
+  display: none;
+}
+
 .pane-toggle-group {
   display: inline-flex;
   align-items: center;
