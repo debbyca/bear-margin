@@ -172,6 +172,7 @@ async function runWithConcurrency<T>(
 
 export interface SyncResult {
   notes: Note[];
+  folders: string[];
   cursor: string;
   downloadedCount: number;
 }
@@ -186,9 +187,14 @@ export async function syncFolder(
   existingNotes: Note[],
   savedCursor: string | null,
   onProgress?: (loaded: number, total: number) => void,
+  existingFolders: Iterable<string> = [],
 ): Promise<SyncResult> {
   const normalized = normalizeFolderPath(folderPath);
   const noteMap = new Map<string, Note>(existingNotes.map((n) => [n.pathLower, n]));
+  const folderMap = new Map<string, string>();
+  for (const f of existingFolders) {
+    folderMap.set(f.toLowerCase(), f);
+  }
 
   let entries: ListFolderEntry[] = [];
   let cursor = savedCursor;
@@ -225,7 +231,7 @@ export async function syncFolder(
       cursor = res.cursor;
     }
 
-    // Remove cached notes that no longer exist in the full listing
+    // Remove cached notes and folders that no longer exist in the full listing
     const livePaths = new Set(
       entries
         .filter((e) => e['.tag'] === 'file' && isSupportedNoteFile(e.name))
@@ -236,6 +242,7 @@ export async function syncFolder(
         noteMap.delete(key);
       }
     }
+    folderMap.clear();
   }
 
   const toDownload: ListFolderEntry[] = [];
@@ -243,6 +250,11 @@ export async function syncFolder(
   for (const entry of entries) {
     if (entry['.tag'] === 'deleted') {
       noteMap.delete(entry.path_lower);
+      folderMap.delete(entry.path_lower);
+      continue;
+    }
+    if (entry['.tag'] === 'folder') {
+      folderMap.set(entry.path_lower, entry.path_display ?? entry.path_lower);
       continue;
     }
     if (entry['.tag'] !== 'file' || !isSupportedNoteFile(entry.name)) {
@@ -278,9 +290,29 @@ export async function syncFolder(
 
   return {
     notes: Array.from(noteMap.values()),
+    folders: Array.from(folderMap.values()),
     cursor: cursor ?? '',
     downloadedCount: toDownload.length,
   };
+}
+
+export async function createDropboxFolder(folderPathDisplay: string): Promise<string> {
+  const path = normalizeFolderPath(folderPathDisplay);
+  if (!path) return '';
+  try {
+    const res = await rpc<{ metadata?: { path_display?: string } }>('files/create_folder_v2', {
+      path,
+      autorename: false,
+    });
+    return res.metadata?.path_display ?? path;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    // Folder already exists — treat as success
+    if (msg.includes('conflict') && msg.includes('folder')) {
+      return path;
+    }
+    throw err;
+  }
 }
 
 interface UploadResponse {

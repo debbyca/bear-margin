@@ -33,6 +33,13 @@ const FOLDER_MIME = 'application/vnd.google-apps.folder';
 const imageBlobCache = new Map<string, string>();
 // Track folderId for each note's parent directory so relative images resolve cleanly
 const noteParentFolderMap = new Map<string, string>();
+// Track folder pathLower -> Drive folderId for nested folder/note creation
+const folderPathToIdMap = new Map<string, string>();
+const discoveredDriveFolders = new Set<string>();
+
+export function getDiscoveredDriveFolders(): string[] {
+  return Array.from(discoveredDriveFolders);
+}
 
 export function clearDriveRuntimeCaches(): void {
   for (const url of imageBlobCache.values()) {
@@ -40,6 +47,8 @@ export function clearDriveRuntimeCaches(): void {
   }
   imageBlobCache.clear();
   noteParentFolderMap.clear();
+  folderPathToIdMap.clear();
+  discoveredDriveFolders.clear();
 }
 
 async function driveFetch(url: string, init: RequestInit = {}): Promise<Response> {
@@ -168,6 +177,11 @@ export async function syncDriveFolder(
   const existingById = new Map(existingNotes.map((n) => [n.id, n]));
   const discovered: Array<{ meta: DriveFileMeta; pathDisplay: string; parentId: string }> = [];
 
+  const rootPrefix = folderPathLabel === '/' ? '' : folderPathLabel.replace(/\/+$/, '');
+  folderPathToIdMap.clear();
+  discoveredDriveFolders.clear();
+  folderPathToIdMap.set(rootPrefix.toLowerCase(), folderId || 'root');
+
   async function walk(currentFolderId: string, prefix: string): Promise<void> {
     const safeId = currentFolderId.replace(/'/g, "\\'");
     const children = await listDriveQuery(
@@ -178,7 +192,10 @@ export async function syncDriveFolder(
     for (const child of children) {
       if (child.mimeType === FOLDER_MIME) {
         if (!child.name.startsWith('.')) {
-          subfolders.push({ id: child.id, prefix: `${prefix}/${child.name}` });
+          const subPath = `${prefix}/${child.name}`;
+          folderPathToIdMap.set(subPath.toLowerCase(), child.id);
+          discoveredDriveFolders.add(subPath);
+          subfolders.push({ id: child.id, prefix: subPath });
         }
       } else if (isSupportedNoteFile(child.name)) {
         discovered.push({
@@ -193,7 +210,6 @@ export async function syncDriveFolder(
     }
   }
 
-  const rootPrefix = folderPathLabel === '/' ? '' : folderPathLabel.replace(/\/+$/, '');
   await walk(folderId || 'root', rootPrefix);
 
   const notes: Note[] = [];
@@ -283,6 +299,72 @@ export async function createDriveNote(
   const pathDisplay = `${prefix}/${meta.name}`;
   noteParentFolderMap.set(pathDisplay.toLowerCase(), parentFolderId || 'root');
   return buildDriveNote(meta, pathDisplay, initialContent);
+}
+
+/**
+ * Ensure a nested folder path exists inside Google Drive under the synced root folder.
+ * Returns the Drive folder ID for the leaf folder.
+ */
+export async function ensureDriveFolder(
+  rootFolderId: string,
+  rootFolderLabel: string,
+  targetFolderDisplay: string,
+): Promise<string> {
+  const rootPrefix = rootFolderLabel === '/' ? '' : rootFolderLabel.replace(/\/+$/, '');
+  const targetNorm = targetFolderDisplay.replace(/\/+$/, '');
+  const cached = folderPathToIdMap.get(targetNorm.toLowerCase());
+  if (cached) return cached;
+
+  let rel = targetNorm;
+  if (rootPrefix && targetNorm.toLowerCase().startsWith(rootPrefix.toLowerCase())) {
+    rel = targetNorm.slice(rootPrefix.length);
+  }
+  const segments = rel.split('/').filter(Boolean);
+
+  let currentId = rootFolderId || 'root';
+  let currentPath = rootPrefix;
+
+  for (const seg of segments) {
+    currentPath = `${currentPath}/${seg}`;
+    const existingCached = folderPathToIdMap.get(currentPath.toLowerCase());
+    if (existingCached) {
+      currentId = existingCached;
+      continue;
+    }
+
+    const safeParent = currentId.replace(/'/g, "\\'");
+    const safeName = seg.replace(/'/g, "\\'");
+    const found = await listDriveQuery(
+      `'${safeParent}' in parents and name='${safeName}' and mimeType='${FOLDER_MIME}' and trashed=false`,
+      'id,name,mimeType',
+    );
+    if (found.length > 0) {
+      currentId = found[0].id;
+    } else {
+      const resp = await driveFetch(
+        'https://www.googleapis.com/drive/v3/files?fields=id,name&supportsAllDrives=true',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: seg,
+            mimeType: FOLDER_MIME,
+            parents: [currentId],
+          }),
+        },
+      );
+      if (!resp.ok) {
+        const text = await resp.text();
+        throw new Error(`Failed to create Drive folder (${resp.status}): ${text}`);
+      }
+      const created = (await resp.json()) as { id: string };
+      currentId = created.id;
+    }
+    folderPathToIdMap.set(currentPath.toLowerCase(), currentId);
+    discoveredDriveFolders.add(currentPath);
+  }
+
+  return currentId;
 }
 
 export async function deleteDriveNote(fileId: string): Promise<void> {

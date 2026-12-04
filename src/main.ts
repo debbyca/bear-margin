@@ -14,6 +14,7 @@ import {
 import { createDemoNotes } from './demo-data';
 import {
   ConflictError,
+  createDropboxFolder,
   deleteDropboxNote,
   downloadFileText,
   getCurrentAccount,
@@ -36,6 +37,8 @@ import {
   clearDriveRuntimeCaches,
   createDriveNote,
   deleteDriveNote,
+  ensureDriveFolder,
+  getDiscoveredDriveFolders,
   getGoogleDriveAccount,
   listDriveSubfolders,
   resolveDriveImageUrl,
@@ -51,6 +54,7 @@ import {
 import { findBacklinks, resolveNoteByWikilink } from './links';
 import {
   closeLocalSession,
+  createLocalFolder,
   createLocalNote,
   deleteLocalNote,
   getLocalSession,
@@ -62,6 +66,15 @@ import {
   supportsDirectoryPicker,
 } from './local-fs';
 import { renderMermaidBlocksInContainer } from './mermaid-render';
+import {
+  buildThreadedNoteTree,
+  type ChildFolderItem,
+  countNestedItemsForNote,
+  getChildrenForNote,
+  getNoteBreadcrumbs,
+  normalizePath,
+  type ThreadedNoteItem,
+} from './nested-notes';
 import { safeSetHTML } from './sanitize';
 import {
   buildTagTree,
@@ -97,6 +110,7 @@ import type {
 
 const FOLDER_STORAGE_KEY = 'dropbox_bear_folder';
 const EXPANDED_TAGS_KEY = 'dropbox_bear_expanded_tags';
+const EXPANDED_THREADS_KEY = 'dropbox_bear_expanded_threads';
 const EDITOR_MODE_KEY = 'dropbox_bear_editor_mode';
 const SORT_ORDER_KEY = 'dropbox_bear_sort_order';
 const HIDE_SIDEBAR_KEY = 'dropbox_bear_hide_sidebar';
@@ -121,6 +135,8 @@ interface AppState {
   gdriveFolderName: string;
   localWritable: boolean;
   notes: Note[];
+  folders: string[];
+  expandedInsideFolders: Set<string>;
   filter: FilterSelection;
   searchQuery: string;
   sortOrder: SortOrder;
@@ -130,6 +146,7 @@ interface AppState {
   syncMessage: string | null;
   syncing: boolean;
   expandedTags: Set<string>;
+  expandedThreads: Set<string>;
   pinnedNotes: Set<string>;
   starredNotes: Set<string>;
   mobilePane: 'sidebar' | 'list' | 'editor';
@@ -200,6 +217,8 @@ const state: AppState = {
   gdriveFolderName: localStorage.getItem(GDRIVE_FOLDER_NAME_KEY) || '/My Drive',
   localWritable: false,
   notes: [],
+  folders: [],
+  expandedInsideFolders: new Set(),
   filter: { kind: 'all' },
   searchQuery: '',
   sortOrder: getInitialSortOrder(),
@@ -209,6 +228,7 @@ const state: AppState = {
   syncMessage: null,
   syncing: false,
   expandedTags: loadExpandedTags(),
+  expandedThreads: loadStringSet(EXPANDED_THREADS_KEY, []),
   pinnedNotes: loadStringSet(PINNED_NOTES_KEY),
   starredNotes: loadStringSet(STARRED_NOTES_KEY),
   mobilePane: 'list',
@@ -217,9 +237,25 @@ const state: AppState = {
 };
 
 let autosaveTimer: number | null = null;
+const INSIDE_PANEL_OPEN_KEY = 'dropbox_bear_inside_panel_open';
+const READ_TOC_COLLAPSED_KEY = 'dropbox_bear_read_toc_collapsed';
 let bearEditor: BearEditor | null = null;
 let canvasEditor: CanvasEditor | null = null;
 let newFileKind: 'markdown' | 'canvas' = 'markdown';
+let insidePanelOpen = (() => {
+  try {
+    return localStorage.getItem(INSIDE_PANEL_OPEN_KEY) !== 'false';
+  } catch {
+    return true;
+  }
+})();
+let readTocCollapsed = (() => {
+  try {
+    return localStorage.getItem(READ_TOC_COLLAPSED_KEY) === 'true';
+  } catch {
+    return false;
+  }
+})();
 const appRoot = document.getElementById('app')!;
 
 // ---------- Theme & Font Size Management ----------
@@ -345,8 +381,10 @@ async function syncWithDropbox(forceFull = false): Promise<void> {
         state.syncMessage = `Downloading notes (${loaded}/${total})...`;
         renderSyncBanner();
       },
+      forceFull ? [] : state.folders,
     );
     state.notes = result.notes;
+    state.folders = result.folders;
     await saveCachedNotes(result.notes);
     await setSavedCursor(state.folderPath, result.cursor);
 
@@ -387,6 +425,7 @@ async function syncWithGoogleDrive(forceFull = false): Promise<void> {
       },
     );
     state.notes = notes;
+    state.folders = getDiscoveredDriveFolders();
     if (state.selectedNotePath && !state.notes.some((n) => n.pathLower === state.selectedNotePath)) {
       state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
     } else if (!state.selectedNotePath && state.notes.length > 0) {
@@ -423,6 +462,7 @@ async function refreshLocalFolder(): Promise<void> {
   renderSyncBanner();
   try {
     state.notes = await rescanLocalFolder();
+    state.folders = getLocalSession()?.folders ?? [];
     if (state.selectedNotePath && !state.notes.some((n) => n.pathLower === state.selectedNotePath)) {
       state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
     } else if (!state.selectedNotePath && state.notes.length > 0) {
@@ -445,6 +485,7 @@ async function openLocalFolder(): Promise<void> {
     state.folderPath = `/${session.folderName}`;
     state.localWritable = session.writable;
     state.notes = notes;
+    state.folders = session.folders;
     state.filter = { kind: 'all' };
     state.searchQuery = '';
     state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
@@ -471,6 +512,7 @@ async function openLocalFolderFallback(files: FileList): Promise<void> {
   state.folderPath = `/${session.folderName}`;
   state.localWritable = false;
   state.notes = notes;
+  state.folders = session.folders;
   state.filter = { kind: 'all' };
   state.searchQuery = '';
   state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
@@ -585,6 +627,7 @@ async function createNewNote(
   rawTitle: string,
   rawTags: string,
   kind: 'markdown' | 'canvas' = 'markdown',
+  targetFolderOverride?: string,
 ): Promise<void> {
   const inferredCanvas = kind === 'canvas' || /\.canvas$/i.test(rawTitle.trim());
   const cleanTitle =
@@ -621,8 +664,19 @@ async function createNewNote(
     initialContent = `# ${cleanTitle}${tagsLine}\n\n`;
   }
 
-  const folder = normalizeFolderPath(state.folderPath);
-  const targetPath = `${folder}/${safeFilename}`;
+  const defaultRoot =
+    state.mode === 'gdrive'
+      ? normalizePath(state.gdriveFolderName)
+      : normalizeFolderPath(state.folderPath);
+  const folder = targetFolderOverride ? normalizePath(targetFolderOverride) : defaultRoot;
+  const targetPath = folder ? `${folder}/${safeFilename}` : `/${safeFilename}`;
+
+  const trackFolder = (f: string) => {
+    const norm = normalizePath(f);
+    if (norm && !state.folders.some((existing) => existing.toLowerCase() === norm.toLowerCase())) {
+      state.folders.push(norm);
+    }
+  };
 
   if (state.mode === 'demo' || (state.mode === 'local' && !state.localWritable)) {
     const id = `mem-${Date.now()}`;
@@ -638,6 +692,7 @@ async function createNewNote(
       snippet: extractNoteSnippet(initialContent, cleanTitle, safeFilename),
       tags: extractTags(initialContent, safeFilename),
     };
+    trackFolder(folder);
     state.notes.unshift(note);
     state.selectedNotePath = note.pathLower;
     state.mobilePane = 'editor';
@@ -648,7 +703,8 @@ async function createNewNote(
   if (state.mode === 'local') {
     state.saveState = 'saving';
     try {
-      const created = await createLocalNote(safeFilename, initialContent);
+      const created = await createLocalNote(safeFilename, initialContent, targetFolderOverride);
+      trackFolder(folder);
       state.notes.unshift(created);
       state.selectedNotePath = created.pathLower;
       state.saveState = 'saved';
@@ -664,12 +720,12 @@ async function createNewNote(
   if (state.mode === 'gdrive') {
     state.saveState = 'saving';
     try {
-      const created = await createDriveNote(
-        state.gdriveFolderId,
-        state.gdriveFolderName,
-        safeFilename,
-        initialContent,
-      );
+      const parentId = targetFolderOverride
+        ? await ensureDriveFolder(state.gdriveFolderId, state.gdriveFolderName, folder)
+        : state.gdriveFolderId;
+      const folderLabel = targetFolderOverride ? folder : state.gdriveFolderName;
+      const created = await createDriveNote(parentId, folderLabel, safeFilename, initialContent);
+      trackFolder(folder);
       state.notes.unshift(created);
       state.selectedNotePath = created.pathLower;
       state.saveState = 'saved';
@@ -685,12 +741,54 @@ async function createNewNote(
   state.saveState = 'saving';
   try {
     const created = await uploadNote(targetPath, initialContent);
+    trackFolder(folder);
     state.notes.unshift(created);
     await saveCachedNote(created);
     state.selectedNotePath = created.pathLower;
     state.saveState = 'saved';
     state.mobilePane = 'editor';
     renderApp();
+  } catch (err) {
+    state.syncMessage = err instanceof Error ? err.message : String(err);
+    renderSyncBanner();
+  }
+}
+
+async function createFolderInside(parentFolderDisplay: string, rawFolderName: string): Promise<void> {
+  const cleanName = rawFolderName.trim().replace(/[\\/:*?"<>|]/g, '-');
+  if (!cleanName) return;
+
+  const parentNorm = normalizePath(parentFolderDisplay);
+  const fullPath = parentNorm ? `${parentNorm}/${cleanName}` : `/${cleanName}`;
+
+  const addTrackedFolder = (pathDisplay: string) => {
+    const norm = normalizePath(pathDisplay);
+    if (norm && !state.folders.some((f) => f.toLowerCase() === norm.toLowerCase())) {
+      state.folders.push(norm);
+    }
+    state.expandedInsideFolders.add(norm.toLowerCase());
+  };
+
+  if (state.mode === 'demo' || (state.mode === 'local' && !state.localWritable)) {
+    addTrackedFolder(fullPath);
+    const active = getSelectedNote();
+    if (active) renderNoteInsidePanel(active);
+    return;
+  }
+
+  try {
+    if (state.mode === 'local') {
+      const createdPath = await createLocalFolder(fullPath);
+      addTrackedFolder(createdPath);
+    } else if (state.mode === 'gdrive') {
+      await ensureDriveFolder(state.gdriveFolderId, state.gdriveFolderName, fullPath);
+      addTrackedFolder(fullPath);
+    } else if (state.mode === 'dropbox') {
+      const createdPath = await createDropboxFolder(fullPath);
+      addTrackedFolder(createdPath || fullPath);
+    }
+    const active = getSelectedNote();
+    if (active) renderNoteInsidePanel(active);
   } catch (err) {
     state.syncMessage = err instanceof Error ? err.message : String(err);
     renderSyncBanner();
@@ -1132,6 +1230,7 @@ function wireDialogs(): void {
     state.account = null;
     state.localWritable = false;
     state.notes = [];
+    state.folders = [];
     state.selectedNotePath = null;
     state.syncMessage = null;
     renderApp();
@@ -1429,6 +1528,97 @@ function renderTagTreeHtml(nodes: TagNode[], depth = 0): string {
     .join('');
 }
 
+function threadContainsSelected(item: ThreadedNoteItem, selectedPath: string | null): boolean {
+  if (!selectedPath) return false;
+  for (const child of item.children) {
+    if (child.note.pathLower === selectedPath || threadContainsSelected(child, selectedPath)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function renderThreadedNoteItemHtml(item: ThreadedNoteItem, depth = 0): string {
+  const { note, children, totalDescendants } = item;
+  const isActive = note.pathLower === state.selectedNotePath;
+  const isPinned = state.pinnedNotes.has(note.pathLower);
+  const isStarred = state.starredNotes.has(note.pathLower);
+  const isCanvas = isCanvasFile(note.name);
+  const hasChildren = totalDescendants > 0;
+  const isExpanded =
+    hasChildren &&
+    (state.expandedThreads.has(note.pathLower) ||
+      threadContainsSelected(item, state.selectedNotePath));
+
+  const tagBadges = note.tags
+    .slice(0, 2)
+    .map((t) => `<span class="note-card-tag">#${escapeHtml(t)}</span>`)
+    .join('');
+  const extraCount = note.tags.length > 2 ? `<span>+${note.tags.length - 2}</span>` : '';
+
+  const chevronHtml = hasChildren
+    ? `<button
+         type="button"
+         class="note-thread-chevron ${isExpanded ? 'expanded' : ''}"
+         data-toggle-thread="${escapeHtml(note.pathLower)}"
+         aria-expanded="${isExpanded}"
+         aria-label="${isExpanded ? 'Collapse' : 'Expand'} subnotes"
+       >
+         <svg width="11" height="11" viewBox="0 0 12 12" fill="none"><path d="M4.25 2.5L7.75 6L4.25 9.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+       </button>`
+    : '';
+
+  const insideCountHtml = hasChildren
+    ? `<span class="note-card-inside-count">${totalDescendants} inside</span>`
+    : '';
+
+  const statusIcons =
+    isPinned || isStarred || isCanvas || hasChildren
+      ? `<span class="note-card-badges">${insideCountHtml}${
+          isCanvas ? '<span class="note-card-kind-badge">Canvas</span>' : ''
+        }${
+          isPinned
+            ? '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-label="Pinned"><path d="M16 3l5 5-4 4 1 6-5-5-6 6-1-1 6-6-5-5 6 1 4-4z"/></svg>'
+            : ''
+        }${
+          isStarred
+            ? '<svg width="12" height="12" viewBox="0 0 24 24" fill="#eab308" aria-label="Starred"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>'
+            : ''
+        }</span>`
+      : '';
+
+  const childrenHtml =
+    hasChildren && isExpanded
+      ? `<div class="note-thread-children">${children
+          .map((child) => renderThreadedNoteItemHtml(child, depth + 1))
+          .join('')}</div>`
+      : '';
+
+  return `
+    <div class="note-thread-node ${depth > 0 ? 'is-nested' : ''}">
+      <div
+        role="button"
+        tabindex="0"
+        class="note-card ${isActive ? 'active' : ''} ${hasChildren ? 'has-children' : ''}"
+        data-note-path="${escapeHtml(note.pathLower)}"
+      >
+        <div class="note-card-title-row">
+          ${chevronHtml}
+          <div class="note-card-title">${escapeHtml(note.title)}</div>
+          ${statusIcons}
+        </div>
+        ${note.snippet ? `<div class="note-card-snippet">${escapeHtml(note.snippet)}</div>` : ''}
+        <div class="note-card-meta">
+          <span>${formatRelativeDate(note.serverModified)}</span>
+          ${tagBadges}
+          ${extraCount}
+        </div>
+      </div>
+      ${childrenHtml}
+    </div>
+  `;
+}
+
 function renderNoteCardsHtml(notes: Note[]): string {
   if (notes.length === 0) {
     return `
@@ -1441,49 +1631,8 @@ function renderNoteCardsHtml(notes: Note[]): string {
     `;
   }
 
-  return notes
-    .map((note) => {
-      const isActive = note.pathLower === state.selectedNotePath;
-      const isPinned = state.pinnedNotes.has(note.pathLower);
-      const isStarred = state.starredNotes.has(note.pathLower);
-      const isCanvas = isCanvasFile(note.name);
-      const tagBadges = note.tags
-        .slice(0, 2)
-        .map((t) => `<span class="note-card-tag">#${escapeHtml(t)}</span>`)
-        .join('');
-      const extraCount = note.tags.length > 2 ? `<span>+${note.tags.length - 2}</span>` : '';
-
-      const statusIcons =
-        isPinned || isStarred || isCanvas
-          ? `<span class="note-card-badges">${
-              isCanvas ? '<span class="note-card-kind-badge">Canvas</span>' : ''
-            }${
-              isPinned
-                ? '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-label="Pinned"><path d="M16 3l5 5-4 4 1 6-5-5-6 6-1-1 6-6-5-5 6 1 4-4z"/></svg>'
-                : ''
-            }${
-              isStarred
-                ? '<svg width="12" height="12" viewBox="0 0 24 24" fill="#eab308" aria-label="Starred"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>'
-                : ''
-            }</span>`
-          : '';
-
-      return `
-        <button type="button" class="note-card ${isActive ? 'active' : ''}" data-note-path="${escapeHtml(note.pathLower)}">
-          <div class="note-card-title-row">
-            <div class="note-card-title">${escapeHtml(note.title)}</div>
-            ${statusIcons}
-          </div>
-          ${note.snippet ? `<div class="note-card-snippet">${escapeHtml(note.snippet)}</div>` : ''}
-          <div class="note-card-meta">
-            <span>${formatRelativeDate(note.serverModified)}</span>
-            ${tagBadges}
-            ${extraCount}
-          </div>
-        </button>
-      `;
-    })
-    .join('');
+  const threaded = buildThreadedNoteTree(notes);
+  return threaded.map((item) => renderThreadedNoteItemHtml(item, 0)).join('');
 }
 
 function getFilterHeading(): string {
@@ -1797,18 +1946,46 @@ function setupReadHeadingsAndToc(preview: HTMLElement): void {
     .join('');
 
   tocEl.hidden = false;
+  tocEl.classList.toggle('collapsed', readTocCollapsed);
   tocEl.innerHTML = `
     <div class="toc-header">
       <span class="toc-title">Contents</span>
       <div class="toc-actions">
         <button type="button" id="toc-fold-all" class="toc-action-btn" title="Collapse all sections">Fold</button>
         <button type="button" id="toc-expand-all" class="toc-action-btn" title="Expand all sections">Expand</button>
+        <button
+          type="button"
+          id="toc-collapse-btn"
+          class="toc-action-btn toc-collapse-btn"
+          title="${readTocCollapsed ? 'Show Table of Contents' : 'Hide Table of Contents'}"
+          aria-label="${readTocCollapsed ? 'Show Table of Contents' : 'Hide Table of Contents'}"
+          aria-expanded="${!readTocCollapsed}"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="${readTocCollapsed ? '15 18 9 12 15 6' : '9 18 15 12 9 6'}"/></svg>
+        </button>
       </div>
     </div>
     <nav class="toc-list" aria-label="Table of contents">
       ${itemsHtml}
     </nav>
   `;
+
+  document.getElementById('toc-collapse-btn')?.addEventListener('click', () => {
+    readTocCollapsed = !readTocCollapsed;
+    try {
+      localStorage.setItem(READ_TOC_COLLAPSED_KEY, String(readTocCollapsed));
+    } catch {
+      // ignore
+    }
+    tocEl.classList.toggle('collapsed', readTocCollapsed);
+    const btn = document.getElementById('toc-collapse-btn');
+    if (btn) {
+      btn.setAttribute('aria-expanded', String(!readTocCollapsed));
+      btn.setAttribute('title', readTocCollapsed ? 'Show Table of Contents' : 'Hide Table of Contents');
+      btn.setAttribute('aria-label', readTocCollapsed ? 'Show Table of Contents' : 'Hide Table of Contents');
+      btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="${readTocCollapsed ? '15 18 9 12 15 6' : '9 18 15 12 9 6'}"/></svg>`;
+    }
+  });
 
   document.getElementById('toc-fold-all')?.addEventListener('click', () => {
     for (const h of headings) {
@@ -1885,6 +2062,299 @@ function renderSidebarOnly(): void {
   }
   if (untaggedCount) {
     untaggedCount.textContent = String(state.notes.filter((n) => n.tags.length === 0).length);
+  }
+}
+
+function renderNoteBreadcrumbs(note: Note): void {
+  const container = document.getElementById('note-breadcrumbs');
+  if (!container) return;
+
+  const rootDisplay =
+    state.mode === 'gdrive' ? state.gdriveFolderName : state.folderPath;
+  const crumbs = getNoteBreadcrumbs(note, state.notes, rootDisplay);
+
+  if (crumbs.length === 0) {
+    container.hidden = true;
+    container.innerHTML = '';
+    return;
+  }
+
+  container.hidden = false;
+  container.innerHTML =
+    crumbs
+      .map((c) => {
+        const inner = c.note
+          ? `<button type="button" class="breadcrumb-link" data-crumb-note="${escapeHtml(c.note.pathLower)}">${escapeHtml(c.label)}</button>`
+          : `<span class="breadcrumb-folder">${escapeHtml(c.label)}</span>`;
+        return `${inner}<span class="breadcrumb-sep" aria-hidden="true">/</span>`;
+      })
+      .join('') +
+    `<span class="breadcrumb-current">${escapeHtml(note.title)}</span>`;
+
+  for (const btn of container.querySelectorAll<HTMLButtonElement>('[data-crumb-note]')) {
+    btn.addEventListener('click', async () => {
+      if (state.saveState === 'unsaved') {
+        await saveCurrentNote(false);
+      }
+      state.selectedNotePath = btn.dataset.crumbNote!;
+      state.filter = { kind: 'all' };
+      state.searchQuery = '';
+      state.saveState = 'saved';
+      state.mobilePane = 'editor';
+      renderApp();
+    });
+  }
+}
+
+function renderInsideFolderTreeHtml(folders: ChildFolderItem[], depth = 0): string {
+  return folders
+    .map((folder) => {
+      const isExpanded = state.expandedInsideFolders.has(folder.pathLower);
+      const padLeft = depth * 16;
+      const childrenHtml = isExpanded
+        ? `
+          <div class="inside-folder-children">
+            ${folder.notes
+              .map((child) => {
+                const subCount = countNestedItemsForNote(child, state.notes, state.folders);
+                const isCanvas = isCanvasFile(child.name);
+                return `
+                  <button type="button" class="inside-item inside-note-row" style="padding-left: ${padLeft + 24}px;" data-inside-note="${escapeHtml(child.pathLower)}">
+                    <span class="inside-item-icon" aria-hidden="true">${
+                      isCanvas
+                        ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>'
+                        : '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>'
+                    }</span>
+                    <span class="inside-item-label">${escapeHtml(child.title)}</span>
+                    ${subCount > 0 ? `<span class="inside-item-count">${subCount}</span>` : ''}
+                  </button>
+                `;
+              })
+              .join('')}
+            ${renderInsideFolderTreeHtml(folder.subfolders, depth + 1)}
+            ${
+              folder.notes.length === 0 && folder.subfolders.length === 0
+                ? `<div class="inside-folder-empty" style="padding-left: ${padLeft + 26}px;">Empty folder</div>`
+                : ''
+            }
+          </div>
+        `
+        : '';
+
+      return `
+        <div class="inside-folder-block">
+          <div class="inside-folder-row" style="padding-left: ${padLeft}px;">
+            <button type="button" class="inside-item inside-folder-toggle" data-toggle-inside-folder="${escapeHtml(folder.pathLower)}" aria-expanded="${isExpanded}">
+              <span class="inside-chevron ${isExpanded ? 'expanded' : ''}" aria-hidden="true">&#9656;</span>
+              <span class="inside-item-icon" aria-hidden="true">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+              </span>
+              <span class="inside-item-label">${escapeHtml(folder.name)}</span>
+              ${folder.totalNoteCount > 0 ? `<span class="inside-item-count">${folder.totalNoteCount}</span>` : ''}
+            </button>
+            <button type="button" class="inside-folder-add-btn" data-add-note-in-folder="${escapeHtml(folder.pathDisplay)}" title="New note inside ${escapeHtml(folder.name)}" aria-label="New note inside ${escapeHtml(folder.name)}">+</button>
+          </div>
+          ${childrenHtml}
+        </div>
+      `;
+    })
+    .join('');
+}
+
+function renderNoteInsidePanel(
+  note: Note,
+  inlineCreate?: { mode: 'note' | 'folder'; targetFolder: string; label?: string },
+): void {
+  const container = document.getElementById('note-inside-container');
+  if (!container) return;
+
+  container.hidden = false;
+  const summary = getChildrenForNote(note, state.notes, state.folders);
+  const directNotesHtml = summary.directNotes
+    .map((child) => {
+      const subCount = countNestedItemsForNote(child, state.notes, state.folders);
+      const isCanvas = isCanvasFile(child.name);
+      return `
+        <button type="button" class="inside-item inside-note-row" data-inside-note="${escapeHtml(child.pathLower)}">
+          <span class="inside-item-icon" aria-hidden="true">${
+            isCanvas
+              ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>'
+              : '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>'
+          }</span>
+          <span class="inside-item-label">${escapeHtml(child.title)}</span>
+          ${subCount > 0 ? `<span class="inside-item-count">${subCount}</span>` : ''}
+        </button>
+      `;
+    })
+    .join('');
+
+  const foldersHtml = renderInsideFolderTreeHtml(summary.directFolders);
+  const hasItems = summary.totalCount > 0;
+  const isOpen = Boolean(inlineCreate) || insidePanelOpen;
+  const summaryLabel = hasItems ? `Inside (${summary.totalCount})` : 'Inside';
+
+  container.innerHTML = `
+    <details class="note-inside-panel" id="note-inside-details" ${isOpen ? 'open' : ''}>
+      <summary class="note-inside-summary">${summaryLabel}</summary>
+      <div class="note-inside-inner">
+        ${
+          hasItems
+            ? `<div class="inside-items-list">${foldersHtml}${directNotesHtml}</div>`
+            : ''
+        }
+        ${
+          inlineCreate
+            ? `
+          <form id="inside-inline-form" class="inside-inline-form">
+            <input
+              id="inside-inline-input"
+              type="text"
+              class="inside-inline-input"
+              placeholder="${
+                inlineCreate.mode === 'folder'
+                  ? 'Folder name...'
+                  : inlineCreate.label
+                    ? `New note in ${escapeHtml(inlineCreate.label)}...`
+                    : 'New note title...'
+              }"
+              autocomplete="off"
+              required
+            />
+            ${
+              inlineCreate.mode === 'note'
+                ? `
+              <div class="segmented inside-kind-toggle" role="radiogroup" aria-label="File type">
+                <button type="button" data-inside-kind="markdown" class="active">.md</button>
+                <button type="button" data-inside-kind="canvas">.canvas</button>
+              </div>
+            `
+                : ''
+            }
+            <button type="submit" class="btn-primary inside-inline-submit">Create</button>
+            <button type="button" id="inside-inline-cancel" class="btn-secondary inside-inline-cancel">Cancel</button>
+          </form>
+        `
+            : `
+          <div class="inside-actions">
+            <button type="button" class="inside-action-btn" id="inside-new-note-btn">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              <span>New note inside</span>
+            </button>
+            <button type="button" class="inside-action-btn" id="inside-new-folder-btn">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>
+              <span>New folder inside</span>
+            </button>
+          </div>
+        `
+        }
+      </div>
+    </details>
+  `;
+
+  const detailsEl = document.getElementById('note-inside-details') as HTMLDetailsElement | null;
+  detailsEl?.addEventListener('toggle', () => {
+    insidePanelOpen = detailsEl.open;
+    try {
+      localStorage.setItem(INSIDE_PANEL_OPEN_KEY, String(insidePanelOpen));
+    } catch {
+      // ignore
+    }
+  });
+
+  // Open child note clicks
+  for (const btn of container.querySelectorAll<HTMLButtonElement>('[data-inside-note]')) {
+    btn.addEventListener('click', async () => {
+      if (state.saveState === 'unsaved') {
+        await saveCurrentNote(false);
+      }
+      state.selectedNotePath = btn.dataset.insideNote!;
+      state.filter = { kind: 'all' };
+      state.searchQuery = '';
+      state.saveState = 'saved';
+      state.mobilePane = 'editor';
+      renderApp();
+    });
+  }
+
+  // Toggle child folders
+  for (const btn of container.querySelectorAll<HTMLButtonElement>('[data-toggle-inside-folder]')) {
+    btn.addEventListener('click', () => {
+      const key = btn.dataset.toggleInsideFolder!;
+      if (state.expandedInsideFolders.has(key)) {
+        state.expandedInsideFolders.delete(key);
+      } else {
+        state.expandedInsideFolders.add(key);
+      }
+      renderNoteInsidePanel(note);
+    });
+  }
+
+  // Quick "+ add note inside subfolder"
+  for (const btn of container.querySelectorAll<HTMLButtonElement>('[data-add-note-in-folder]')) {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const targetFolder = btn.dataset.addNoteInFolder!;
+      const folderName = targetFolder.slice(targetFolder.lastIndexOf('/') + 1);
+      state.expandedInsideFolders.add(targetFolder.toLowerCase());
+      renderNoteInsidePanel(note, { mode: 'note', targetFolder, label: folderName });
+    });
+  }
+
+  // "+ New note inside" & "New folder inside" triggers
+  document.getElementById('inside-new-note-btn')?.addEventListener('click', () => {
+    renderNoteInsidePanel(note, {
+      mode: 'note',
+      targetFolder: summary.companionFolderDisplay,
+    });
+  });
+
+  document.getElementById('inside-new-folder-btn')?.addEventListener('click', () => {
+    renderNoteInsidePanel(note, {
+      mode: 'folder',
+      targetFolder: summary.companionFolderDisplay,
+    });
+  });
+
+  // Wire inline creation form if active
+  if (inlineCreate) {
+    const form = document.getElementById('inside-inline-form') as HTMLFormElement | null;
+    const input = document.getElementById('inside-inline-input') as HTMLInputElement | null;
+    const cancelBtn = document.getElementById('inside-inline-cancel');
+    let chosenKind: 'markdown' | 'canvas' = 'markdown';
+
+    for (const kBtn of container.querySelectorAll<HTMLButtonElement>('[data-inside-kind]')) {
+      kBtn.addEventListener('click', () => {
+        chosenKind = (kBtn.dataset.insideKind as 'markdown' | 'canvas') || 'markdown';
+        for (const b of container.querySelectorAll<HTMLButtonElement>('[data-inside-kind]')) {
+          b.classList.toggle('active', b.dataset.insideKind === chosenKind);
+        }
+        input?.focus();
+      });
+    }
+
+    cancelBtn?.addEventListener('click', () => renderNoteInsidePanel(note));
+    input?.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        renderNoteInsidePanel(note);
+      }
+    });
+
+    form?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const val = input?.value.trim() ?? '';
+      if (!val) return;
+      if (state.saveState === 'unsaved') {
+        await saveCurrentNote(false);
+      }
+      if (inlineCreate.mode === 'folder') {
+        await createFolderInside(inlineCreate.targetFolder, val);
+      } else {
+        await createNewNote(val, '', chosenKind, inlineCreate.targetFolder);
+      }
+    });
+
+    queueMicrotask(() => input?.focus());
   }
 }
 
@@ -1995,8 +2465,22 @@ function wireSidebarTagClicks(): void {
 }
 
 function wireNoteListClicks(): void {
-  for (const card of appRoot.querySelectorAll<HTMLButtonElement>('[data-note-path]')) {
-    card.addEventListener('click', async () => {
+  for (const toggleBtn of appRoot.querySelectorAll<HTMLButtonElement>('[data-toggle-thread]')) {
+    toggleBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const path = toggleBtn.dataset.toggleThread!;
+      if (state.expandedThreads.has(path)) {
+        state.expandedThreads.delete(path);
+      } else {
+        state.expandedThreads.add(path);
+      }
+      saveStringSet(EXPANDED_THREADS_KEY, state.expandedThreads);
+      renderNoteListOnly();
+    });
+  }
+
+  for (const card of appRoot.querySelectorAll<HTMLElement>('[data-note-path]')) {
+    const openCard = async () => {
       if (state.saveState === 'unsaved') {
         await saveCurrentNote(false);
       }
@@ -2004,6 +2488,15 @@ function wireNoteListClicks(): void {
       state.saveState = 'saved';
       state.mobilePane = 'editor';
       renderApp();
+    };
+    card.addEventListener('click', () => {
+      void openCard();
+    });
+    card.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        void openCard();
+      }
     });
   }
 }
@@ -2254,6 +2747,8 @@ function renderWorkspace(): void {
             </div>
           </div>
 
+          <div id="note-breadcrumbs" class="note-breadcrumbs" hidden></div>
+
           <div class="editor-body ${activeIsCanvas && state.editorMode !== 'source' ? 'is-canvas' : ''}" data-mode="${state.editorMode}">
             ${
               activeIsCanvas && state.editorMode !== 'source'
@@ -2266,6 +2761,8 @@ function renderWorkspace(): void {
                      </div>`
             }
           </div>
+
+          <div id="note-inside-container" class="note-inside-container"></div>
 
           <div id="backlinks-container" hidden></div>
 
@@ -2363,6 +2860,8 @@ function renderWorkspace(): void {
   // Wire Editor controls
   if (activeNote) {
     updateSaveBadge();
+    renderNoteBreadcrumbs(activeNote);
+    renderNoteInsidePanel(activeNote);
     renderEditorFooterTags(activeNote);
     renderBacklinksPanel(activeNote);
 

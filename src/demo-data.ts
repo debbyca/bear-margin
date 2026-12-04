@@ -6,8 +6,9 @@ function makeDemoNote(
   name: string,
   hoursAgo: number,
   content: string,
+  folderPath = '/Notes',
 ): Note {
-  const pathDisplay = `/Notes/${name}`;
+  const pathDisplay = `${folderPath}/${name}`;
   const title = extractNoteTitle(content, name);
   const snippet = extractNoteSnippet(content, title, name);
   const tags = extractTags(content, name);
@@ -52,6 +53,24 @@ flowchart LR
 > **Tip:** Click the diagram above to edit its Mermaid source, jump to [[Q4 Launch Checklist]], or click any tag in the sidebar to filter your notes.
 
 #welcome #work/projects/dropbox-bear`,
+    ),
+    makeDemoNote(
+      'demo-1b',
+      'Keyboard Shortcuts.md',
+      0.4,
+      `# Keyboard Shortcuts
+
+This is a nested child note stored inside \`/Notes/Welcome to Dropbox Bear/Keyboard Shortcuts.md\`.
+
+Use the breadcrumb bar above to jump back up to **Welcome to Dropbox Bear**, or add more subnotes and folders below!
+
+- \`Cmd/Ctrl + S\` — Save now
+- \`Cmd/Ctrl + N\` — Create new note or canvas
+- \`Cmd/Ctrl + \\\\\` — Toggle Focus Mode
+- \`Cmd/Ctrl + Shift + \\\\\` — Toggle Tags Sidebar
+
+#welcome`,
+      '/Notes/Welcome to Dropbox Bear',
     ),
     makeDemoNote(
       'demo-2',
