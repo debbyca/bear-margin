@@ -55,6 +55,7 @@ export interface LocalFolderSession {
   writable: boolean;
   rootHandle: FSDirectoryHandle | null;
   fileHandles: Map<string, { fileHandle: FSFileHandle; parentDir: FSDirectoryHandle }>;
+  folders: string[];
   fallbackFiles: Map<string, File>;
   blobUrls: Map<string, string>;
 }
@@ -107,15 +108,19 @@ async function scanDirectoryHandle(
   prefix: string,
   notes: Note[],
   fileHandles: Map<string, { fileHandle: FSFileHandle; parentDir: FSDirectoryHandle }>,
+  folders: string[],
 ): Promise<void> {
   for await (const entry of dirHandle.values()) {
     if (entry.kind === 'directory') {
       if (entry.name.startsWith('.') || IGNORED_DIRS.has(entry.name)) continue;
+      const subPath = `${prefix}/${entry.name}`;
+      folders.push(subPath);
       await scanDirectoryHandle(
         entry as FSDirectoryHandle,
-        `${prefix}/${entry.name}`,
+        subPath,
         notes,
         fileHandles,
+        folders,
       );
     } else if (entry.kind === 'file' && isSupportedNoteFile(entry.name)) {
       const fh = entry as FSFileHandle;
@@ -157,13 +162,15 @@ export async function openLocalFolderPicker(): Promise<{
   closeLocalSession();
   const fileHandles = new Map<string, { fileHandle: FSFileHandle; parentDir: FSDirectoryHandle }>();
   const notes: Note[] = [];
-  await scanDirectoryHandle(rootHandle, `/${rootHandle.name}`, notes, fileHandles);
+  const folders: string[] = [];
+  await scanDirectoryHandle(rootHandle, `/${rootHandle.name}`, notes, fileHandles, folders);
 
   activeSession = {
     folderName: rootHandle.name,
     writable,
     rootHandle,
     fileHandles,
+    folders,
     fallbackFiles: new Map(),
     blobUrls: new Map(),
   };
@@ -209,6 +216,7 @@ export async function openLocalFolderFromFileList(files: FileList): Promise<{
     writable: false,
     rootHandle: null,
     fileHandles: new Map(),
+    folders: [],
     fallbackFiles,
     blobUrls: new Map(),
   };
@@ -222,13 +230,16 @@ export async function rescanLocalFolder(): Promise<Note[]> {
   }
   const fileHandles = new Map<string, { fileHandle: FSFileHandle; parentDir: FSDirectoryHandle }>();
   const notes: Note[] = [];
+  const folders: string[] = [];
   await scanDirectoryHandle(
     activeSession.rootHandle,
     `/${activeSession.folderName}`,
     notes,
     fileHandles,
+    folders,
   );
   activeSession.fileHandles = fileHandles;
+  activeSession.folders = folders;
   return notes;
 }
 
@@ -251,23 +262,78 @@ export async function saveLocalNote(note: Note): Promise<Note> {
   return buildLocalNote(note.pathDisplay, note.name, file.lastModified, note.content);
 }
 
-export async function createLocalNote(safeFilename: string, initialContent: string): Promise<Note> {
+async function ensureLocalSubdir(
+  rootHandle: FSDirectoryHandle,
+  folderName: string,
+  targetFolderDisplay?: string,
+): Promise<{ dirHandle: FSDirectoryHandle; dirPathDisplay: string }> {
+  const rootPrefix = `/${folderName}`;
+  if (!targetFolderDisplay) {
+    return { dirHandle: rootHandle, dirPathDisplay: rootPrefix };
+  }
+  const norm = targetFolderDisplay.replace(/\/+$/, '');
+  let rel = norm;
+  if (norm.toLowerCase() === rootPrefix.toLowerCase()) {
+    return { dirHandle: rootHandle, dirPathDisplay: rootPrefix };
+  }
+  if (norm.toLowerCase().startsWith(`${rootPrefix.toLowerCase()}/`)) {
+    rel = norm.slice(rootPrefix.length + 1);
+  } else {
+    rel = norm.replace(/^\/+/, '');
+  }
+  const segments = rel.split('/').filter(Boolean);
+  let dir = rootHandle;
+  let currentPath = rootPrefix;
+  for (const seg of segments) {
+    dir = await dir.getDirectoryHandle(seg, { create: true });
+    currentPath = `${currentPath}/${seg}`;
+    if (activeSession && !activeSession.folders.some((f) => f.toLowerCase() === currentPath.toLowerCase())) {
+      activeSession.folders.push(currentPath);
+    }
+  }
+  return { dirHandle: dir, dirPathDisplay: currentPath };
+}
+
+export async function createLocalFolder(targetFolderDisplay: string): Promise<string> {
+  if (!activeSession) throw new Error('No local folder is open.');
+  if (!activeSession.writable || !activeSession.rootHandle) {
+    throw new Error('Creating folders requires a browser with File System Access support (Chrome, Edge, Arc, Brave).');
+  }
+  const { dirPathDisplay } = await ensureLocalSubdir(
+    activeSession.rootHandle,
+    activeSession.folderName,
+    targetFolderDisplay,
+  );
+  return dirPathDisplay;
+}
+
+export async function createLocalNote(
+  safeFilename: string,
+  initialContent: string,
+  targetFolderDisplay?: string,
+): Promise<Note> {
   if (!activeSession) throw new Error('No local folder is open.');
   if (!activeSession.writable || !activeSession.rootHandle) {
     throw new Error('Creating files requires a browser with File System Access support (Chrome, Edge, Arc, Brave).');
   }
 
-  const fh = await activeSession.rootHandle.getFileHandle(safeFilename, { create: true });
+  const { dirHandle, dirPathDisplay } = await ensureLocalSubdir(
+    activeSession.rootHandle,
+    activeSession.folderName,
+    targetFolderDisplay,
+  );
+
+  const fh = await dirHandle.getFileHandle(safeFilename, { create: true });
   const writable = await fh.createWritable();
   await writable.write(initialContent);
   await writable.close();
 
   const file = await fh.getFile();
-  const pathDisplay = `/${activeSession.folderName}/${safeFilename}`;
+  const pathDisplay = `${dirPathDisplay}/${safeFilename}`;
   const note = buildLocalNote(pathDisplay, safeFilename, file.lastModified, initialContent);
   activeSession.fileHandles.set(note.pathLower, {
     fileHandle: fh,
-    parentDir: activeSession.rootHandle,
+    parentDir: dirHandle,
   });
   return note;
 }
