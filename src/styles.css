@@ -26,6 +26,10 @@
   --text-secondary: light-dark(#5c606c, #9ea4b2);
   --text-muted: light-dark(#8b909e, #6f7584);
 
+  --highlight-bg: light-dark(rgba(255, 212, 59, 0.42), rgba(250, 204, 21, 0.24));
+  --scrollbar-thumb: color-mix(in srgb, var(--text-secondary) 80%, var(--bg-editor));
+  --scrollbar-track: transparent;
+
   --shadow-lg: 0 18px 50px rgba(0, 0, 0, 0.22);
   --radius-sm: 6px;
   --radius-md: 10px;
@@ -246,6 +250,48 @@
 *::before,
 *::after {
   box-sizing: border-box;
+}
+
+/* ---------- Scrollbars ---------- */
+@media (prefers-contrast: more) {
+  :root {
+    --scrollbar-thumb: var(--text-primary);
+    --scrollbar-track: var(--bg-editor);
+  }
+}
+
+* {
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+@supports not (scrollbar-color: auto) {
+  * {
+    scrollbar-width: auto;
+  }
+
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background-color: var(--scrollbar-thumb);
+    border-radius: 999px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background-color: var(--text-secondary);
+  }
+
+  ::-webkit-scrollbar-corner {
+    background: transparent;
+  }
 }
 
 [hidden] {
@@ -1000,7 +1046,17 @@ body {
 
 .cm-bear-strike {
   text-decoration: line-through;
+  text-decoration-thickness: 1.5px;
+  text-decoration-color: var(--text-muted);
   color: var(--text-muted);
+}
+
+.cm-bear-highlight {
+  background: var(--highlight-bg);
+  border-radius: 3px;
+  padding: 1px 3px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
 }
 
 .cm-bear-inline-code {
@@ -1695,6 +1751,23 @@ body {
   color: var(--accent);
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+
+.markdown-body mark {
+  background: var(--highlight-bg);
+  color: inherit;
+  border-radius: 3px;
+  padding: 1px 4px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.markdown-body del,
+.markdown-body s {
+  text-decoration: line-through;
+  text-decoration-thickness: 1.5px;
+  text-decoration-color: var(--text-muted);
+  color: var(--text-muted);
 }
 
 .markdown-body code {
