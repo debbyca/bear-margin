@@ -1460,6 +1460,20 @@ function renderSyncBanner(): void {
   }
 }
 
+function applyHighlightSyntax(text: string): string {
+  return text
+    .split(/(`[^`\n]+`)/g)
+    .map((segment, idx) =>
+      idx % 2 === 1
+        ? segment
+        : segment.replace(
+            /(?<!=)==(?!=)(?!\s)((?:[^=\n]|=(?!=))*?[^\s=])(?<!=)==(?!=)/g,
+            '<mark>$1</mark>',
+          ),
+    )
+    .join('');
+}
+
 function preprocessMarkdownForRead(markdown: string): {
   body: string;
   footnotes: Array<{ id: string; text: string }>;
@@ -1507,13 +1521,18 @@ function preprocessMarkdownForRead(markdown: string): {
       });
   });
 
+  // Transform ==highlight== outside code blocks/inline code
+  const withHighlights = cleanedParts.map((part, idx) =>
+    idx % 2 === 1 ? part : applyHighlightSyntax(part),
+  );
+
   // Order footnotes by first reference, then any unreferenced definitions
   const orderedIds = [...refOrder, ...Array.from(defs.keys()).filter((k) => !refOrder.includes(k))];
   const footnotes = orderedIds
     .filter((id) => defs.has(id))
     .map((id) => ({ id, text: defs.get(id)! }));
 
-  return { body: cleanedParts.join(''), footnotes };
+  return { body: withHighlights.join(''), footnotes };
 }
 
 async function openOrCreateWikilink(target: string): Promise<void> {
@@ -1544,7 +1563,7 @@ async function updatePreview(markdown: string): Promise<void> {
     const items = await Promise.all(
       footnotes.map(async (fn) => {
         const safeId = encodeURIComponent(fn.id);
-        const rendered = await marked.parseInline(fn.text);
+        const rendered = await marked.parseInline(applyHighlightSyntax(fn.text));
         return `<li id="fn-${safeId}"><span class="fn-label">[${escapeHtml(fn.id)}]</span> ${rendered} <a href="#fnref-${safeId}" class="fn-back" aria-label="Back to reference">&larrhk;</a></li>`;
       }),
     );

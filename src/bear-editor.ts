@@ -7,7 +7,7 @@ import {
   syntaxHighlighting,
   syntaxTree,
 } from '@codemirror/language';
-import { Compartment, EditorState, StateEffect, StateField, type Range } from '@codemirror/state';
+import { Compartment, EditorSelection, EditorState, StateEffect, StateField, type Range } from '@codemirror/state';
 import {
   Decoration,
   type DecorationSet,
@@ -17,11 +17,89 @@ import {
   type ViewUpdate,
   WidgetType,
 } from '@codemirror/view';
-import { tags as lezerTags } from '@lezer/highlight';
-import { GFM } from '@lezer/markdown';
+import { Tag, tags as lezerTags } from '@lezer/highlight';
+import { GFM, type DelimiterType, type MarkdownConfig } from '@lezer/markdown';
 import { createEmbedElement, extractStandaloneEmbed, type EmbedInfo } from './embeds';
 import { getCachedMermaidSvg, renderMermaidSvg } from './mermaid-render';
 import { isActiveThemeDark } from './themes';
+
+const highlightTag = Tag.define();
+const HighlightDelim: DelimiterType = { resolve: 'Highlight', mark: 'HighlightMark' };
+const PUNCTUATION_RE = /[\p{P}\p{S}]/u;
+
+const HighlightExtension: MarkdownConfig = {
+  defineNodes: [
+    { name: 'Highlight', style: { 'Highlight/...': highlightTag } },
+    { name: 'HighlightMark', style: lezerTags.processingInstruction },
+  ],
+  parseInline: [
+    {
+      name: 'Highlight',
+      parse(cx, next, pos) {
+        // Match exactly `==`, ignoring `===` or longer runs
+        if (
+          next !== 61 /* '=' */ ||
+          cx.char(pos - 1) === 61 ||
+          cx.char(pos + 1) !== 61 ||
+          cx.char(pos + 2) === 61
+        ) {
+          return -1;
+        }
+        const before = cx.slice(pos - 1, pos);
+        const after = cx.slice(pos + 2, pos + 3);
+        const sBefore = /\s|^$/.test(before);
+        const sAfter = /\s|^$/.test(after);
+        const pBefore = PUNCTUATION_RE.test(before);
+        const pAfter = PUNCTUATION_RE.test(after);
+        return cx.addDelimiter(
+          HighlightDelim,
+          pos,
+          pos + 2,
+          !sAfter && (!pAfter || sBefore || pBefore),
+          !sBefore && (!pBefore || sAfter || pAfter),
+        );
+      },
+      after: 'Emphasis',
+    },
+  ],
+};
+
+function toggleInlineWrap(marker: string) {
+  return (view: EditorView): boolean => {
+    const len = marker.length;
+    const { state } = view;
+    const tr = state.changeByRange((range) => {
+      const selected = state.sliceDoc(range.from, range.to);
+      // Unwrap if markers are inside the selection
+      if (selected.length >= len * 2 && selected.startsWith(marker) && selected.endsWith(marker)) {
+        const inner = selected.slice(len, -len);
+        return {
+          changes: { from: range.from, to: range.to, insert: inner },
+          range: EditorSelection.range(range.from, range.from + inner.length),
+        };
+      }
+      // Unwrap if markers immediately surround the selection
+      const before = range.from >= len ? state.sliceDoc(range.from - len, range.from) : '';
+      const after = range.to + len <= state.doc.length ? state.sliceDoc(range.to, range.to + len) : '';
+      if (before === marker && after === marker) {
+        return {
+          changes: [
+            { from: range.from - len, to: range.from, insert: '' },
+            { from: range.to, to: range.to + len, insert: '' },
+          ],
+          range: EditorSelection.range(range.from - len, range.to - len),
+        };
+      }
+      // Wrap selection (or insert empty pair and place cursor inside)
+      return {
+        changes: { from: range.from, to: range.to, insert: `${marker}${selected}${marker}` },
+        range: EditorSelection.range(range.from + len, range.to + len),
+      };
+    });
+    view.dispatch(tr);
+    return true;
+  };
+}
 
 class CheckboxWidget extends WidgetType {
   constructor(
@@ -639,6 +717,19 @@ function buildLiveDecorations(view: EditorView): DecorationSet {
           return;
         }
 
+        // Highlight (==highlight==)
+        if (name === 'Highlight') {
+          decos.push(Decoration.mark({ class: 'cm-bear-highlight' }).range(node.from, node.to));
+          if (!isRangeActive(state, node.from, node.to)) {
+            for (const mark of node.node.getChildren('HighlightMark')) {
+              if (mark.from < mark.to && sameLine(state, mark.from, mark.to)) {
+                decos.push(Decoration.replace({}).range(mark.from, mark.to));
+              }
+            }
+          }
+          return;
+        }
+
         // Inline code (`code`)
         if (name === 'InlineCode') {
           decos.push(Decoration.mark({ class: 'cm-bear-inline-code' }).range(node.from, node.to));
@@ -814,7 +905,8 @@ const rawHighlightStyle = HighlightStyle.define([
   { tag: lezerTags.heading, fontWeight: '700', color: 'var(--text-primary)' },
   { tag: lezerTags.strong, fontWeight: '700' },
   { tag: lezerTags.emphasis, fontStyle: 'italic' },
-  { tag: lezerTags.strikethrough, textDecoration: 'line-through' },
+  { tag: lezerTags.strikethrough, textDecoration: 'line-through', color: 'var(--text-muted)' },
+  { tag: highlightTag, backgroundColor: 'var(--highlight-bg)', borderRadius: '3px' },
   { tag: lezerTags.link, color: 'var(--accent)', textDecoration: 'underline' },
   { tag: lezerTags.url, color: 'var(--text-muted)' },
   { tag: lezerTags.monospace, fontFamily: 'var(--font-mono)' },
@@ -858,8 +950,15 @@ export class BearEditor {
             openText: '▾',
             closedText: '▸',
           }),
-          keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap, ...foldKeymap]),
-          markdown({ extensions: GFM }),
+          keymap.of([
+            { key: 'Mod-Shift-h', run: toggleInlineWrap('==') },
+            { key: 'Mod-Shift-x', run: toggleInlineWrap('~~') },
+            indentWithTab,
+            ...defaultKeymap,
+            ...historyKeymap,
+            ...foldKeymap,
+          ]),
+          markdown({ extensions: [GFM, HighlightExtension] }),
           syntaxHighlighting(rawHighlightStyle),
           EditorView.lineWrapping,
           this.modeCompartment.of(modeExtension),
