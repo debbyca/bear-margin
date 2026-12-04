@@ -1,5 +1,11 @@
 import { clearGoogleToken, getValidGoogleAccessToken } from './gdrive-auth';
-import { extractNoteSnippet, extractNoteTitle, extractTags } from './tags';
+import {
+  extractNoteSnippet,
+  extractNoteTitle,
+  extractTags,
+  isCanvasFile,
+  isSupportedNoteFile,
+} from './tags';
 import type { DropboxAccount, Note } from './types';
 
 export interface DriveFolderItem {
@@ -103,10 +109,6 @@ export async function listDriveSubfolders(parentId = 'root'): Promise<DriveFolde
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function isMarkdownName(name: string): boolean {
-  return /\.(md|markdown)$/i.test(name);
-}
-
 function buildDriveNote(
   meta: DriveFileMeta,
   pathDisplay: string,
@@ -114,8 +116,8 @@ function buildDriveNote(
 ): Note {
   const pathLower = pathDisplay.toLowerCase();
   const title = extractNoteTitle(content, meta.name);
-  const snippet = extractNoteSnippet(content, title);
-  const tags = extractTags(content);
+  const snippet = extractNoteSnippet(content, title, meta.name);
+  const tags = extractTags(content, meta.name);
   return {
     id: meta.id,
     pathLower,
@@ -178,7 +180,7 @@ export async function syncDriveFolder(
         if (!child.name.startsWith('.')) {
           subfolders.push({ id: child.id, prefix: `${prefix}/${child.name}` });
         }
-      } else if (isMarkdownName(child.name)) {
+      } else if (isSupportedNoteFile(child.name)) {
         discovered.push({
           meta: child,
           pathDisplay: `${prefix}/${child.name}`,
@@ -223,11 +225,12 @@ export async function syncDriveFolder(
 }
 
 export async function saveDriveNote(note: Note): Promise<Note> {
+  const mimeType = isCanvasFile(note.name) ? 'application/json' : 'text/markdown';
   const resp = await driveFetch(
     `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(note.id)}?uploadType=media&fields=id,name,mimeType,modifiedTime,md5Checksum&supportsAllDrives=true`,
     {
       method: 'PATCH',
-      headers: { 'Content-Type': 'text/markdown; charset=UTF-8' },
+      headers: { 'Content-Type': `${mimeType}; charset=UTF-8` },
       body: note.content,
     },
   );
@@ -246,9 +249,10 @@ export async function createDriveNote(
   initialContent: string,
 ): Promise<Note> {
   const boundary = '-------bearmargin' + Date.now().toString(16);
+  const mimeType = isCanvasFile(safeFilename) ? 'application/json' : 'text/markdown';
   const metadata = {
     name: safeFilename,
-    mimeType: 'text/markdown',
+    mimeType,
     parents: [parentFolderId || 'root'],
   };
   const body =
@@ -256,7 +260,7 @@ export async function createDriveNote(
     `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
     `${JSON.stringify(metadata)}\r\n` +
     `--${boundary}\r\n` +
-    `Content-Type: text/markdown; charset=UTF-8\r\n\r\n` +
+    `Content-Type: ${mimeType}; charset=UTF-8\r\n\r\n` +
     `${initialContent}\r\n` +
     `--${boundary}--`;
 
