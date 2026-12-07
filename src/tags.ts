@@ -1,6 +1,17 @@
 import type { Note, TagNode } from './types';
 
 const HEX_COLOR_RE = /^[0-9a-fA-F]{3}([0-9a-fA-F]{3})?([0-9a-fA-F]{2})?$/;
+const FRONTMATTER_RE = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/;
+const FENCE_BACKTICK_RE = /```[\s\S]*?```/g;
+const FENCE_TILDE_RE = /~~~[\s\S]*?~~~/g;
+const INLINE_CODE_RE = /`[^`\n]+`/g;
+const MD_LINK_RE = /\[([^\]]*)\]\([^)]*\)/g;
+const BARE_URL_RE = /https?:\/\/\S+/g;
+const HEADING_LINE_RE = /^\s*#{1,6}\s+.*$/;
+const MULTI_WORD_TAG_RE = /(?:^|[\s([{"'])#([\p{L}\p{N}_][\p{L}\p{N}_\-\s/]*[\p{L}\p{N}_])#(?=$|[\s.,;:!?)\]}"'])/gu;
+const SINGLE_TAG_RE = /(?:^|[\s([{"'])#([\p{L}\p{N}_][\p{L}\p{N}_\-/]*)/gu;
+const PURE_NUM_RE = /^\d+$/;
+const OPEN_TODO_RE = /^[ \t]*(?:[-*+]|\d+\.)[ \t]+\[ \](?:[ \t]|$)/m;
 
 export function isCanvasFile(name: string): boolean {
   return /\.canvas$/i.test(name);
@@ -53,45 +64,48 @@ export function getCanvasPlainText(content: string): string {
 export function extractTags(content: string, filename?: string): string[] {
   const isCanvas = filename ? isCanvasFile(filename) : Boolean(tryParseCanvasJson(content));
   const markdown = isCanvas ? getCanvasPlainText(content) : content;
-  if (!markdown) return [];
+  if (!markdown || !markdown.includes('#')) return [];
 
   const tags = new Set<string>();
 
   // 1. Strip optional YAML frontmatter at the very top of the file
-  const body = markdown.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '');
+  const body = markdown.replace(FRONTMATTER_RE, '');
 
   // 2. Strip fenced code blocks and inline code so # inside code isn't treated as a tag
   const withoutFences = body
-    .replace(/```[\s\S]*?```/g, '')
-    .replace(/~~~[\s\S]*?~~~/g, '')
-    .replace(/`[^`\n]+`/g, '');
+    .replace(FENCE_BACKTICK_RE, '')
+    .replace(FENCE_TILDE_RE, '')
+    .replace(INLINE_CODE_RE, '');
 
   // 3. Strip markdown links and bare URLs so URL fragments (#section) aren't treated as tags
   const withoutUrls = withoutFences
-    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/https?:\/\/\S+/g, '');
+    .replace(MD_LINK_RE, '$1')
+    .replace(BARE_URL_RE, '');
+
+  if (!withoutUrls.includes('#')) return [];
 
   // 4. Process line by line, skipping Markdown headings (# Heading)
   for (const rawLine of withoutUrls.split(/\r?\n/)) {
-    const line = rawLine.replace(/^\s*#{1,6}\s+.*$/, '');
+    if (!rawLine.includes('#')) continue;
+    const line = rawLine.replace(HEADING_LINE_RE, '');
     if (!line.includes('#')) continue;
 
     // Bear multi-word tags with trailing #: #book notes/sci fi#
-    const multiWordRe = /(?:^|[\s([{"'])#([\p{L}\p{N}_][\p{L}\p{N}_\-\s/]*[\p{L}\p{N}_])#(?=$|[\s.,;:!?)\]}"'])/gu;
     let remaining = line;
-    for (const match of line.matchAll(multiWordRe)) {
+    MULTI_WORD_TAG_RE.lastIndex = 0;
+    for (const match of line.matchAll(MULTI_WORD_TAG_RE)) {
       const cleaned = normalizeTag(match[1]);
       if (cleaned) tags.add(cleaned);
       remaining = remaining.replace(match[0], ' ');
     }
 
     // Standard single/nested tags: #tag or #parent/child/grandchild
-    const singleRe = /(?:^|[\s([{"'])#([\p{L}\p{N}_][\p{L}\p{N}_\-/]*)/gu;
-    for (const match of remaining.matchAll(singleRe)) {
+    SINGLE_TAG_RE.lastIndex = 0;
+    for (const match of remaining.matchAll(SINGLE_TAG_RE)) {
       const candidate = match[1].replace(/\/+$/, '');
       if (!candidate) continue;
       // Ignore pure numbers (#123) or hex color codes (#ff00aa)
-      if (/^\d+$/.test(candidate) || HEX_COLOR_RE.test(candidate)) continue;
+      if (PURE_NUM_RE.test(candidate) || HEX_COLOR_RE.test(candidate)) continue;
       const cleaned = normalizeTag(candidate);
       if (cleaned) tags.add(cleaned);
     }
@@ -246,10 +260,13 @@ export function noteMatchesTag(note: Note, selectedTag: string): boolean {
  * (- [ ] ..., * [ ] ..., + [ ] ..., or 1. [ ] ...) outside fenced code blocks.
  */
 export function hasOpenTodo(content: string, filename?: string): boolean {
+  if (!content.includes('[ ]')) return false;
   const isCanvas = filename ? isCanvasFile(filename) : Boolean(tryParseCanvasJson(content));
   const markdown = isCanvas ? getCanvasPlainText(content) : content;
-  const withoutFences = markdown
-    .replace(/```[\s\S]*?```/g, '')
-    .replace(/~~~[\s\S]*?~~~/g, '');
-  return /^[ \t]*(?:[-*+]|\d+\.)[ \t]+\[ \](?:[ \t]|$)/m.test(withoutFences);
+  if (!markdown.includes('[ ]')) return false;
+  const withoutFences =
+    markdown.includes('```') || markdown.includes('~~~')
+      ? markdown.replace(FENCE_BACKTICK_RE, '').replace(FENCE_TILDE_RE, '')
+      : markdown;
+  return OPEN_TODO_RE.test(withoutFences);
 }
