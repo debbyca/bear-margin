@@ -175,6 +175,9 @@ export interface SyncResult {
   folders: string[];
   cursor: string;
   downloadedCount: number;
+  fullResync: boolean;
+  changedNotes: Note[];
+  deletedPaths: string[];
 }
 
 /**
@@ -246,10 +249,13 @@ export async function syncFolder(
   }
 
   const toDownload: ListFolderEntry[] = [];
+  const deletedPaths: string[] = [];
 
   for (const entry of entries) {
     if (entry['.tag'] === 'deleted') {
-      noteMap.delete(entry.path_lower);
+      if (noteMap.delete(entry.path_lower)) {
+        deletedPaths.push(entry.path_lower);
+      }
       folderMap.delete(entry.path_lower);
       continue;
     }
@@ -267,6 +273,7 @@ export async function syncFolder(
   }
 
   let completed = 0;
+  const changedNotes: Note[] = [];
   if (toDownload.length > 0) {
     onProgress?.(0, toDownload.length);
     await runWithConcurrency(toDownload, 6, async (entry) => {
@@ -283,6 +290,7 @@ export async function syncFolder(
         content,
       );
       noteMap.set(note.pathLower, note);
+      changedNotes.push(note);
       completed++;
       onProgress?.(completed, toDownload.length);
     });
@@ -293,6 +301,9 @@ export async function syncFolder(
     folders: Array.from(folderMap.values()),
     cursor: cursor ?? '',
     downloadedCount: toDownload.length,
+    fullResync,
+    changedNotes,
+    deletedPaths,
   };
 }
 

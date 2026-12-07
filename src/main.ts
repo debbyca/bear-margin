@@ -10,6 +10,7 @@ import {
   saveCachedNote,
   saveCachedNotes,
   setSavedCursor,
+  syncCachedNotes,
 } from './cache';
 import { createDemoNotes } from './demo-data';
 import {
@@ -51,7 +52,6 @@ import {
   getStoredGoogleToken,
   requestGoogleAccessToken,
 } from './gdrive-auth';
-import { findBacklinks, resolveNoteByWikilink } from './links';
 import {
   closeLocalSession,
   createLocalFolder,
@@ -67,24 +67,18 @@ import {
 } from './local-fs';
 import { renderMermaidBlocksInContainer } from './mermaid-render';
 import {
-  buildThreadedNoteTree,
   type ChildFolderItem,
-  countNestedItemsForNote,
-  getChildrenForNote,
-  getNoteBreadcrumbs,
   normalizePath,
-  type ThreadedNoteItem,
 } from './nested-notes';
+import { NoteIndex } from './note-index';
 import { safeSetHTML } from './sanitize';
 import {
-  buildTagTree,
   extractNoteSnippet,
   extractNoteTitle,
   extractTags,
-  hasOpenTodo,
   isCanvasFile,
-  noteMatchesTag,
 } from './tags';
+import { VirtualNoteList } from './virtual-note-list';
 import {
   applyFont,
   applyFontSize,
@@ -236,7 +230,13 @@ const state: AppState = {
   hideList: localStorage.getItem(HIDE_LIST_KEY) === 'true',
 };
 
+const noteIndex = new NoteIndex();
+let virtualNoteList: VirtualNoteList | null = null;
 let autosaveTimer: number | null = null;
+let editUiTimer: number | null = null;
+let pendingEditPath: string | null = null;
+let searchDebounceTimer: number | null = null;
+let lastProgressBannerAt = 0;
 const dirtyNotePaths = new Set<string>();
 let activeSavePromise: Promise<void> | null = null;
 let pendingSaveRequested = false;
@@ -302,56 +302,31 @@ function setupDialogClosedByFallback(): void {
 }
 
 // ---------- Helpers ----------
+function syncNoteIndex(): void {
+  noteIndex.rebuild(state.notes, state.folders);
+}
+
 function getSelectedNote(): Note | null {
-  if (!state.selectedNotePath) return null;
-  return state.notes.find((n) => n.pathLower === state.selectedNotePath) ?? null;
+  return noteIndex.getByPath(state.selectedNotePath);
 }
 
 function getFilteredNotes(): Note[] {
-  const q = state.searchQuery.trim().toLowerCase();
-  const filtered = state.notes.filter((note) => {
-    if (state.filter.kind === 'starred' && !state.starredNotes.has(note.pathLower)) return false;
-    if (state.filter.kind === 'todo' && !hasOpenTodo(note.content)) return false;
-    if (state.filter.kind === 'untagged' && note.tags.length > 0) return false;
-    if (state.filter.kind === 'tag' && !noteMatchesTag(note, state.filter.tag)) return false;
-
-    if (q) {
-      const haystack = `${note.title}\n${note.name}\n${note.tags.join(' ')}\n${note.content}`.toLowerCase();
-      if (!haystack.includes(q)) return false;
-    }
-    return true;
-  });
-
-  return filtered.sort((a, b) => {
-    const aPinned = state.pinnedNotes.has(a.pathLower) ? 1 : 0;
-    const bPinned = state.pinnedNotes.has(b.pathLower) ? 1 : 0;
-    if (aPinned !== bPinned) return bPinned - aPinned;
-
-    switch (state.sortOrder) {
-      case 'modified-asc':
-        return new Date(a.serverModified).getTime() - new Date(b.serverModified).getTime();
-      case 'title-asc':
-        return a.title.localeCompare(b.title);
-      case 'title-desc':
-        return b.title.localeCompare(a.title);
-      case 'modified-desc':
-      default:
-        return new Date(b.serverModified).getTime() - new Date(a.serverModified).getTime();
-    }
-  });
+  return noteIndex.getFilteredNotes(
+    state.filter,
+    state.searchQuery,
+    state.sortOrder,
+    state.pinnedNotes,
+    state.starredNotes,
+  );
 }
 
-function formatRelativeDate(iso: string): string {
-  const date = new Date(iso);
-  const diffMs = Date.now() - date.getTime();
-  const diffMin = Math.floor(diffMs / 60000);
-  if (diffMin < 1) return 'Just now';
-  if (diffMin < 60) return `${diffMin}m ago`;
-  const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return `${diffHr}h ago`;
-  const diffDay = Math.floor(diffHr / 24);
-  if (diffDay < 7) return `${diffDay}d ago`;
-  return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+function renderProgressBannerThrottled(message: string): void {
+  state.syncMessage = message;
+  const now = performance.now();
+  if (now - lastProgressBannerAt >= 100) {
+    lastProgressBannerAt = now;
+    renderSyncBanner();
+  }
 }
 
 function countWords(text: string): number {
@@ -406,8 +381,9 @@ function mergeSyncedNotes(incomingNotes: Note[]): {
   }
 
   state.notes = merged;
+  syncNoteIndex();
 
-  if (state.selectedNotePath && !state.notes.some((n) => n.pathLower === state.selectedNotePath)) {
+  if (state.selectedNotePath && !noteIndex.hasPath(state.selectedNotePath)) {
     state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? state.notes[0]?.pathLower ?? null;
   } else if (!state.selectedNotePath && state.notes.length > 0) {
     state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
@@ -479,14 +455,17 @@ async function syncWithDropbox(forceFull = false): Promise<void> {
       forceFull ? [] : state.notes,
       savedCursor,
       (loaded, total) => {
-        state.syncMessage = `Downloading notes (${loaded}/${total})...`;
-        renderSyncBanner();
+        renderProgressBannerThrottled(`Downloading notes (${loaded}/${total})...`);
       },
       forceFull ? [] : state.folders,
     );
     state.folders = result.folders;
     ({ selectionChanged, selectedContentChangedRemotely } = mergeSyncedNotes(result.notes));
-    await saveCachedNotes(result.notes);
+    if (result.fullResync) {
+      await saveCachedNotes(result.notes);
+    } else if (result.changedNotes.length > 0 || result.deletedPaths.length > 0) {
+      await syncCachedNotes(result.changedNotes, result.deletedPaths);
+    }
     await setSavedCursor(state.folderPath, result.cursor);
 
     state.syncMessage = null;
@@ -519,8 +498,7 @@ async function syncWithGoogleDrive(forceFull = false): Promise<void> {
       state.gdriveFolderName,
       forceFull ? [] : state.notes,
       (loaded, total) => {
-        state.syncMessage = `Downloading Drive notes (${loaded}/${total})...`;
-        renderSyncBanner();
+        renderProgressBannerThrottled(`Downloading Drive notes (${loaded}/${total})...`);
       },
     );
     state.folders = getDiscoveredDriveFolders();
@@ -582,6 +560,7 @@ async function openLocalFolder(): Promise<void> {
     state.localWritable = session.writable;
     state.notes = notes;
     state.folders = session.folders;
+    syncNoteIndex();
     state.filter = { kind: 'all' };
     state.searchQuery = '';
     state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
@@ -610,6 +589,7 @@ async function openLocalFolderFallback(files: FileList): Promise<void> {
   state.localWritable = false;
   state.notes = notes;
   state.folders = session.folders;
+  syncNoteIndex();
   state.filter = { kind: 'all' };
   state.searchQuery = '';
   state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
@@ -623,7 +603,7 @@ function applySavedMetadata(
   snapshotContent: string,
   updated: Note,
 ): { editedDuringSave: boolean; liveNote: Note | null } {
-  const liveNote = state.notes.find((n) => n.pathLower === targetPath) ?? null;
+  const liveNote = noteIndex.getByPath(targetPath);
   if (!liveNote) {
     dirtyNotePaths.delete(targetPath);
     return { editedDuringSave: false, liveNote: null };
@@ -638,6 +618,7 @@ function applySavedMetadata(
   liveNote.name = updated.name;
   liveNote.rev = updated.rev;
   liveNote.serverModified = updated.serverModified;
+  noteIndex.updateNote(liveNote, targetPath);
 
   if (updated.pathLower !== targetPath) {
     dirtyNotePaths.delete(targetPath);
@@ -790,6 +771,7 @@ async function saveCurrentNote(overwrite = false): Promise<void> {
 }
 
 async function flushPendingSave(): Promise<void> {
+  flushPendingEditUi();
   if (
     state.saveState === 'unsaved' ||
     state.saveState === 'saving' ||
@@ -800,15 +782,64 @@ async function flushPendingSave(): Promise<void> {
   }
 }
 
+function flushPendingEditUi(): void {
+  if (editUiTimer !== null) {
+    window.clearTimeout(editUiTimer);
+    editUiTimer = null;
+  }
+  const path = pendingEditPath;
+  pendingEditPath = null;
+  if (!path) return;
+  const liveNote = noteIndex.getByPath(path);
+  if (!liveNote) return;
+
+  liveNote.title = extractNoteTitle(liveNote.content, liveNote.name);
+  liveNote.snippet = extractNoteSnippet(liveNote.content, liveNote.title, liveNote.name);
+  liveNote.tags = extractTags(liveNote.content, liveNote.name);
+
+  const delta = noteIndex.updateNote(liveNote);
+
+  if (delta.tagsChanged || delta.todoChanged) {
+    renderSidebarOnly();
+  }
+
+  const listNeedsFullRefresh =
+    (delta.tagsChanged && (state.filter.kind === 'tag' || state.filter.kind === 'untagged')) ||
+    (delta.todoChanged && state.filter.kind === 'todo') ||
+    (delta.titleChanged && (state.sortOrder === 'title-asc' || state.sortOrder === 'title-desc')) ||
+    Boolean(state.searchQuery.trim());
+
+  if (listNeedsFullRefresh) {
+    renderNoteListOnly();
+  } else {
+    virtualNoteList?.patchNote(liveNote);
+  }
+
+  if (state.selectedNotePath === liveNote.pathLower) {
+    renderEditorFooterTags(liveNote);
+    if (delta.titleChanged) {
+      renderNoteBreadcrumbs(liveNote);
+      renderBacklinksPanel(liveNote);
+    }
+  }
+}
+
 function applyNoteEdit(notePath: string, val: string): Note | null {
-  const liveNote = state.notes.find((n) => n.pathLower === notePath) ?? null;
+  const liveNote = noteIndex.getByPath(notePath);
   if (!liveNote) return null;
   liveNote.content = val;
-  liveNote.title = extractNoteTitle(val, liveNote.name);
-  liveNote.snippet = extractNoteSnippet(val, liveNote.title, liveNote.name);
-  liveNote.tags = extractTags(val, liveNote.name);
   dirtyNotePaths.add(liveNote.pathLower);
   return liveNote;
+}
+
+function scheduleEditUiSync(notePath: string): void {
+  pendingEditPath = notePath;
+  if (editUiTimer !== null) {
+    window.clearTimeout(editUiTimer);
+  }
+  editUiTimer = window.setTimeout(() => {
+    flushPendingEditUi();
+  }, 250);
 }
 
 function scheduleAutosave(): void {
@@ -875,6 +906,26 @@ async function createNewNote(
     if (norm && !state.folders.some((existing) => existing.toLowerCase() === norm.toLowerCase())) {
       state.folders.push(norm);
     }
+    if (norm) noteIndex.addFolder(norm);
+  };
+
+  const commitCreatedNote = (created: Note) => {
+    trackFolder(folder);
+    state.notes.unshift(created);
+    noteIndex.updateNote(created);
+    state.selectedNotePath = created.pathLower;
+    state.saveState = 'saved';
+    state.mobilePane = 'editor';
+    if (appRoot.querySelector('.workspace')) {
+      renderSidebarOnly();
+      renderNoteListOnly();
+      virtualNoteList?.scrollToNote(created.pathLower);
+      renderEditorPaneOnly();
+      const ws = appRoot.querySelector<HTMLElement>('.workspace');
+      if (ws) ws.dataset.mobilePane = 'editor';
+    } else {
+      renderApp();
+    }
   };
 
   if (state.mode === 'demo' || (state.mode === 'local' && !state.localWritable)) {
@@ -891,11 +942,7 @@ async function createNewNote(
       snippet: extractNoteSnippet(initialContent, cleanTitle, safeFilename),
       tags: extractTags(initialContent, safeFilename),
     };
-    trackFolder(folder);
-    state.notes.unshift(note);
-    state.selectedNotePath = note.pathLower;
-    state.mobilePane = 'editor';
-    renderApp();
+    commitCreatedNote(note);
     return;
   }
 
@@ -903,12 +950,7 @@ async function createNewNote(
     state.saveState = 'saving';
     try {
       const created = await createLocalNote(safeFilename, initialContent, targetFolderOverride);
-      trackFolder(folder);
-      state.notes.unshift(created);
-      state.selectedNotePath = created.pathLower;
-      state.saveState = 'saved';
-      state.mobilePane = 'editor';
-      renderApp();
+      commitCreatedNote(created);
     } catch (err) {
       state.syncMessage = err instanceof Error ? err.message : String(err);
       renderSyncBanner();
@@ -924,12 +966,7 @@ async function createNewNote(
         : state.gdriveFolderId;
       const folderLabel = targetFolderOverride ? folder : state.gdriveFolderName;
       const created = await createDriveNote(parentId, folderLabel, safeFilename, initialContent);
-      trackFolder(folder);
-      state.notes.unshift(created);
-      state.selectedNotePath = created.pathLower;
-      state.saveState = 'saved';
-      state.mobilePane = 'editor';
-      renderApp();
+      commitCreatedNote(created);
     } catch (err) {
       state.syncMessage = err instanceof Error ? err.message : String(err);
       renderSyncBanner();
@@ -940,13 +977,8 @@ async function createNewNote(
   state.saveState = 'saving';
   try {
     const created = await uploadNote(targetPath, initialContent);
-    trackFolder(folder);
-    state.notes.unshift(created);
     await saveCachedNote(created);
-    state.selectedNotePath = created.pathLower;
-    state.saveState = 'saved';
-    state.mobilePane = 'editor';
-    renderApp();
+    commitCreatedNote(created);
   } catch (err) {
     state.syncMessage = err instanceof Error ? err.message : String(err);
     renderSyncBanner();
@@ -965,6 +997,7 @@ async function createFolderInside(parentFolderDisplay: string, rawFolderName: st
     if (norm && !state.folders.some((f) => f.toLowerCase() === norm.toLowerCase())) {
       state.folders.push(norm);
     }
+    if (norm) noteIndex.addFolder(norm);
     state.expandedInsideFolders.add(norm.toLowerCase());
   };
 
@@ -1027,10 +1060,17 @@ async function deleteSelectedNote(): Promise<void> {
 
   dirtyNotePaths.delete(note.pathLower);
   state.notes = state.notes.filter((n) => n.pathLower !== note.pathLower);
+  noteIndex.removeNote(note.pathLower);
   const remaining = getFilteredNotes();
   state.selectedNotePath = remaining[0]?.pathLower ?? null;
   state.saveState = 'saved';
-  renderApp();
+  if (appRoot.querySelector('.workspace')) {
+    renderSidebarOnly();
+    renderNoteListOnly();
+    renderEditorPaneOnly();
+  } else {
+    renderApp();
+  }
 }
 
 // ---------- Dialogs ----------
@@ -1397,6 +1437,8 @@ function wireDialogs(): void {
       settingsDialog.close();
       dirtyNotePaths.clear();
       state.notes = [];
+      state.folders = [];
+      syncNoteIndex();
       state.selectedNotePath = null;
       await syncWithGoogleDrive(true);
       return;
@@ -1410,6 +1452,8 @@ function wireDialogs(): void {
       await clearCache();
       dirtyNotePaths.clear();
       state.notes = [];
+      state.folders = [];
+      syncNoteIndex();
       state.selectedNotePath = null;
       await syncWithDropbox(true);
     } else {
@@ -1434,6 +1478,7 @@ function wireDialogs(): void {
     state.localWritable = false;
     state.notes = [];
     state.folders = [];
+    syncNoteIndex();
     state.selectedNotePath = null;
     state.syncMessage = null;
     renderApp();
@@ -1485,6 +1530,7 @@ function wireDialogs(): void {
         note.title = extractNoteTitle(freshText, note.name);
         note.snippet = extractNoteSnippet(freshText, note.title, note.name);
         note.tags = extractTags(freshText, note.name);
+        noteIndex.updateNote(note);
         dirtyNotePaths.delete(note.pathLower);
         state.saveState = 'saved';
         updateSaveBadge();
@@ -1652,6 +1698,8 @@ function renderAuthScreen(): void {
       await requestGoogleAccessToken(idInput.value, 'select_account');
       state.mode = 'gdrive';
       state.notes = [];
+      state.folders = [];
+      syncNoteIndex();
       state.selectedNotePath = null;
       renderApp();
       getGoogleDriveAccount()
@@ -1687,6 +1735,8 @@ function renderAuthScreen(): void {
   demoBtn.addEventListener('click', () => {
     state.mode = 'demo';
     state.notes = createDemoNotes();
+    state.folders = [];
+    syncNoteIndex();
     state.selectedNotePath = state.notes[0]?.pathLower ?? null;
     state.filter = { kind: 'all' };
     state.saveState = 'saved';
@@ -1736,113 +1786,6 @@ function renderTagTreeHtml(nodes: TagNode[], depth = 0): string {
       `;
     })
     .join('');
-}
-
-function threadContainsSelected(item: ThreadedNoteItem, selectedPath: string | null): boolean {
-  if (!selectedPath) return false;
-  for (const child of item.children) {
-    if (child.note.pathLower === selectedPath || threadContainsSelected(child, selectedPath)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function renderThreadedNoteItemHtml(item: ThreadedNoteItem, depth = 0): string {
-  const { note, children, totalDescendants } = item;
-  const isActive = note.pathLower === state.selectedNotePath;
-  const isPinned = state.pinnedNotes.has(note.pathLower);
-  const isStarred = state.starredNotes.has(note.pathLower);
-  const isCanvas = isCanvasFile(note.name);
-  const hasChildren = totalDescendants > 0;
-  const isExpanded =
-    hasChildren &&
-    (state.expandedThreads.has(note.pathLower) ||
-      threadContainsSelected(item, state.selectedNotePath));
-
-  const tagBadges = note.tags
-    .slice(0, 2)
-    .map((t) => `<span class="note-card-tag">#${escapeHtml(t)}</span>`)
-    .join('');
-  const extraCount = note.tags.length > 2 ? `<span>+${note.tags.length - 2}</span>` : '';
-
-  const chevronHtml = hasChildren
-    ? `<button
-         type="button"
-         class="note-thread-chevron ${isExpanded ? 'expanded' : ''}"
-         data-toggle-thread="${escapeHtml(note.pathLower)}"
-         aria-expanded="${isExpanded}"
-         aria-label="${isExpanded ? 'Collapse' : 'Expand'} subnotes"
-       >
-         <svg width="11" height="11" viewBox="0 0 12 12" fill="none"><path d="M4.25 2.5L7.75 6L4.25 9.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-       </button>`
-    : '';
-
-  const insideCountHtml = hasChildren
-    ? `<span class="note-card-inside-count">${totalDescendants} inside</span>`
-    : '';
-
-  const statusIcons =
-    isPinned || isStarred || isCanvas || hasChildren
-      ? `<span class="note-card-badges">${insideCountHtml}${
-          isCanvas ? '<span class="note-card-kind-badge">Canvas</span>' : ''
-        }${
-          isPinned
-            ? '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-label="Pinned"><path d="M16 3l5 5-4 4 1 6-5-5-6 6-1-1 6-6-5-5 6 1 4-4z"/></svg>'
-            : ''
-        }${
-          isStarred
-            ? '<svg width="12" height="12" viewBox="0 0 24 24" fill="#eab308" aria-label="Starred"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>'
-            : ''
-        }</span>`
-      : '';
-
-  const childrenHtml =
-    hasChildren && isExpanded
-      ? `<div class="note-thread-children">${children
-          .map((child) => renderThreadedNoteItemHtml(child, depth + 1))
-          .join('')}</div>`
-      : '';
-
-  return `
-    <div class="note-thread-node ${depth > 0 ? 'is-nested' : ''}">
-      <div
-        role="button"
-        tabindex="0"
-        class="note-card ${isActive ? 'active' : ''} ${hasChildren ? 'has-children' : ''}"
-        data-note-path="${escapeHtml(note.pathLower)}"
-      >
-        <div class="note-card-title-row">
-          ${chevronHtml}
-          <div class="note-card-title">${escapeHtml(note.title)}</div>
-          ${statusIcons}
-        </div>
-        ${note.snippet ? `<div class="note-card-snippet">${escapeHtml(note.snippet)}</div>` : ''}
-        <div class="note-card-meta">
-          <span>${formatRelativeDate(note.serverModified)}</span>
-          ${tagBadges}
-          ${extraCount}
-        </div>
-      </div>
-      ${childrenHtml}
-    </div>
-  `;
-}
-
-function renderNoteCardsHtml(notes: Note[]): string {
-  if (notes.length === 0) {
-    return `
-      <div class="empty-state">
-        <div>
-          <h2>No notes found</h2>
-          <p>${state.searchQuery ? 'Try a different search query.' : 'Create a note or pick another folder in Settings.'}</p>
-        </div>
-      </div>
-    `;
-  }
-
-  const threaded = buildThreadedNoteTree(notes);
-  return threaded.map((item) => renderThreadedNoteItemHtml(item, 0)).join('');
 }
 
 function getFilterHeading(): string {
@@ -1962,14 +1905,9 @@ function preprocessMarkdownForRead(markdown: string): {
 
 async function openOrCreateWikilink(target: string): Promise<void> {
   await flushPendingSave();
-  const existing = resolveNoteByWikilink(target, state.notes);
+  const existing = noteIndex.resolveWikilink(target);
   if (existing) {
-    state.selectedNotePath = existing.pathLower;
-    state.filter = { kind: 'all' };
-    state.searchQuery = '';
-    state.saveState = 'saved';
-    state.mobilePane = 'editor';
-    renderApp();
+    await navigateToNote(existing.pathLower, { resetFilter: true });
   } else {
     await createNewNote(target, '');
   }
@@ -2242,35 +2180,45 @@ function setupReadHeadingsAndToc(preview: HTMLElement): void {
   }
 }
 
-function renderNoteListOnly(): void {
-  const listEl = document.getElementById('note-list');
-  if (!listEl) return;
-  listEl.innerHTML = renderNoteCardsHtml(getFilteredNotes());
-  wireNoteListClicks();
+function getVirtualListState() {
+  return {
+    selectedNotePath: state.selectedNotePath,
+    expandedThreads: state.expandedThreads,
+    pinnedNotes: state.pinnedNotes,
+    starredNotes: state.starredNotes,
+    searchQuery: state.searchQuery,
+  };
+}
+
+function renderNoteListOnly(preFiltered?: Note[]): void {
+  if (!virtualNoteList) return;
+  const filtered = preFiltered ?? getFilteredNotes();
+  virtualNoteList.setData(filtered, getVirtualListState());
 }
 
 function renderSidebarOnly(): void {
   const treeEl = document.getElementById('tag-tree');
   if (!treeEl) return;
-  treeEl.innerHTML = renderTagTreeHtml(buildTagTree(state.notes));
-  wireSidebarTagClicks();
+  const tagTree = noteIndex.getTagTree();
+  treeEl.innerHTML =
+    tagTree.length > 0
+      ? renderTagTreeHtml(tagTree)
+      : '<p style="padding: 4px 10px; font-size: 12px; color: var(--text-muted); margin: 0;">Add #tags or #parent/child in any note.</p>';
 
+  const counts = noteIndex.getCounts(state.starredNotes);
   const allCount = document.getElementById('count-all');
   const starredCount = document.getElementById('count-starred');
   const todoCount = document.getElementById('count-todo');
   const untaggedCount = document.getElementById('count-untagged');
-  if (allCount) allCount.textContent = String(state.notes.length);
-  if (starredCount) {
-    starredCount.textContent = String(
-      state.notes.filter((n) => state.starredNotes.has(n.pathLower)).length,
-    );
-  }
-  if (todoCount) {
-    todoCount.textContent = String(state.notes.filter((n) => hasOpenTodo(n.content)).length);
-  }
-  if (untaggedCount) {
-    untaggedCount.textContent = String(state.notes.filter((n) => n.tags.length === 0).length);
-  }
+  if (allCount) allCount.textContent = String(counts.all);
+  if (starredCount) starredCount.textContent = String(counts.starred);
+  if (todoCount) todoCount.textContent = String(counts.todo);
+  if (untaggedCount) untaggedCount.textContent = String(counts.untagged);
+
+  document.getElementById('filter-all-btn')?.classList.toggle('active', state.filter.kind === 'all');
+  document.getElementById('filter-starred-btn')?.classList.toggle('active', state.filter.kind === 'starred');
+  document.getElementById('filter-todo-btn')?.classList.toggle('active', state.filter.kind === 'todo');
+  document.getElementById('filter-untagged-btn')?.classList.toggle('active', state.filter.kind === 'untagged');
 }
 
 function renderNoteBreadcrumbs(note: Note): void {
@@ -2279,7 +2227,7 @@ function renderNoteBreadcrumbs(note: Note): void {
 
   const rootDisplay =
     state.mode === 'gdrive' ? state.gdriveFolderName : state.folderPath;
-  const crumbs = getNoteBreadcrumbs(note, state.notes, rootDisplay);
+  const crumbs = noteIndex.getBreadcrumbs(note, rootDisplay);
 
   if (crumbs.length === 0) {
     container.hidden = true;
@@ -2300,14 +2248,8 @@ function renderNoteBreadcrumbs(note: Note): void {
     `<span class="breadcrumb-current">${escapeHtml(note.title)}</span>`;
 
   for (const btn of container.querySelectorAll<HTMLButtonElement>('[data-crumb-note]')) {
-    btn.addEventListener('click', async () => {
-      await flushPendingSave();
-      state.selectedNotePath = btn.dataset.crumbNote!;
-      state.filter = { kind: 'all' };
-      state.searchQuery = '';
-      state.saveState = 'saved';
-      state.mobilePane = 'editor';
-      renderApp();
+    btn.addEventListener('click', () => {
+      void navigateToNote(btn.dataset.crumbNote!, { resetFilter: true });
     });
   }
 }
@@ -2322,7 +2264,7 @@ function renderInsideFolderTreeHtml(folders: ChildFolderItem[], depth = 0): stri
           <div class="inside-folder-children">
             ${folder.notes
               .map((child) => {
-                const subCount = countNestedItemsForNote(child, state.notes, state.folders);
+                const subCount = noteIndex.countNestedItemsForNote(child);
                 const isCanvas = isCanvasFile(child.name);
                 return `
                   <button type="button" class="inside-item inside-note-row" style="padding-left: ${padLeft + 24}px;" data-inside-note="${escapeHtml(child.pathLower)}">
@@ -2375,10 +2317,10 @@ function renderNoteInsidePanel(
   if (!container) return;
 
   container.hidden = false;
-  const summary = getChildrenForNote(note, state.notes, state.folders);
+  const summary = noteIndex.getChildrenForNote(note);
   const directNotesHtml = summary.directNotes
     .map((child) => {
-      const subCount = countNestedItemsForNote(child, state.notes, state.folders);
+      const subCount = noteIndex.countNestedItemsForNote(child);
       const isCanvas = isCanvasFile(child.name);
       return `
         <button type="button" class="inside-item inside-note-row" data-inside-note="${escapeHtml(child.pathLower)}">
@@ -2469,14 +2411,8 @@ function renderNoteInsidePanel(
 
   // Open child note clicks
   for (const btn of container.querySelectorAll<HTMLButtonElement>('[data-inside-note]')) {
-    btn.addEventListener('click', async () => {
-      await flushPendingSave();
-      state.selectedNotePath = btn.dataset.insideNote!;
-      state.filter = { kind: 'all' };
-      state.searchQuery = '';
-      state.saveState = 'saved';
-      state.mobilePane = 'editor';
-      renderApp();
+    btn.addEventListener('click', () => {
+      void navigateToNote(btn.dataset.insideNote!, { resetFilter: true });
     });
   }
 
@@ -2563,7 +2499,7 @@ function renderNoteInsidePanel(
 function renderBacklinksPanel(note: Note): void {
   const container = document.getElementById('backlinks-container');
   if (!container) return;
-  const backlinks = findBacklinks(note, state.notes);
+  const backlinks = noteIndex.getBacklinks(note);
   if (backlinks.length === 0) {
     container.hidden = true;
     container.innerHTML = '';
@@ -2589,12 +2525,8 @@ function renderBacklinksPanel(note: Note): void {
   `;
 
   for (const btn of container.querySelectorAll<HTMLButtonElement>('[data-backlink-path]')) {
-    btn.addEventListener('click', async () => {
-      await flushPendingSave();
-      state.selectedNotePath = btn.dataset.backlinkPath!;
-      state.saveState = 'saved';
-      state.mobilePane = 'editor';
-      renderApp();
+    btn.addEventListener('click', () => {
+      void navigateToNote(btn.dataset.backlinkPath!);
     });
   }
 }
@@ -2612,7 +2544,6 @@ function renderEditorFooterTags(note: Note): void {
     for (const chip of tagsEl.querySelectorAll<HTMLButtonElement>('[data-chip-tag]')) {
       chip.addEventListener('click', () => {
         const tag = chip.dataset.chipTag!;
-        state.filter = { kind: 'tag', tag };
         // Expand parent segments
         const parts = tag.toLowerCase().split('/');
         let acc = '';
@@ -2621,7 +2552,7 @@ function renderEditorFooterTags(note: Note): void {
           state.expandedTags.add(acc);
         }
         saveExpandedTags(state.expandedTags);
-        renderApp();
+        applyFilter({ kind: 'tag', tag });
       });
     }
   }
@@ -2636,11 +2567,96 @@ function renderEditorFooterTags(note: Note): void {
   }
 }
 
-function wireSidebarTagClicks(): void {
-  for (const btn of appRoot.querySelectorAll<HTMLButtonElement>('[data-toggle-tag]')) {
-    btn.addEventListener('click', (e) => {
+function applyFilter(nextFilter: FilterSelection, ensureSelection = false): void {
+  state.filter = nextFilter;
+  state.mobilePane = 'list';
+
+  const ws = appRoot.querySelector<HTMLElement>('.workspace');
+  if (!ws) {
+    renderApp();
+    return;
+  }
+
+  ws.dataset.mobilePane = 'list';
+  const heading = ws.querySelector<HTMLElement>('.list-heading');
+  if (heading) heading.textContent = getFilterHeading();
+
+  const filtered = getFilteredNotes();
+  let selectionChanged = false;
+  if (ensureSelection && !filtered.some((n) => n.pathLower === state.selectedNotePath)) {
+    state.selectedNotePath = filtered[0]?.pathLower ?? null;
+    selectionChanged = true;
+  }
+
+  renderSidebarOnly();
+  renderNoteListOnly(filtered);
+  if (selectionChanged) {
+    renderEditorPaneOnly();
+  }
+}
+
+async function navigateToNote(
+  targetPath: string,
+  options: { resetFilter?: boolean } = {},
+): Promise<void> {
+  if (targetPath === state.selectedNotePath && !options.resetFilter) {
+    if (state.mobilePane !== 'editor') {
+      state.mobilePane = 'editor';
+      const ws = appRoot.querySelector<HTMLElement>('.workspace');
+      if (ws) ws.dataset.mobilePane = 'editor';
+    }
+    return;
+  }
+
+  await flushPendingSave();
+  state.selectedNotePath = targetPath;
+  state.saveState = dirtyNotePaths.has(targetPath) ? 'unsaved' : 'saved';
+  state.mobilePane = 'editor';
+
+  const ws = appRoot.querySelector<HTMLElement>('.workspace');
+  if (!ws) {
+    if (options.resetFilter) {
+      state.filter = { kind: 'all' };
+      state.searchQuery = '';
+    }
+    renderApp();
+    return;
+  }
+
+  ws.dataset.mobilePane = 'editor';
+
+  if (options.resetFilter) {
+    state.filter = { kind: 'all' };
+    state.searchQuery = '';
+    const searchInput = document.getElementById('search-input') as HTMLInputElement | null;
+    if (searchInput) searchInput.value = '';
+    const heading = ws.querySelector<HTMLElement>('.list-heading');
+    if (heading) heading.textContent = getFilterHeading();
+    renderSidebarOnly();
+    renderNoteListOnly();
+    virtualNoteList?.scrollToNote(targetPath);
+  } else {
+    const updatedInPlace = virtualNoteList?.setSelectedPath(targetPath) ?? false;
+    if (!updatedInPlace) {
+      renderNoteListOnly();
+    }
+    virtualNoteList?.scrollToNote(targetPath);
+  }
+
+  renderEditorPaneOnly();
+}
+
+function wireSidebarTagDelegation(): void {
+  const treeEl = document.getElementById('tag-tree');
+  if (!treeEl) return;
+  treeEl.addEventListener('click', (e) => {
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+
+    const toggleBtn = target.closest<HTMLButtonElement>('[data-toggle-tag]');
+    if (toggleBtn && treeEl.contains(toggleBtn)) {
       e.stopPropagation();
-      const key = btn.dataset.toggleTag!;
+      const key = toggleBtn.dataset.toggleTag!;
       if (state.expandedTags.has(key)) {
         state.expandedTags.delete(key);
       } else {
@@ -2648,64 +2664,14 @@ function wireSidebarTagClicks(): void {
       }
       saveExpandedTags(state.expandedTags);
       renderSidebarOnly();
-    });
-  }
+      return;
+    }
 
-  for (const btn of appRoot.querySelectorAll<HTMLButtonElement>('[data-select-tag]')) {
-    btn.addEventListener('click', () => {
-      state.filter = { kind: 'tag', tag: btn.dataset.selectTag! };
-      state.mobilePane = 'list';
-      const filtered = getFilteredNotes();
-      if (!filtered.some((n) => n.pathLower === state.selectedNotePath)) {
-        state.selectedNotePath = filtered[0]?.pathLower ?? null;
-      }
-      renderApp();
-    });
-  }
-}
-
-function wireNoteListClicks(): void {
-  for (const toggleBtn of appRoot.querySelectorAll<HTMLButtonElement>('[data-toggle-thread]')) {
-    toggleBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const path = toggleBtn.dataset.toggleThread!;
-      if (state.expandedThreads.has(path)) {
-        state.expandedThreads.delete(path);
-      } else {
-        state.expandedThreads.add(path);
-      }
-      saveStringSet(EXPANDED_THREADS_KEY, state.expandedThreads);
-      renderNoteListOnly();
-    });
-  }
-
-  for (const card of appRoot.querySelectorAll<HTMLElement>('[data-note-path]')) {
-    const openCard = async () => {
-      const targetPath = card.dataset.notePath!;
-      if (targetPath === state.selectedNotePath) {
-        if (state.mobilePane !== 'editor') {
-          state.mobilePane = 'editor';
-          const ws = appRoot.querySelector<HTMLElement>('.workspace');
-          if (ws) ws.dataset.mobilePane = 'editor';
-        }
-        return;
-      }
-      await flushPendingSave();
-      state.selectedNotePath = targetPath;
-      state.saveState = dirtyNotePaths.has(targetPath) ? 'unsaved' : 'saved';
-      state.mobilePane = 'editor';
-      renderApp();
-    };
-    card.addEventListener('click', () => {
-      void openCard();
-    });
-    card.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        void openCard();
-      }
-    });
-  }
+    const selectBtn = target.closest<HTMLButtonElement>('[data-select-tag]');
+    if (selectBtn && treeEl.contains(selectBtn)) {
+      applyFilter({ kind: 'tag', tag: selectBtn.dataset.selectTag! }, true);
+    }
+  });
 }
 
 function applyPaneVisibility(): void {
@@ -2750,6 +2716,296 @@ function toggleSidebarPane(): void {
   applyPaneVisibility();
 }
 
+function buildEditorPaneHtml(activeNote: Note | null): string {
+  if (!activeNote) {
+    return `
+      <div class="empty-state">
+        <div>
+          <h2>Select or create a note</h2>
+          <p>Your Markdown files in <code>${escapeHtml(state.folderPath)}</code> will appear here.</p>
+          <button type="button" id="empty-new-note-btn" class="btn-primary">+ Create New Note</button>
+        </div>
+      </div>
+    `;
+  }
+
+  const activeIsCanvas = isCanvasFile(activeNote.name);
+  const activePinned = state.pinnedNotes.has(activeNote.pathLower);
+  const activeStarred = state.starredNotes.has(activeNote.pathLower);
+
+  return `
+    <div class="editor-toolbar">
+      <div class="editor-path">
+        <button type="button" class="icon-btn mobile-back-btn" id="mobile-to-list" aria-label="Back to notes">&lsaquo; Notes</button>
+        <span class="pane-toggle-group">
+          <button
+            type="button"
+            id="toggle-sidebar-btn"
+            class="icon-btn ${!state.hideSidebar ? 'active' : ''}"
+            title="Toggle Tags Sidebar (Cmd/Ctrl+Shift+\\)"
+            aria-label="Toggle tags sidebar"
+            aria-pressed="${!state.hideSidebar}"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+          </button>
+          <button
+            type="button"
+            id="toggle-focus-btn"
+            class="icon-btn ${state.hideSidebar && state.hideList ? 'active' : ''}"
+            title="Focus Mode — Hide Sidebars (Cmd/Ctrl+\\)"
+            aria-label="Toggle focus mode"
+            aria-pressed="${state.hideSidebar && state.hideList}"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+          </button>
+        </span>
+        <span class="editor-filename" title="${escapeHtml(activeNote.pathDisplay)}">${escapeHtml(activeNote.name)}</span>
+      </div>
+      <div class="editor-toolbar-right">
+        <span id="save-badge" class="save-badge" data-state="${state.saveState}"></span>
+        <div class="segmented" role="group" aria-label="Editor view mode">
+          ${
+            activeIsCanvas
+              ? `
+            <button type="button" data-editor-mode="live" class="${state.editorMode !== 'source' ? 'active' : ''}">Canvas</button>
+            <button type="button" data-editor-mode="source" class="${state.editorMode === 'source' ? 'active' : ''}">JSON</button>
+          `
+              : `
+            <button type="button" data-editor-mode="live" class="${state.editorMode === 'live' ? 'active' : ''}">Live</button>
+            <button type="button" data-editor-mode="source" class="${state.editorMode === 'source' ? 'active' : ''}">Source</button>
+            <button type="button" data-editor-mode="preview" class="${state.editorMode === 'preview' ? 'active' : ''}">Read</button>
+          `
+          }
+        </div>
+        <button type="button" id="save-now-btn" class="btn-secondary" style="padding: 5px 10px; font-size: 12px;" title="${
+          state.mode === 'local' && !state.localWritable
+            ? `Download edited ${activeIsCanvas ? '.canvas' : '.md'} file`
+            : 'Save (Cmd/Ctrl+S)'
+        }">${state.mode === 'local' && !state.localWritable ? (activeIsCanvas ? 'Download .canvas' : 'Download .md') : 'Save'}</button>
+        <button
+          type="button"
+          id="pin-note-btn"
+          class="icon-btn ${activePinned ? 'active' : ''}"
+          title="${activePinned ? 'Unpin note' : 'Pin note to top'}"
+          aria-label="${activePinned ? 'Unpin note' : 'Pin note'}"
+          aria-pressed="${activePinned}"
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="${activePinned ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3l5 5-4 4 1 6-5-5-6 6-1-1 6-6-5-5 6 1 4-4z"/></svg>
+        </button>
+        <button
+          type="button"
+          id="star-note-btn"
+          class="icon-btn ${activeStarred ? 'starred-active' : ''}"
+          title="${activeStarred ? 'Remove star' : 'Star note'}"
+          aria-label="${activeStarred ? 'Remove star' : 'Star note'}"
+          aria-pressed="${activeStarred}"
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="${activeStarred ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+        </button>
+        <button type="button" id="delete-note-btn" class="icon-btn" title="Delete note" aria-label="Delete note">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <div id="note-breadcrumbs" class="note-breadcrumbs" hidden></div>
+
+    <div class="editor-body ${activeIsCanvas && state.editorMode !== 'source' ? 'is-canvas' : ''}" data-mode="${state.editorMode}">
+      ${
+        activeIsCanvas && state.editorMode !== 'source'
+          ? `<div id="canvas-editor-host" class="canvas-editor-host"></div>`
+          : state.editorMode !== 'preview'
+            ? `<div id="bear-editor-host" class="bear-editor-host"></div>`
+            : `<div class="read-layout">
+                 <div class="preview-pane"><article id="markdown-preview" class="markdown-body"></article></div>
+                 <aside id="read-toc" class="read-toc" hidden></aside>
+               </div>`
+      }
+    </div>
+
+    <div id="note-inside-container" class="note-inside-container"></div>
+
+    <div id="backlinks-container" hidden></div>
+
+    <div class="editor-footer">
+      <div id="editor-tags" class="editor-tags"></div>
+      <div id="editor-stats"></div>
+    </div>
+  `;
+}
+
+function wireEditorPane(activeNote: Note | null): void {
+  document.getElementById('empty-new-note-btn')?.addEventListener('click', openNewNoteDialog);
+  document.getElementById('mobile-to-list')?.addEventListener('click', () => {
+    state.mobilePane = 'list';
+    const ws = appRoot.querySelector<HTMLElement>('.workspace');
+    if (ws) ws.dataset.mobilePane = 'list';
+  });
+
+  if (!activeNote) return;
+  const activeIsCanvas = isCanvasFile(activeNote.name);
+
+  updateSaveBadge();
+  renderNoteBreadcrumbs(activeNote);
+  renderNoteInsidePanel(activeNote);
+  renderEditorFooterTags(activeNote);
+  renderBacklinksPanel(activeNote);
+
+  document.getElementById('toggle-focus-btn')?.addEventListener('click', toggleFocusMode);
+  document.getElementById('toggle-sidebar-btn')?.addEventListener('click', toggleSidebarPane);
+
+  for (const modeBtn of appRoot.querySelectorAll<HTMLButtonElement>('[data-editor-mode]')) {
+    modeBtn.addEventListener('click', () => {
+      const nextMode = modeBtn.dataset.editorMode as EditorMode;
+      const prevMode = state.editorMode;
+      state.editorMode = nextMode;
+      localStorage.setItem(EDITOR_MODE_KEY, state.editorMode);
+
+      // If switching between live and source while BearEditor is mounted on a Markdown note, reconfigure in place
+      if (!activeIsCanvas && bearEditor && prevMode !== 'preview' && nextMode !== 'preview') {
+        bearEditor.setLiveMode(nextMode === 'live');
+        for (const b of appRoot.querySelectorAll<HTMLButtonElement>('[data-editor-mode]')) {
+          b.classList.toggle('active', b.dataset.editorMode === nextMode);
+        }
+      } else {
+        renderEditorPaneOnly();
+      }
+    });
+  }
+
+  document.getElementById('save-now-btn')?.addEventListener('click', () => {
+    if (state.mode === 'local' && !state.localWritable) {
+      downloadNoteAsFile(activeNote);
+    } else {
+      void saveCurrentNote(false);
+    }
+  });
+  document.getElementById('pin-note-btn')?.addEventListener('click', () => {
+    const currentPath = state.selectedNotePath ?? activeNote.pathLower;
+    if (state.pinnedNotes.has(currentPath)) {
+      state.pinnedNotes.delete(currentPath);
+    } else {
+      state.pinnedNotes.add(currentPath);
+    }
+    saveStringSet(PINNED_NOTES_KEY, state.pinnedNotes);
+    const pinned = state.pinnedNotes.has(currentPath);
+    const btn = document.getElementById('pin-note-btn');
+    if (btn) {
+      btn.classList.toggle('active', pinned);
+      btn.setAttribute('aria-pressed', String(pinned));
+      btn.setAttribute('title', pinned ? 'Unpin note' : 'Pin note to top');
+      btn.setAttribute('aria-label', pinned ? 'Unpin note' : 'Pin note');
+      btn.querySelector('svg')?.setAttribute('fill', pinned ? 'currentColor' : 'none');
+    }
+    renderNoteListOnly();
+  });
+  document.getElementById('star-note-btn')?.addEventListener('click', () => {
+    const currentPath = state.selectedNotePath ?? activeNote.pathLower;
+    if (state.starredNotes.has(currentPath)) {
+      state.starredNotes.delete(currentPath);
+    } else {
+      state.starredNotes.add(currentPath);
+    }
+    saveStringSet(STARRED_NOTES_KEY, state.starredNotes);
+    const starred = state.starredNotes.has(currentPath);
+    const btn = document.getElementById('star-note-btn');
+    if (btn) {
+      btn.classList.toggle('starred-active', starred);
+      btn.setAttribute('aria-pressed', String(starred));
+      btn.setAttribute('title', starred ? 'Remove star' : 'Star note');
+      btn.setAttribute('aria-label', starred ? 'Remove star' : 'Star note');
+      btn.querySelector('svg')?.setAttribute('fill', starred ? 'currentColor' : 'none');
+    }
+    renderSidebarOnly();
+    renderNoteListOnly();
+  });
+  document.getElementById('delete-note-btn')?.addEventListener('click', openDeleteDialog);
+
+  const resolveImg =
+    state.mode === 'dropbox'
+      ? (src: string) => resolveDropboxImageUrl(src, activeNote.pathDisplay)
+      : state.mode === 'gdrive'
+        ? (src: string) => resolveDriveImageUrl(src, activeNote.pathDisplay)
+        : state.mode === 'local'
+          ? (src: string) => resolveLocalImageUrl(src, activeNote.pathDisplay)
+          : undefined;
+
+  const canvasHost = document.getElementById('canvas-editor-host');
+  if (canvasHost && activeIsCanvas) {
+    canvasEditor = new CanvasEditor({
+      parent: canvasHost,
+      doc: activeNote.content,
+      editable: true,
+      onChange: (val) => {
+        const liveNote = applyNoteEdit(state.selectedNotePath ?? activeNote.pathLower, val);
+        if (!liveNote) return;
+
+        scheduleAutosave();
+        scheduleEditUiSync(liveNote.pathLower);
+      },
+      onWikilinkClick: (target) => {
+        void openOrCreateWikilink(target);
+      },
+      resolveFileNote: (filePath) => noteIndex.resolveWikilink(filePath),
+      resolveImageUrl: resolveImg,
+      listVaultFiles: () => state.notes,
+    });
+  }
+
+  const editorHost = document.getElementById('bear-editor-host');
+  if (editorHost) {
+    bearEditor = new BearEditor({
+      parent: editorHost,
+      doc: activeNote.content,
+      liveMode: !activeIsCanvas && state.editorMode === 'live',
+      onChange: (val) => {
+        const liveNote = applyNoteEdit(state.selectedNotePath ?? activeNote.pathLower, val);
+        if (!liveNote) return;
+
+        scheduleAutosave();
+        scheduleEditUiSync(liveNote.pathLower);
+      },
+      onTagClick: (tag) => {
+        const parts = tag.toLowerCase().split('/');
+        let acc = '';
+        for (let i = 0; i < parts.length - 1; i++) {
+          acc = acc ? `${acc}/${parts[i]}` : parts[i];
+          state.expandedTags.add(acc);
+        }
+        saveExpandedTags(state.expandedTags);
+        applyFilter({ kind: 'tag', tag });
+      },
+      onWikilinkClick: (target) => {
+        void openOrCreateWikilink(target);
+      },
+      resolveImageUrl: resolveImg,
+    });
+  }
+
+  if (!activeIsCanvas && state.editorMode === 'preview') {
+    void updatePreview(activeNote.content);
+  }
+}
+
+function renderEditorPaneOnly(): void {
+  const pane = document.getElementById('editor-pane');
+  if (!pane) {
+    renderWorkspace();
+    return;
+  }
+  if (bearEditor) {
+    bearEditor.destroy();
+    bearEditor = null;
+  }
+  if (canvasEditor) {
+    canvasEditor.destroy();
+    canvasEditor = null;
+  }
+  const activeNote = getSelectedNote();
+  pane.innerHTML = buildEditorPaneHtml(activeNote);
+  wireEditorPane(activeNote);
+}
+
 function renderWorkspace(): void {
   if (bearEditor) {
     bearEditor.destroy();
@@ -2759,16 +3015,15 @@ function renderWorkspace(): void {
     canvasEditor.destroy();
     canvasEditor = null;
   }
+  if (virtualNoteList) {
+    virtualNoteList.destroy();
+    virtualNoteList = null;
+  }
 
-  const tagTree = buildTagTree(state.notes);
-  const starredCount = state.notes.filter((n) => state.starredNotes.has(n.pathLower)).length;
-  const todoCount = state.notes.filter((n) => hasOpenTodo(n.content, n.name)).length;
-  const untaggedCount = state.notes.filter((n) => n.tags.length === 0).length;
+  const tagTree = noteIndex.getTagTree();
+  const counts = noteIndex.getCounts(state.starredNotes);
   const filteredNotes = getFilteredNotes();
   const activeNote = getSelectedNote();
-  const activeIsCanvas = activeNote ? isCanvasFile(activeNote.name) : false;
-  const activePinned = activeNote ? state.pinnedNotes.has(activeNote.pathLower) : false;
-  const activeStarred = activeNote ? state.starredNotes.has(activeNote.pathLower) : false;
 
   appRoot.innerHTML = `
     <div class="workspace" data-mobile-pane="${state.mobilePane}" data-hide-sidebar="${state.hideSidebar}" data-hide-list="${state.hideList}">
@@ -2796,19 +3051,19 @@ function renderWorkspace(): void {
         <nav class="sidebar-scroll">
           <button type="button" class="nav-item ${state.filter.kind === 'all' ? 'active' : ''}" id="filter-all-btn">
             <span class="nav-item-label">All Notes</span>
-            <span class="nav-item-count" id="count-all">${state.notes.length}</span>
+            <span class="nav-item-count" id="count-all">${counts.all}</span>
           </button>
           <button type="button" class="nav-item ${state.filter.kind === 'starred' ? 'active' : ''}" id="filter-starred-btn">
             <span class="nav-item-label">Starred</span>
-            <span class="nav-item-count" id="count-starred">${starredCount}</span>
+            <span class="nav-item-count" id="count-starred">${counts.starred}</span>
           </button>
           <button type="button" class="nav-item ${state.filter.kind === 'todo' ? 'active' : ''}" id="filter-todo-btn">
             <span class="nav-item-label">Todo</span>
-            <span class="nav-item-count" id="count-todo">${todoCount}</span>
+            <span class="nav-item-count" id="count-todo">${counts.todo}</span>
           </button>
           <button type="button" class="nav-item ${state.filter.kind === 'untagged' ? 'active' : ''}" id="filter-untagged-btn">
             <span class="nav-item-label">Untagged</span>
-            <span class="nav-item-count" id="count-untagged">${untaggedCount}</span>
+            <span class="nav-item-count" id="count-untagged">${counts.untagged}</span>
           </button>
 
           <div class="sidebar-section-label">Tags</div>
@@ -2870,124 +3125,12 @@ function renderWorkspace(): void {
           <span>${escapeHtml(state.syncMessage ?? '')}</span>
           <button type="button" id="dismiss-banner-btn" class="icon-btn" style="padding: 0 4px;" aria-label="Dismiss">&times;</button>
         </div>
-        <div id="note-list" class="note-list">
-          ${renderNoteCardsHtml(filteredNotes)}
-        </div>
+        <div id="note-list" class="note-list"></div>
       </section>
 
       <!-- Pane 3: Markdown Editor & Preview -->
-      <main class="pane editor-pane" aria-label="Note editor">
-        ${
-          activeNote
-            ? `
-          <div class="editor-toolbar">
-            <div class="editor-path">
-              <button type="button" class="icon-btn mobile-back-btn" id="mobile-to-list" aria-label="Back to notes">&lsaquo; Notes</button>
-              <span class="pane-toggle-group">
-                <button
-                  type="button"
-                  id="toggle-sidebar-btn"
-                  class="icon-btn ${!state.hideSidebar ? 'active' : ''}"
-                  title="Toggle Tags Sidebar (Cmd/Ctrl+Shift+\\)"
-                  aria-label="Toggle tags sidebar"
-                  aria-pressed="${!state.hideSidebar}"
-                >
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
-                </button>
-                <button
-                  type="button"
-                  id="toggle-focus-btn"
-                  class="icon-btn ${state.hideSidebar && state.hideList ? 'active' : ''}"
-                  title="Focus Mode — Hide Sidebars (Cmd/Ctrl+\\)"
-                  aria-label="Toggle focus mode"
-                  aria-pressed="${state.hideSidebar && state.hideList}"
-                >
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
-                </button>
-              </span>
-              <span class="editor-filename" title="${escapeHtml(activeNote.pathDisplay)}">${escapeHtml(activeNote.name)}</span>
-            </div>
-            <div class="editor-toolbar-right">
-              <span id="save-badge" class="save-badge" data-state="${state.saveState}"></span>
-              <div class="segmented" role="group" aria-label="Editor view mode">
-                ${
-                  activeIsCanvas
-                    ? `
-                  <button type="button" data-editor-mode="live" class="${state.editorMode !== 'source' ? 'active' : ''}">Canvas</button>
-                  <button type="button" data-editor-mode="source" class="${state.editorMode === 'source' ? 'active' : ''}">JSON</button>
-                `
-                    : `
-                  <button type="button" data-editor-mode="live" class="${state.editorMode === 'live' ? 'active' : ''}">Live</button>
-                  <button type="button" data-editor-mode="source" class="${state.editorMode === 'source' ? 'active' : ''}">Source</button>
-                  <button type="button" data-editor-mode="preview" class="${state.editorMode === 'preview' ? 'active' : ''}">Read</button>
-                `
-                }
-              </div>
-              <button type="button" id="save-now-btn" class="btn-secondary" style="padding: 5px 10px; font-size: 12px;" title="${
-                state.mode === 'local' && !state.localWritable
-                  ? `Download edited ${activeIsCanvas ? '.canvas' : '.md'} file`
-                  : 'Save (Cmd/Ctrl+S)'
-              }">${state.mode === 'local' && !state.localWritable ? (activeIsCanvas ? 'Download .canvas' : 'Download .md') : 'Save'}</button>
-              <button
-                type="button"
-                id="pin-note-btn"
-                class="icon-btn ${activePinned ? 'active' : ''}"
-                title="${activePinned ? 'Unpin note' : 'Pin note to top'}"
-                aria-label="${activePinned ? 'Unpin note' : 'Pin note'}"
-                aria-pressed="${activePinned}"
-              >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="${activePinned ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3l5 5-4 4 1 6-5-5-6 6-1-1 6-6-5-5 6 1 4-4z"/></svg>
-              </button>
-              <button
-                type="button"
-                id="star-note-btn"
-                class="icon-btn ${activeStarred ? 'starred-active' : ''}"
-                title="${activeStarred ? 'Remove star' : 'Star note'}"
-                aria-label="${activeStarred ? 'Remove star' : 'Star note'}"
-                aria-pressed="${activeStarred}"
-              >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="${activeStarred ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
-              </button>
-              <button type="button" id="delete-note-btn" class="icon-btn" title="Delete note" aria-label="Delete note">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>
-              </button>
-            </div>
-          </div>
-
-          <div id="note-breadcrumbs" class="note-breadcrumbs" hidden></div>
-
-          <div class="editor-body ${activeIsCanvas && state.editorMode !== 'source' ? 'is-canvas' : ''}" data-mode="${state.editorMode}">
-            ${
-              activeIsCanvas && state.editorMode !== 'source'
-                ? `<div id="canvas-editor-host" class="canvas-editor-host"></div>`
-                : state.editorMode !== 'preview'
-                  ? `<div id="bear-editor-host" class="bear-editor-host"></div>`
-                  : `<div class="read-layout">
-                       <div class="preview-pane"><article id="markdown-preview" class="markdown-body"></article></div>
-                       <aside id="read-toc" class="read-toc" hidden></aside>
-                     </div>`
-            }
-          </div>
-
-          <div id="note-inside-container" class="note-inside-container"></div>
-
-          <div id="backlinks-container" hidden></div>
-
-          <div class="editor-footer">
-            <div id="editor-tags" class="editor-tags"></div>
-            <div id="editor-stats"></div>
-          </div>
-        `
-            : `
-          <div class="empty-state">
-            <div>
-              <h2>Select or create a note</h2>
-              <p>Your Markdown files in <code>${escapeHtml(state.folderPath)}</code> will appear here.</p>
-              <button type="button" id="empty-new-note-btn" class="btn-primary">+ Create New Note</button>
-            </div>
-          </div>
-        `
-        }
+      <main id="editor-pane" class="pane editor-pane" aria-label="Note editor">
+        ${buildEditorPaneHtml(activeNote)}
       </main>
     </div>
   `;
@@ -3000,38 +3143,21 @@ function renderWorkspace(): void {
     else if (state.mode === 'local') void refreshLocalFolder();
   });
   document.getElementById('filter-all-btn')?.addEventListener('click', () => {
-    state.filter = { kind: 'all' };
-    state.mobilePane = 'list';
-    renderApp();
+    applyFilter({ kind: 'all' });
   });
   document.getElementById('filter-starred-btn')?.addEventListener('click', () => {
-    state.filter = { kind: 'starred' };
-    state.mobilePane = 'list';
-    const filtered = getFilteredNotes();
-    if (!filtered.some((n) => n.pathLower === state.selectedNotePath)) {
-      state.selectedNotePath = filtered[0]?.pathLower ?? null;
-    }
-    renderApp();
+    applyFilter({ kind: 'starred' }, true);
   });
   document.getElementById('filter-todo-btn')?.addEventListener('click', () => {
-    state.filter = { kind: 'todo' };
-    state.mobilePane = 'list';
-    const filtered = getFilteredNotes();
-    if (!filtered.some((n) => n.pathLower === state.selectedNotePath)) {
-      state.selectedNotePath = filtered[0]?.pathLower ?? null;
-    }
-    renderApp();
+    applyFilter({ kind: 'todo' }, true);
   });
   document.getElementById('filter-untagged-btn')?.addEventListener('click', () => {
-    state.filter = { kind: 'untagged' };
-    state.mobilePane = 'list';
-    renderApp();
+    applyFilter({ kind: 'untagged' });
   });
-  wireSidebarTagClicks();
+  wireSidebarTagDelegation();
 
   // Wire List controls
   document.getElementById('new-note-btn')?.addEventListener('click', openNewNoteDialog);
-  document.getElementById('empty-new-note-btn')?.addEventListener('click', openNewNoteDialog);
   document.getElementById('dismiss-banner-btn')?.addEventListener('click', () => {
     state.syncMessage = null;
     renderSyncBanner();
@@ -3050,174 +3176,64 @@ function renderWorkspace(): void {
   const searchInput = document.getElementById('search-input') as HTMLInputElement | null;
   searchInput?.addEventListener('input', () => {
     state.searchQuery = searchInput.value;
-    renderNoteListOnly();
+    if (searchDebounceTimer !== null) {
+      window.clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
+    if (!state.searchQuery.trim()) {
+      renderNoteListOnly();
+    } else {
+      searchDebounceTimer = window.setTimeout(() => {
+        searchDebounceTimer = null;
+        renderNoteListOnly();
+      }, 120);
+    }
   });
 
   document.getElementById('mobile-to-sidebar')?.addEventListener('click', () => {
     state.mobilePane = 'sidebar';
-    renderApp();
-  });
-  document.getElementById('mobile-to-list')?.addEventListener('click', () => {
-    state.mobilePane = 'list';
-    renderApp();
+    const ws = appRoot.querySelector<HTMLElement>('.workspace');
+    if (ws) ws.dataset.mobilePane = 'sidebar';
   });
 
-  wireNoteListClicks();
+  // Mount virtualized note list
+  const listEl = document.getElementById('note-list');
+  if (listEl) {
+    virtualNoteList = new VirtualNoteList(listEl, {
+      onSelectNote: (pathLower) => {
+        void navigateToNote(pathLower);
+      },
+      onToggleThread: (pathLower) => {
+        if (state.expandedThreads.has(pathLower)) {
+          state.expandedThreads.delete(pathLower);
+        } else {
+          state.expandedThreads.add(pathLower);
+        }
+        saveStringSet(EXPANDED_THREADS_KEY, state.expandedThreads);
+        renderNoteListOnly();
+      },
+    });
+    virtualNoteList.setData(filteredNotes, getVirtualListState());
+  }
 
   // Wire Editor controls
-  if (activeNote) {
-    updateSaveBadge();
-    renderNoteBreadcrumbs(activeNote);
-    renderNoteInsidePanel(activeNote);
-    renderEditorFooterTags(activeNote);
-    renderBacklinksPanel(activeNote);
-
-    document.getElementById('toggle-focus-btn')?.addEventListener('click', toggleFocusMode);
-    document.getElementById('toggle-sidebar-btn')?.addEventListener('click', toggleSidebarPane);
-
-    for (const modeBtn of appRoot.querySelectorAll<HTMLButtonElement>('[data-editor-mode]')) {
-      modeBtn.addEventListener('click', () => {
-        const nextMode = modeBtn.dataset.editorMode as EditorMode;
-        const prevMode = state.editorMode;
-        state.editorMode = nextMode;
-        localStorage.setItem(EDITOR_MODE_KEY, state.editorMode);
-
-        // If switching between live and source while BearEditor is mounted on a Markdown note, reconfigure in place
-        if (!activeIsCanvas && bearEditor && prevMode !== 'preview' && nextMode !== 'preview') {
-          bearEditor.setLiveMode(nextMode === 'live');
-          for (const b of appRoot.querySelectorAll<HTMLButtonElement>('[data-editor-mode]')) {
-            b.classList.toggle('active', b.dataset.editorMode === nextMode);
-          }
-        } else {
-          renderWorkspace();
-        }
-      });
-    }
-
-    document.getElementById('save-now-btn')?.addEventListener('click', () => {
-      if (state.mode === 'local' && !state.localWritable) {
-        downloadNoteAsFile(activeNote);
-      } else {
-        void saveCurrentNote(false);
-      }
-    });
-    document.getElementById('pin-note-btn')?.addEventListener('click', () => {
-      const currentPath = state.selectedNotePath ?? activeNote.pathLower;
-      if (state.pinnedNotes.has(currentPath)) {
-        state.pinnedNotes.delete(currentPath);
-      } else {
-        state.pinnedNotes.add(currentPath);
-      }
-      saveStringSet(PINNED_NOTES_KEY, state.pinnedNotes);
-      const pinned = state.pinnedNotes.has(currentPath);
-      const btn = document.getElementById('pin-note-btn');
-      if (btn) {
-        btn.classList.toggle('active', pinned);
-        btn.setAttribute('aria-pressed', String(pinned));
-        btn.setAttribute('title', pinned ? 'Unpin note' : 'Pin note to top');
-        btn.setAttribute('aria-label', pinned ? 'Unpin note' : 'Pin note');
-        btn.querySelector('svg')?.setAttribute('fill', pinned ? 'currentColor' : 'none');
-      }
-      renderNoteListOnly();
-    });
-    document.getElementById('star-note-btn')?.addEventListener('click', () => {
-      const currentPath = state.selectedNotePath ?? activeNote.pathLower;
-      if (state.starredNotes.has(currentPath)) {
-        state.starredNotes.delete(currentPath);
-      } else {
-        state.starredNotes.add(currentPath);
-      }
-      saveStringSet(STARRED_NOTES_KEY, state.starredNotes);
-      const starred = state.starredNotes.has(currentPath);
-      const btn = document.getElementById('star-note-btn');
-      if (btn) {
-        btn.classList.toggle('starred-active', starred);
-        btn.setAttribute('aria-pressed', String(starred));
-        btn.setAttribute('title', starred ? 'Remove star' : 'Star note');
-        btn.setAttribute('aria-label', starred ? 'Remove star' : 'Star note');
-        btn.querySelector('svg')?.setAttribute('fill', starred ? 'currentColor' : 'none');
-      }
-      renderSidebarOnly();
-      renderNoteListOnly();
-    });
-    document.getElementById('delete-note-btn')?.addEventListener('click', openDeleteDialog);
-
-    const resolveImg =
-      state.mode === 'dropbox'
-        ? (src: string) => resolveDropboxImageUrl(src, activeNote.pathDisplay)
-        : state.mode === 'gdrive'
-          ? (src: string) => resolveDriveImageUrl(src, activeNote.pathDisplay)
-          : state.mode === 'local'
-            ? (src: string) => resolveLocalImageUrl(src, activeNote.pathDisplay)
-            : undefined;
-
-    const canvasHost = document.getElementById('canvas-editor-host');
-    if (canvasHost && activeIsCanvas) {
-      canvasEditor = new CanvasEditor({
-        parent: canvasHost,
-        doc: activeNote.content,
-        editable: true,
-        onChange: (val) => {
-          const liveNote = applyNoteEdit(state.selectedNotePath ?? activeNote.pathLower, val);
-          if (!liveNote) return;
-
-          scheduleAutosave();
-          renderSidebarOnly();
-          renderNoteListOnly();
-          renderEditorFooterTags(liveNote);
-          renderBacklinksPanel(liveNote);
-        },
-        onWikilinkClick: (target) => {
-          void openOrCreateWikilink(target);
-        },
-        resolveFileNote: (filePath) => resolveNoteByWikilink(filePath, state.notes),
-        resolveImageUrl: resolveImg,
-        listVaultFiles: () => state.notes,
-      });
-    }
-
-    const editorHost = document.getElementById('bear-editor-host');
-    if (editorHost) {
-      bearEditor = new BearEditor({
-        parent: editorHost,
-        doc: activeNote.content,
-        liveMode: !activeIsCanvas && state.editorMode === 'live',
-        onChange: (val) => {
-          const liveNote = applyNoteEdit(state.selectedNotePath ?? activeNote.pathLower, val);
-          if (!liveNote) return;
-
-          scheduleAutosave();
-          renderSidebarOnly();
-          renderNoteListOnly();
-          renderEditorFooterTags(liveNote);
-          renderBacklinksPanel(liveNote);
-        },
-        onTagClick: (tag) => {
-          state.filter = { kind: 'tag', tag };
-          const parts = tag.toLowerCase().split('/');
-          let acc = '';
-          for (let i = 0; i < parts.length - 1; i++) {
-            acc = acc ? `${acc}/${parts[i]}` : parts[i];
-            state.expandedTags.add(acc);
-          }
-          saveExpandedTags(state.expandedTags);
-          renderApp();
-        },
-        onWikilinkClick: (target) => {
-          void openOrCreateWikilink(target);
-        },
-        resolveImageUrl: resolveImg,
-      });
-    }
-
-    if (!activeIsCanvas && state.editorMode === 'preview') {
-      void updatePreview(activeNote.content);
-    }
-  }
+  wireEditorPane(activeNote);
 }
 
 function renderApp(): void {
   if (state.mode === 'auth') {
+    if (virtualNoteList) {
+      virtualNoteList.destroy();
+      virtualNoteList = null;
+    }
+    if (bearEditor) {
+      bearEditor.destroy();
+      bearEditor = null;
+    }
+    if (canvasEditor) {
+      canvasEditor.destroy();
+      canvasEditor = null;
+    }
     renderAuthScreen();
   } else {
     renderWorkspace();
@@ -3281,9 +3297,12 @@ async function init(): Promise<void> {
   const googleToken = getStoredGoogleToken();
   if (tokens) {
     state.mode = 'dropbox';
-    // Hydrate from IndexedDB cache immediately and refresh derived inline tags
+    // Hydrate from IndexedDB cache immediately; only recompute derived fields if missing
     const cached = await loadCachedNotes();
     state.notes = cached.map((n) => {
+      if (typeof n.title === 'string' && typeof n.snippet === 'string' && Array.isArray(n.tags)) {
+        return n;
+      }
       const title = extractNoteTitle(n.content, n.name);
       return {
         ...n,
@@ -3292,6 +3311,7 @@ async function init(): Promise<void> {
         tags: extractTags(n.content, n.name),
       };
     });
+    syncNoteIndex();
     state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
     renderApp();
 

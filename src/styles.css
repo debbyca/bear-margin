@@ -593,6 +593,8 @@ body {
   display: flex;
   align-items: center;
   border-radius: var(--radius-sm);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 28px;
 }
 
 .tag-row:hover {
@@ -772,7 +774,20 @@ body {
   padding: 6px;
   display: flex;
   flex-direction: column;
+  contain: strict;
+}
+
+.virtual-spacer {
+  flex-shrink: 0;
+  width: 100%;
+  pointer-events: none;
+}
+
+.virtual-window {
+  display: flex;
+  flex-direction: column;
   gap: 2px;
+  flex-shrink: 0;
 }
 
 .note-card {
@@ -2365,6 +2380,7 @@ dialog::backdrop {
 .note-thread-node {
   display: flex;
   flex-direction: column;
+  contain: layout style;
 }
 
 .note-thread-chevron {

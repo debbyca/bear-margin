@@ -55,9 +55,26 @@ export interface LocalFolderSession {
   writable: boolean;
   rootHandle: FSDirectoryHandle | null;
   fileHandles: Map<string, { fileHandle: FSFileHandle; parentDir: FSDirectoryHandle }>;
+  cachedNotes: Map<string, Note>;
   folders: string[];
   fallbackFiles: Map<string, File>;
   blobUrls: Map<string, string>;
+}
+
+const LOCAL_READ_CONCURRENCY = 24;
+
+async function runWithConcurrency<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  let idx = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (idx < items.length) {
+      await worker(items[idx++]);
+    }
+  });
+  await Promise.all(runners);
 }
 
 let activeSession: LocalFolderSession | null = null;
@@ -103,35 +120,66 @@ function buildLocalNote(
   };
 }
 
+interface DiscoveredLocalFile {
+  fh: FSFileHandle;
+  parentDir: FSDirectoryHandle;
+  pathDisplay: string;
+  name: string;
+}
+
+async function collectDirectoryEntries(
+  dirHandle: FSDirectoryHandle,
+  prefix: string,
+  discovered: DiscoveredLocalFile[],
+  folders: string[],
+): Promise<void> {
+  const subdirs: Array<{ handle: FSDirectoryHandle; path: string }> = [];
+  for await (const entry of dirHandle.values()) {
+    if (entry.kind === 'directory') {
+      if (entry.name.startsWith('.') || IGNORED_DIRS.has(entry.name)) continue;
+      const subPath = `${prefix}/${entry.name}`;
+      folders.push(subPath);
+      subdirs.push({ handle: entry as FSDirectoryHandle, path: subPath });
+    } else if (entry.kind === 'file' && isSupportedNoteFile(entry.name)) {
+      discovered.push({
+        fh: entry as FSFileHandle,
+        parentDir: dirHandle,
+        pathDisplay: `${prefix}/${entry.name}`,
+        name: entry.name,
+      });
+    }
+  }
+  for (const sub of subdirs) {
+    await collectDirectoryEntries(sub.handle, sub.path, discovered, folders);
+  }
+}
+
 async function scanDirectoryHandle(
   dirHandle: FSDirectoryHandle,
   prefix: string,
   notes: Note[],
   fileHandles: Map<string, { fileHandle: FSFileHandle; parentDir: FSDirectoryHandle }>,
   folders: string[],
+  previousNotes?: Map<string, Note>,
 ): Promise<void> {
-  for await (const entry of dirHandle.values()) {
-    if (entry.kind === 'directory') {
-      if (entry.name.startsWith('.') || IGNORED_DIRS.has(entry.name)) continue;
-      const subPath = `${prefix}/${entry.name}`;
-      folders.push(subPath);
-      await scanDirectoryHandle(
-        entry as FSDirectoryHandle,
-        subPath,
-        notes,
-        fileHandles,
-        folders,
-      );
-    } else if (entry.kind === 'file' && isSupportedNoteFile(entry.name)) {
-      const fh = entry as FSFileHandle;
-      const file = await fh.getFile();
-      const content = await file.text();
-      const pathDisplay = `${prefix}/${entry.name}`;
-      const note = buildLocalNote(pathDisplay, entry.name, file.lastModified, content);
-      notes.push(note);
-      fileHandles.set(note.pathLower, { fileHandle: fh, parentDir: dirHandle });
+  const discovered: DiscoveredLocalFile[] = [];
+  await collectDirectoryEntries(dirHandle, prefix, discovered, folders);
+
+  await runWithConcurrency(discovered, LOCAL_READ_CONCURRENCY, async (item) => {
+    const file = await item.fh.getFile();
+    const pathLower = item.pathDisplay.toLowerCase();
+    fileHandles.set(pathLower, { fileHandle: item.fh, parentDir: item.parentDir });
+
+    const prev = previousNotes?.get(pathLower);
+    if (prev && prev.rev === String(file.lastModified)) {
+      notes.push(prev);
+      return;
     }
-  }
+
+    const content = await file.text();
+    const note = buildLocalNote(item.pathDisplay, item.name, file.lastModified, content);
+    notes.push(note);
+  });
 }
 
 /**
@@ -170,6 +218,7 @@ export async function openLocalFolderPicker(): Promise<{
     writable,
     rootHandle,
     fileHandles,
+    cachedNotes: new Map(notes.map((n) => [n.pathLower, n])),
     folders,
     fallbackFiles: new Map(),
     blobUrls: new Map(),
@@ -191,6 +240,7 @@ export async function openLocalFolderFromFileList(files: FileList): Promise<{
   const notes: Note[] = [];
   let folderName = 'Local Folder';
 
+  const noteFiles: Array<{ file: File; pathDisplay: string }> = [];
   for (const file of Array.from(files)) {
     const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
     const segments = rel.split('/').filter(Boolean);
@@ -206,16 +256,21 @@ export async function openLocalFolderFromFileList(files: FileList): Promise<{
     fallbackFiles.set(pathDisplay.toLowerCase(), file);
 
     if (isSupportedNoteFile(file.name)) {
-      const content = await file.text();
-      notes.push(buildLocalNote(pathDisplay, file.name, file.lastModified, content));
+      noteFiles.push({ file, pathDisplay });
     }
   }
+
+  await runWithConcurrency(noteFiles, LOCAL_READ_CONCURRENCY, async ({ file, pathDisplay }) => {
+    const content = await file.text();
+    notes.push(buildLocalNote(pathDisplay, file.name, file.lastModified, content));
+  });
 
   activeSession = {
     folderName,
     writable: false,
     rootHandle: null,
     fileHandles: new Map(),
+    cachedNotes: new Map(notes.map((n) => [n.pathLower, n])),
     folders: [],
     fallbackFiles,
     blobUrls: new Map(),
@@ -237,8 +292,10 @@ export async function rescanLocalFolder(): Promise<Note[]> {
     notes,
     fileHandles,
     folders,
+    activeSession.cachedNotes,
   );
   activeSession.fileHandles = fileHandles;
+  activeSession.cachedNotes = new Map(notes.map((n) => [n.pathLower, n]));
   activeSession.folders = folders;
   return notes;
 }
@@ -259,7 +316,9 @@ export async function saveLocalNote(note: Note): Promise<Note> {
   await writable.close();
 
   const file = await entry.fileHandle.getFile();
-  return buildLocalNote(note.pathDisplay, note.name, file.lastModified, note.content);
+  const updated = buildLocalNote(note.pathDisplay, note.name, file.lastModified, note.content);
+  activeSession.cachedNotes.set(updated.pathLower, updated);
+  return updated;
 }
 
 async function ensureLocalSubdir(
@@ -335,6 +394,7 @@ export async function createLocalNote(
     fileHandle: fh,
     parentDir: dirHandle,
   });
+  activeSession.cachedNotes.set(note.pathLower, note);
   return note;
 }
 
@@ -347,6 +407,7 @@ export async function deleteLocalNote(note: Note): Promise<void> {
   if (!entry) return;
   await entry.parentDir.removeEntry(note.name);
   activeSession.fileHandles.delete(note.pathLower);
+  activeSession.cachedNotes.delete(note.pathLower);
 }
 
 /**

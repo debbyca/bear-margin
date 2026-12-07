@@ -8,18 +8,29 @@ export interface WikilinkMatch {
   display: string;
 }
 
+const FENCE_BACKTICK_RE = /```[\s\S]*?```/g;
+const FENCE_TILDE_RE = /~~~[\s\S]*?~~~/g;
+const INLINE_CODE_RE = /`[^`\n]+`/g;
+const WIKILINK_RE = /\[\[([^\]|\n]+?)(?:\|([^\]\n]+?))?\]\]/g;
+
 /**
  * Extract all [[Target]] and [[Target|Alias]] wikilinks outside code blocks and inline code.
  */
 export function extractWikilinks(markdown: string): WikilinkMatch[] {
-  const withoutCode = markdown
-    .replace(/```[\s\S]*?```/g, '')
-    .replace(/~~~[\s\S]*?~~~/g, '')
-    .replace(/`[^`\n]+`/g, '');
+  if (!markdown.includes('[[')) return [];
+  const withoutCode =
+    markdown.includes('`') || markdown.includes('~')
+      ? markdown
+          .replace(FENCE_BACKTICK_RE, '')
+          .replace(FENCE_TILDE_RE, '')
+          .replace(INLINE_CODE_RE, '')
+      : markdown;
+
+  if (!withoutCode.includes('[[')) return [];
 
   const results: WikilinkMatch[] = [];
-  const re = /\[\[([^\]|\n]+?)(?:\|([^\]\n]+?))?\]\]/g;
-  for (const match of withoutCode.matchAll(re)) {
+  WIKILINK_RE.lastIndex = 0;
+  for (const match of withoutCode.matchAll(WIKILINK_RE)) {
     const target = match[1].trim();
     if (!target) continue;
     const alias = match[2]?.trim() || null;
@@ -33,7 +44,7 @@ export function extractWikilinks(markdown: string): WikilinkMatch[] {
   return results;
 }
 
-function normalizeLinkKey(s: string): string {
+export function normalizeLinkKey(s: string): string {
   return s.trim().replace(/\.(md|markdown|canvas)$/i, '').toLowerCase();
 }
 
@@ -87,6 +98,14 @@ function extractCanvasLinkedTargets(content: string): string[] {
     targets.push(link.target);
   }
   return targets;
+}
+
+export function extractNoteLinkTargets(note: Note): string[] {
+  if (isCanvasFile(note.name)) {
+    return extractCanvasLinkedTargets(note.content);
+  }
+  if (!note.content.includes('[[')) return [];
+  return extractWikilinks(note.content).map((l) => l.target);
 }
 
 export function findBacklinks(currentNote: Note, allNotes: Note[]): Note[] {

@@ -4,9 +4,13 @@ const DB_NAME = 'dropbox-bear-cache';
 const DB_VERSION = 1;
 const NOTES_STORE = 'notes';
 const META_STORE = 'meta';
+const BATCH_SIZE = 500;
+
+let dbPromise: Promise<IDBDatabase> | null = null;
 
 function openDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -17,9 +21,23 @@ function openDb(): Promise<IDBDatabase> {
         db.createObjectStore(META_STORE);
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onclose = () => {
+        dbPromise = null;
+      };
+      db.onversionchange = () => {
+        db.close();
+        dbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      dbPromise = null;
+      reject(req.error);
+    };
   });
+  return dbPromise;
 }
 
 export async function loadCachedNotes(): Promise<Note[]> {
@@ -50,19 +68,63 @@ export async function saveCachedNote(note: Note): Promise<void> {
   }
 }
 
+export async function syncCachedNotes(
+  changed: Note[],
+  deletedPaths: string[],
+): Promise<void> {
+  if (changed.length === 0 && deletedPaths.length === 0) return;
+  try {
+    const db = await openDb();
+    for (let i = 0; i < deletedPaths.length; i += BATCH_SIZE) {
+      const slice = deletedPaths.slice(i, i + BATCH_SIZE);
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(NOTES_STORE, 'readwrite');
+        const store = tx.objectStore(NOTES_STORE);
+        for (const p of slice) {
+          store.delete(p);
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+    for (let i = 0; i < changed.length; i += BATCH_SIZE) {
+      const slice = changed.slice(i, i + BATCH_SIZE);
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(NOTES_STORE, 'readwrite');
+        const store = tx.objectStore(NOTES_STORE);
+        for (const note of slice) {
+          store.put(note);
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export async function saveCachedNotes(notes: Note[]): Promise<void> {
   try {
     const db = await openDb();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(NOTES_STORE, 'readwrite');
-      const store = tx.objectStore(NOTES_STORE);
-      store.clear();
-      for (const note of notes) {
-        store.put(note);
-      }
+      tx.objectStore(NOTES_STORE).clear();
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
+    for (let i = 0; i < notes.length; i += BATCH_SIZE) {
+      const slice = notes.slice(i, i + BATCH_SIZE);
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(NOTES_STORE, 'readwrite');
+        const store = tx.objectStore(NOTES_STORE);
+        for (const note of slice) {
+          store.put(note);
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
   } catch {
     // Ignore storage errors
   }
