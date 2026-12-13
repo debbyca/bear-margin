@@ -1,3 +1,14 @@
+import { isTauri } from '@tauri-apps/api/core';
+import { open as tauriOpenDialog } from '@tauri-apps/plugin-dialog';
+import {
+  mkdir as tauriMkdir,
+  readDir as tauriReadDir,
+  readFile as tauriReadFile,
+  readTextFile as tauriReadTextFile,
+  remove as tauriRemove,
+  stat as tauriStat,
+  writeTextFile as tauriWriteTextFile,
+} from '@tauri-apps/plugin-fs';
 import { extractNoteSnippet, extractNoteTitle, extractTags, isSupportedNoteFile } from './tags';
 import type { Note } from './types';
 
@@ -55,6 +66,8 @@ export interface LocalFolderSession {
   writable: boolean;
   rootHandle: FSDirectoryHandle | null;
   fileHandles: Map<string, { fileHandle: FSFileHandle; parentDir: FSDirectoryHandle }>;
+  tauriRootPath: string | null;
+  tauriFilePaths: Map<string, string>;
   cachedNotes: Map<string, Note>;
   folders: string[];
   fallbackFiles: Map<string, File>;
@@ -80,7 +93,7 @@ async function runWithConcurrency<T>(
 let activeSession: LocalFolderSession | null = null;
 
 export function supportsDirectoryPicker(): boolean {
-  return typeof window.showDirectoryPicker === 'function';
+  return isTauri() || typeof window.showDirectoryPicker === 'function';
 }
 
 export function getLocalSession(): LocalFolderSession | null {
@@ -182,13 +195,173 @@ async function scanDirectoryHandle(
   });
 }
 
+interface DiscoveredTauriFile {
+  absPath: string;
+  pathDisplay: string;
+  name: string;
+}
+
+function joinTauriPath(base: string, ...parts: string[]): string {
+  const cleanBase = base.replace(/[/\\]+$/, '');
+  const cleanParts = parts
+    .map((p) => p.replace(/^[/\\]+|[/\\]+$/g, ''))
+    .filter(Boolean);
+  if (cleanParts.length === 0) return cleanBase || '/';
+  return `${cleanBase}/${cleanParts.join('/')}`;
+}
+
+function extractFolderBaseName(absPath: string): string {
+  const trimmed = absPath.replace(/[/\\]+$/, '');
+  const parts = trimmed.split(/[/\\]/).filter(Boolean);
+  return parts[parts.length - 1] || 'Local Folder';
+}
+
+function guessImageMimeType(path: string): string {
+  const lower = path.toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  if (lower.endsWith('.avif')) return 'image/avif';
+  if (lower.endsWith('.bmp')) return 'image/bmp';
+  if (lower.endsWith('.ico')) return 'image/x-icon';
+  return 'application/octet-stream';
+}
+
+async function collectTauriDirectoryEntries(
+  dirPath: string,
+  prefix: string,
+  discovered: DiscoveredTauriFile[],
+  folders: string[],
+): Promise<void> {
+  const entries = await tauriReadDir(dirPath);
+  const subdirs: Array<{ absPath: string; pathDisplay: string }> = [];
+  for (const entry of entries) {
+    if (!entry.name) continue;
+    if (entry.isDirectory) {
+      if (entry.name.startsWith('.') || IGNORED_DIRS.has(entry.name)) continue;
+      const subPath = `${prefix}/${entry.name}`;
+      folders.push(subPath);
+      subdirs.push({ absPath: joinTauriPath(dirPath, entry.name), pathDisplay: subPath });
+    } else if (entry.isFile && isSupportedNoteFile(entry.name)) {
+      discovered.push({
+        absPath: joinTauriPath(dirPath, entry.name),
+        pathDisplay: `${prefix}/${entry.name}`,
+        name: entry.name,
+      });
+    }
+  }
+  for (const sub of subdirs) {
+    await collectTauriDirectoryEntries(sub.absPath, sub.pathDisplay, discovered, folders);
+  }
+}
+
+async function scanTauriDirectory(
+  rootPath: string,
+  prefix: string,
+  notes: Note[],
+  tauriFilePaths: Map<string, string>,
+  folders: string[],
+  previousNotes?: Map<string, Note>,
+): Promise<void> {
+  const discovered: DiscoveredTauriFile[] = [];
+  await collectTauriDirectoryEntries(rootPath, prefix, discovered, folders);
+
+  await runWithConcurrency(discovered, LOCAL_READ_CONCURRENCY, async (item) => {
+    const info = await tauriStat(item.absPath);
+    const lastModifiedMs = info.mtime ? info.mtime.getTime() : Date.now();
+    const pathLower = item.pathDisplay.toLowerCase();
+    tauriFilePaths.set(pathLower, item.absPath);
+
+    const prev = previousNotes?.get(pathLower);
+    if (prev && prev.rev === String(lastModifiedMs)) {
+      notes.push(prev);
+      return;
+    }
+
+    const content = await tauriReadTextFile(item.absPath);
+    const note = buildLocalNote(item.pathDisplay, item.name, lastModifiedMs, content);
+    notes.push(note);
+  });
+}
+
+async function ensureTauriSubdir(
+  rootPath: string,
+  folderName: string,
+  targetFolderDisplay?: string,
+): Promise<{ absDirPath: string; dirPathDisplay: string }> {
+  const rootPrefix = `/${folderName}`;
+  if (!targetFolderDisplay) {
+    return { absDirPath: rootPath, dirPathDisplay: rootPrefix };
+  }
+  const norm = targetFolderDisplay.replace(/\/+$/, '');
+  if (norm.toLowerCase() === rootPrefix.toLowerCase()) {
+    return { absDirPath: rootPath, dirPathDisplay: rootPrefix };
+  }
+  let rel = norm;
+  if (norm.toLowerCase().startsWith(`${rootPrefix.toLowerCase()}/`)) {
+    rel = norm.slice(rootPrefix.length + 1);
+  } else {
+    rel = norm.replace(/^\/+/, '');
+  }
+  const segments = rel.split('/').filter(Boolean);
+  let absDirPath = rootPath;
+  let currentPath = rootPrefix;
+  for (const seg of segments) {
+    absDirPath = joinTauriPath(absDirPath, seg);
+    currentPath = `${currentPath}/${seg}`;
+    if (activeSession && !activeSession.folders.some((f) => f.toLowerCase() === currentPath.toLowerCase())) {
+      activeSession.folders.push(currentPath);
+    }
+  }
+  if (segments.length > 0) {
+    await tauriMkdir(absDirPath, { recursive: true });
+  }
+  return { absDirPath, dirPathDisplay: currentPath };
+}
+
 /**
- * Open a local folder using the native File System Access API (Chrome/Edge/Arc/Brave).
+ * Open a local folder using native Tauri dialog/fs when running in Tauri,
+ * or the browser File System Access API (Chrome/Edge/Arc/Brave).
  */
 export async function openLocalFolderPicker(): Promise<{
   session: LocalFolderSession;
   notes: Note[];
 }> {
+  if (isTauri()) {
+    const selected = await tauriOpenDialog({
+      directory: true,
+      multiple: false,
+      recursive: true,
+    });
+    if (!selected || Array.isArray(selected)) {
+      throw new DOMException('Folder selection cancelled.', 'AbortError');
+    }
+
+    const folderName = extractFolderBaseName(selected);
+    closeLocalSession();
+    const tauriFilePaths = new Map<string, string>();
+    const notes: Note[] = [];
+    const folders: string[] = [];
+    await scanTauriDirectory(selected, `/${folderName}`, notes, tauriFilePaths, folders);
+
+    activeSession = {
+      folderName,
+      writable: true,
+      rootHandle: null,
+      fileHandles: new Map(),
+      tauriRootPath: selected,
+      tauriFilePaths,
+      cachedNotes: new Map(notes.map((n) => [n.pathLower, n])),
+      folders,
+      fallbackFiles: new Map(),
+      blobUrls: new Map(),
+    };
+
+    return { session: activeSession, notes };
+  }
+
   if (!window.showDirectoryPicker) {
     throw new Error('Your browser does not support direct folder access.');
   }
@@ -218,6 +391,8 @@ export async function openLocalFolderPicker(): Promise<{
     writable,
     rootHandle,
     fileHandles,
+    tauriRootPath: null,
+    tauriFilePaths: new Map(),
     cachedNotes: new Map(notes.map((n) => [n.pathLower, n])),
     folders,
     fallbackFiles: new Map(),
@@ -270,6 +445,8 @@ export async function openLocalFolderFromFileList(files: FileList): Promise<{
     writable: false,
     rootHandle: null,
     fileHandles: new Map(),
+    tauriRootPath: null,
+    tauriFilePaths: new Map(),
     cachedNotes: new Map(notes.map((n) => [n.pathLower, n])),
     folders: [],
     fallbackFiles,
@@ -280,6 +457,24 @@ export async function openLocalFolderFromFileList(files: FileList): Promise<{
 }
 
 export async function rescanLocalFolder(): Promise<Note[]> {
+  if (activeSession?.tauriRootPath) {
+    const tauriFilePaths = new Map<string, string>();
+    const notes: Note[] = [];
+    const folders: string[] = [];
+    await scanTauriDirectory(
+      activeSession.tauriRootPath,
+      `/${activeSession.folderName}`,
+      notes,
+      tauriFilePaths,
+      folders,
+      activeSession.cachedNotes,
+    );
+    activeSession.tauriFilePaths = tauriFilePaths;
+    activeSession.cachedNotes = new Map(notes.map((n) => [n.pathLower, n]));
+    activeSession.folders = folders;
+    return notes;
+  }
+
   if (!activeSession?.rootHandle) {
     throw new Error('Refresh is only available for folders opened with direct folder access.');
   }
@@ -302,6 +497,19 @@ export async function rescanLocalFolder(): Promise<Note[]> {
 
 export async function saveLocalNote(note: Note): Promise<Note> {
   if (!activeSession) throw new Error('No local folder is open.');
+  if (activeSession.tauriRootPath) {
+    const absPath = activeSession.tauriFilePaths.get(note.pathLower);
+    if (!absPath) {
+      throw new Error(`File path not found for ${note.pathDisplay}`);
+    }
+    await tauriWriteTextFile(absPath, note.content);
+    const info = await tauriStat(absPath);
+    const lastModifiedMs = info.mtime ? info.mtime.getTime() : Date.now();
+    const updated = buildLocalNote(note.pathDisplay, note.name, lastModifiedMs, note.content);
+    activeSession.cachedNotes.set(updated.pathLower, updated);
+    return updated;
+  }
+
   if (!activeSession.writable || !activeSession.rootHandle) {
     throw new Error('This folder is read-only in this browser.');
   }
@@ -355,6 +563,14 @@ async function ensureLocalSubdir(
 
 export async function createLocalFolder(targetFolderDisplay: string): Promise<string> {
   if (!activeSession) throw new Error('No local folder is open.');
+  if (activeSession.tauriRootPath) {
+    const { dirPathDisplay } = await ensureTauriSubdir(
+      activeSession.tauriRootPath,
+      activeSession.folderName,
+      targetFolderDisplay,
+    );
+    return dirPathDisplay;
+  }
   if (!activeSession.writable || !activeSession.rootHandle) {
     throw new Error('Creating folders requires a browser with File System Access support (Chrome, Edge, Arc, Brave).');
   }
@@ -372,6 +588,23 @@ export async function createLocalNote(
   targetFolderDisplay?: string,
 ): Promise<Note> {
   if (!activeSession) throw new Error('No local folder is open.');
+  if (activeSession.tauriRootPath) {
+    const { absDirPath, dirPathDisplay } = await ensureTauriSubdir(
+      activeSession.tauriRootPath,
+      activeSession.folderName,
+      targetFolderDisplay,
+    );
+    const absPath = joinTauriPath(absDirPath, safeFilename);
+    await tauriWriteTextFile(absPath, initialContent);
+    const info = await tauriStat(absPath);
+    const lastModifiedMs = info.mtime ? info.mtime.getTime() : Date.now();
+    const pathDisplay = `${dirPathDisplay}/${safeFilename}`;
+    const note = buildLocalNote(pathDisplay, safeFilename, lastModifiedMs, initialContent);
+    activeSession.tauriFilePaths.set(note.pathLower, absPath);
+    activeSession.cachedNotes.set(note.pathLower, note);
+    return note;
+  }
+
   if (!activeSession.writable || !activeSession.rootHandle) {
     throw new Error('Creating files requires a browser with File System Access support (Chrome, Edge, Arc, Brave).');
   }
@@ -400,6 +633,14 @@ export async function createLocalNote(
 
 export async function deleteLocalNote(note: Note): Promise<void> {
   if (!activeSession) throw new Error('No local folder is open.');
+  if (activeSession.tauriRootPath) {
+    const absPath = activeSession.tauriFilePaths.get(note.pathLower);
+    if (!absPath) return;
+    await tauriRemove(absPath);
+    activeSession.tauriFilePaths.delete(note.pathLower);
+    activeSession.cachedNotes.delete(note.pathLower);
+    return;
+  }
   if (!activeSession.writable) {
     throw new Error('Deleting files is not supported in read-only mode.');
   }
@@ -448,6 +689,30 @@ export async function resolveLocalImageUrl(
     const url = URL.createObjectURL(fallbackFile);
     activeSession.blobUrls.set(key, url);
     return url;
+  }
+
+  // Tauri native filesystem mode
+  if (activeSession.tauriRootPath) {
+    const prefix = `/${activeSession.folderName}/`;
+    const rel = fullPath.toLowerCase().startsWith(prefix.toLowerCase())
+      ? fullPath.slice(prefix.length)
+      : fullPath.replace(/^\/+/, '');
+    const segments = rel
+      .split('/')
+      .filter(Boolean)
+      .map((s) => decodeURIComponent(s));
+    if (segments.length === 0) return null;
+
+    try {
+      const absPath = joinTauriPath(activeSession.tauriRootPath, ...segments);
+      const bytes = await tauriReadFile(absPath);
+      const blob = new Blob([bytes], { type: guessImageMimeType(absPath) });
+      const url = URL.createObjectURL(blob);
+      activeSession.blobUrls.set(key, url);
+      return url;
+    } catch {
+      return null;
+    }
   }
 
   // FileSystemDirectoryHandle mode: walk path segments relative to rootHandle
