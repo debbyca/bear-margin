@@ -1559,7 +1559,7 @@ function renderAuthScreen(): void {
     <main class="auth-screen">
       <div class="auth-card">
         <div class="auth-brand">
-          <div class="auth-logo">#</div>
+          <div class="auth-logo">𖠅</div>
           <h1>Dropbox Bear</h1>
         </div>
         <p class="auth-subtitle">
