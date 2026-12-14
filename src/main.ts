@@ -3031,8 +3031,7 @@ function renderWorkspace(): void {
       <aside class="pane sidebar-pane" aria-label="Tags and collections">
         <div class="sidebar-header">
           <div class="sidebar-brand">
-            <span class="sidebar-brand-dot"></span>
-            <span>Dropbox Bear</span>
+            <span class="sidebar-brand-dot" aria-hidden="true">✦</span>
             ${
               state.mode === 'demo'
                 ? '<span class="demo-badge">Demo</span>'
