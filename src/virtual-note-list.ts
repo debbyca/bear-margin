@@ -21,7 +21,7 @@ export interface VirtualNoteListState {
   searchQuery: string;
 }
 
-const ESTIMATED_ROW_HEIGHT = 86;
+const ESTIMATED_ROW_HEIGHT = 90;
 const OVERSCAN = 10;
 
 function escapeHtml(str: string): string {
@@ -429,7 +429,7 @@ export class VirtualNoteList {
       const el = children[i] as HTMLElement;
       const row = this.rows[start + i];
       if (!row) break;
-      const measured = el.offsetHeight + 2; // +2px for flex gap
+      const measured = el.offsetHeight;
       if (measured > 20) {
         const prev = this.heightCache.get(row.item.note.pathLower);
         if (prev === undefined || Math.abs(prev - measured) > 1) {
