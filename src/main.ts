@@ -2777,7 +2777,7 @@ function buildEditorPaneHtml(activeNote: Note | null): string {
           `
           }
         </div>
-        <button type="button" id="save-now-btn" class="btn-secondary" style="padding: 5px 10px; font-size: 12px;" title="${
+        <button type="button" id="save-now-btn" class="icon-btn save-action-btn" title="${
           state.mode === 'local' && !state.localWritable
             ? `Download edited ${activeIsCanvas ? '.canvas' : '.md'} file`
             : 'Save (Cmd/Ctrl+S)'
@@ -3049,18 +3049,22 @@ function renderWorkspace(): void {
 
         <nav class="sidebar-scroll">
           <button type="button" class="nav-item ${state.filter.kind === 'all' ? 'active' : ''}" id="filter-all-btn">
-            <span class="nav-item-label">All Notes</span>
+            <svg class="nav-item-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>
+            <span class="nav-item-label">Notes</span>
             <span class="nav-item-count" id="count-all">${counts.all}</span>
           </button>
           <button type="button" class="nav-item ${state.filter.kind === 'starred' ? 'active' : ''}" id="filter-starred-btn">
+            <svg class="nav-item-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
             <span class="nav-item-label">Starred</span>
             <span class="nav-item-count" id="count-starred">${counts.starred}</span>
           </button>
           <button type="button" class="nav-item ${state.filter.kind === 'todo' ? 'active' : ''}" id="filter-todo-btn">
+            <svg class="nav-item-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M8.5 12.2l2.3 2.3 4.7-4.8"/></svg>
             <span class="nav-item-label">Todo</span>
             <span class="nav-item-count" id="count-todo">${counts.todo}</span>
           </button>
           <button type="button" class="nav-item ${state.filter.kind === 'untagged' ? 'active' : ''}" id="filter-untagged-btn">
+            <svg class="nav-item-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="8.5" y1="15.5" x2="15.5" y2="8.5"/></svg>
             <span class="nav-item-label">Untagged</span>
             <span class="nav-item-count" id="count-untagged">${counts.untagged}</span>
           </button>
@@ -3106,15 +3110,18 @@ function renderWorkspace(): void {
                 <option value="title-asc" ${state.sortOrder === 'title-asc' ? 'selected' : ''}>A &rarr; Z</option>
                 <option value="title-desc" ${state.sortOrder === 'title-desc' ? 'selected' : ''}>Z &rarr; A</option>
               </select>
-              <button type="button" id="new-note-btn" class="btn-primary" style="padding: 5px 10px; font-size: 12.5px;" title="New Note (Cmd/Ctrl+N)">+ New</button>
+              <button type="button" id="new-note-btn" class="icon-btn compose-btn" title="New Note (Cmd/Ctrl+N)" aria-label="New note">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+              </button>
             </div>
           </div>
           <div class="search-wrap">
+            <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
             <input
               id="search-input"
               class="search-input"
               type="search"
-              placeholder="Search notes or #tags..."
+              placeholder="Search notes..."
               value="${escapeHtml(state.searchQuery)}"
               aria-label="Search notes"
             />

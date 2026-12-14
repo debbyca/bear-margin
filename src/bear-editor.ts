@@ -1,8 +1,6 @@
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import { markdown } from '@codemirror/lang-markdown';
 import {
-  foldGutter,
-  foldKeymap,
   HighlightStyle,
   syntaxHighlighting,
   syntaxTree,
@@ -946,17 +944,12 @@ export class BearEditor {
         selection: { anchor: initialAnchor },
         extensions: [
           history(),
-          foldGutter({
-            openText: '▾',
-            closedText: '▸',
-          }),
           keymap.of([
             { key: 'Mod-Shift-h', run: toggleInlineWrap('==') },
             { key: 'Mod-Shift-x', run: toggleInlineWrap('~~') },
             indentWithTab,
             ...defaultKeymap,
             ...historyKeymap,
-            ...foldKeymap,
           ]),
           markdown({ extensions: [GFM, HighlightExtension] }),
           syntaxHighlighting(rawHighlightStyle),
