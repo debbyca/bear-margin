@@ -193,9 +193,8 @@ export class VirtualNoteList {
     searchQuery: '',
   };
 
-  private topSpacer: HTMLDivElement;
+  private sizerEl: HTMLDivElement;
   private windowEl: HTMLDivElement;
-  private bottomSpacer: HTMLDivElement;
   private renderedStart = -1;
   private renderedEnd = -1;
   private rafId: number | null = null;
@@ -205,16 +204,12 @@ export class VirtualNoteList {
     this.container = container;
     this.callbacks = callbacks;
 
-    this.topSpacer = document.createElement('div');
-    this.topSpacer.className = 'virtual-spacer';
-    this.topSpacer.setAttribute('aria-hidden', 'true');
+    this.sizerEl = document.createElement('div');
+    this.sizerEl.className = 'virtual-sizer';
 
     this.windowEl = document.createElement('div');
     this.windowEl.className = 'virtual-window';
-
-    this.bottomSpacer = document.createElement('div');
-    this.bottomSpacer.className = 'virtual-spacer';
-    this.bottomSpacer.setAttribute('aria-hidden', 'true');
+    this.sizerEl.append(this.windowEl);
 
     this.container.addEventListener('scroll', this.handleScroll, { passive: true });
     this.container.addEventListener('click', this.handleClick);
@@ -275,9 +270,9 @@ export class VirtualNoteList {
     this.recomputeOffsets();
 
     // Ensure virtual scaffolding is mounted
-    if (this.topSpacer.parentElement !== this.container) {
+    if (this.sizerEl.parentElement !== this.container) {
       this.container.innerHTML = '';
-      this.container.append(this.topSpacer, this.windowEl, this.bottomSpacer);
+      this.container.append(this.sizerEl);
     }
 
     this.renderedStart = -1;
@@ -417,10 +412,9 @@ export class VirtualNoteList {
 
     const totalHeight = this.offsets[n];
     const topHeight = this.offsets[start];
-    const bottomHeight = Math.max(0, totalHeight - this.offsets[end]);
 
-    this.topSpacer.style.height = `${topHeight}px`;
-    this.bottomSpacer.style.height = `${bottomHeight}px`;
+    this.sizerEl.style.height = `${totalHeight}px`;
+    this.windowEl.style.transform = `translateY(${topHeight}px)`;
 
     const chunks = new Array<string>(end - start);
     for (let i = start; i < end; i++) {
@@ -447,9 +441,8 @@ export class VirtualNoteList {
 
     if (heightChanged) {
       this.recomputeOffsets();
-      const nextTotal = this.offsets[n];
-      this.topSpacer.style.height = `${this.offsets[start]}px`;
-      this.bottomSpacer.style.height = `${Math.max(0, nextTotal - this.offsets[end])}px`;
+      this.sizerEl.style.height = `${this.offsets[n]}px`;
+      this.windowEl.style.transform = `translateY(${this.offsets[start]}px)`;
     }
   }
 
