@@ -1,0 +1,234 @@
+# 𖠅 Dropbox Bear
+
+A private, Bear-inspired Markdown and JSON Canvas notes app for the web and desktop (Tauri 2). Keep all your notes as plain `.md` and `.canvas` files in **Dropbox**, **Google Drive**, or a **local folder**—with zero proprietary lock-in.
+
+## Features
+
+- **3-Pane Bear Workspace** — Collapsible nested `#parent/child` tag tree, virtualized note list built for thousands of notes, and a distraction-free writing canvas with Focus Mode.
+- **Live, Source & Read Modes** — Powered by CodeMirror 6 with Bear-style inline Markdown rendering: headings, `==highlights==`, `~~strikethrough~~`, interactive task checkboxes, callouts, footnotes, collapsible YAML frontmatter, `[[wikilinks]]`, backlinks, nested subnotes/breadcrumbs, inline images, and Mermaid diagrams.
+- **Visual Canvas Editor (`.canvas`)** — JSON Canvas compatible infinite canvas with drag-and-drop cards, groups, connecting edges, color coding, zoom/pan, fullscreen mode, and a raw JSON view.
+- **Flexible Storage Backends**
+  - **Dropbox** — Browser OAuth 2.0 PKCE sync, IndexedDB offline cache, conflict resolution, and automatic sync on window focus.
+  - **Google Drive** — Direct browser OAuth sync with your chosen Drive folder.
+  - **Local Folder** — Direct read/write access via Tauri filesystem plugins on desktop (or browser File System Access API on web).
+  - **Demo Mode** — Try the workspace immediately with built-in sample notes.
+- **15 Curated Themes & Typography** — System, Red Graphite, Dark Graphite, Sepia Paper, Solarized Light/Dark, Nord, Dracula, Tokyo Night, Gruvbox Dark, Rosé Pine / Dawn, Catppuccin Mocha / Latte, and Panic Mode, plus selectable editor fonts and font sizes (`12px–24px`).
+- **REST API & Remote MCP Server** — Optional Netlify Functions exposing `/api/notes`, `/api/tags`, `/openapi.json`, and a Streamable HTTP MCP endpoint at `/mcp` so AI agents and scripts can search, read, create, and update your Dropbox notes.
+
+---
+
+## Keyboard Shortcuts
+
+### Global & Workspace
+
+| Shortcut | Action |
+| --- | --- |
+| `Cmd/Ctrl + S` | Save current note (or download in read-only local mode) |
+| `Cmd/Ctrl + N` | Open **New Note** dialog (`.md` or `.canvas`) |
+| `Cmd/Ctrl + \` | Toggle **Focus Mode** (hide both tags sidebar and note list) |
+| `Cmd/Ctrl + Shift + \` | Toggle **Tags Sidebar** |
+| `Cmd/Ctrl + =` or `Cmd/Ctrl + +` | Increase editor font size |
+| `Cmd/Ctrl + -` | Decrease editor font size |
+| `Cmd/Ctrl + 0` | Reset editor font size to `16px` |
+
+### Markdown Editor (Live & Source)
+
+| Shortcut | Action |
+| --- | --- |
+| `Cmd/Ctrl + Shift + H` | Toggle `==highlight==` on selection |
+| `Cmd/Ctrl + Shift + X` | Toggle `~~strikethrough~~` on selection |
+| `Tab` / `Shift + Tab` | Indent / outdent |
+| `Cmd/Ctrl + Z` | Undo |
+| `Cmd/Ctrl + Shift + Z` | Redo |
+| `Cmd/Ctrl + Click` on link | Open external Markdown link in a new tab |
+| `Cmd/Ctrl + Click` on `#tag` | Filter sidebar by that tag |
+| `Click` on `[[wikilink]]` / `[^fn]` | Jump to linked note or footnote definition |
+
+### Note List & Canvas Editor
+
+| Shortcut | Action |
+| --- | --- |
+| `Enter` / `Space` | Open focused note card in the note list |
+| `Cmd/Ctrl + Scroll` | Zoom in / out on `.canvas` |
+| `Delete` / `Backspace` | Delete selected node or edge (editable `.canvas`) |
+| `Escape` | Cancel connect mode or exit fullscreen (`.canvas`) |
+| `Enter` / `Shift + Enter` | Commit card edit / insert newline while editing a canvas node |
+
+---
+
+## REST API
+
+The Netlify Functions in `netlify/functions/` expose a JSON REST API backed by your Dropbox notes folder.
+
+### Authentication & Rate Limits
+
+- Send a Bearer token header on all `/api/*` requests:
+  ```http
+  Authorization: Bearer <NOTES_API_TOKEN>
+  ```
+- Verified using constant-time comparison against `NOTES_API_TOKEN` (with `MCP_BEARER_TOKEN` fallback). Fails closed if no token is configured.
+- Rate limited to **100 requests per 60 seconds** per IP and domain.
+- OpenAPI 3.1.0 schema is available at `GET /openapi.json` (unauthenticated, ready to import into API clients or ChatGPT Actions).
+
+### Endpoints
+
+| Method | Endpoint | Description |
+| --- | --- | --- |
+| `GET` | `/api/notes` | List recent notes, or search with `?q=<keyword>&tag=<tag>&folder=<subpath>&limit=<n>` (default limit: `50` list, `25` search, max `200`) |
+| `POST` | `/api/notes` | Create a new note. JSON body: `{ "content": "...", "path?": "work/plan.md", "title?": "Plan", "folder?": "work", "overwrite?": false }` |
+| `GET` | `/api/notes/{path}` | Read a single note (returns `content`, `title`, `snippet`, `tags`, `rev`, `serverModified`) |
+| `PUT` | `/api/notes/{path}` | Replace full note content. JSON body: `{ "content": "...", "rev?": "<dropbox-rev>" }` (`rev` enables conflict protection) |
+| `PATCH` | `/api/notes/{path}` | Append or prepend text without rewriting the full file. JSON body: `{ "append": "..." }`, `{ "prepend": "..." }`, or `{ "text": "...", "position": "append"\|"prepend", "separator?": "\n\n" }` |
+| `GET` | `/api/tags` | List Bear-style `#tags` and their note counts (optional `?folder=<subpath>`) |
+| `GET` | `/openapi.json` | Serve the OpenAPI 3.1.0 specification |
+
+### Example Requests
+
+```bash
+# Search notes by keyword and tag
+curl -H "Authorization: Bearer $NOTES_API_TOKEN" \
+  "https://your-site.netlify.app/api/notes?q=roadmap&tag=work"
+
+# Create a note
+curl -X POST "https://your-site.netlify.app/api/notes" \
+  -H "Authorization: Bearer $NOTES_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"title": "Weekly Sync", "folder": "work", "content": "# Weekly Sync\n\n#work/meetings\n\n- Review milestones"}'
+
+# Append a line to an existing note
+curl -X PATCH "https://your-site.netlify.app/api/notes/work/Weekly%20Sync.md" \
+  -H "Authorization: Bearer $NOTES_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"append": "- Follow up on release checklist"}'
+```
+
+---
+
+## MCP Server
+
+A remote **Model Context Protocol (MCP)** server is served at `POST /mcp` (`netlify/functions/mcp.mts`) using the Streamable HTTP transport (`@modelcontextprotocol/sdk`, server name `dropbox-bear-notes`).
+
+- **Authentication:** `Authorization: Bearer <NOTES_API_TOKEN>`
+- **Rate Limit:** 100 requests per 60 seconds per IP and domain
+
+### Available Tools
+
+| Tool | Access | Description |
+| --- | --- | --- |
+| `list_notes` | Read-only | List Markdown notes sorted by most recently modified (`folder?`, `limit?` 1–200) |
+| `search_notes` | Read-only | Search notes by full-text `query` and/or Bear-style `#tag` (`folder?`, `limit?` 1–100) |
+| `read_note` | Read-only | Read full Markdown content, tags, title, and `rev` for a given `path` |
+| `list_tags` | Read-only | List Bear-style `#tags` and their note counts (`folder?`) |
+| `create_note` | Write | Create a new Markdown note (`content`, `path?`, `title?`, `folder?`, `overwrite?`) |
+| `update_note` | Write | Replace an existing note's content (`path`, `content`, optional `rev` for conflict protection) |
+| `append_to_note` | Write | Append or prepend text to an existing note (`path`, `text`, `position?`, `separator?`) |
+
+### Connecting an MCP Client
+
+Add the remote server to your MCP client configuration (such as Claude Code, Cursor, or any Streamable HTTP MCP client):
+
+```json
+{
+  "mcpServers": {
+    "dropbox-bear-notes": {
+      "url": "https://your-site.netlify.app/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_NOTES_API_TOKEN"
+      }
+    }
+  }
+}
+```
+
+---
+
+## Web Deployment (Netlify & Local Development)
+
+### Local Development
+
+```bash
+npm install
+cp .env.example .env
+npm run dev
+```
+
+Vite serves the app at `http://localhost:5173`. To also test the Netlify Functions (`/api/*`, `/mcp`, `/openapi.json`) locally, run with the Netlify CLI:
+
+```bash
+npx netlify dev
+```
+
+### Environment Variables
+
+See `.env.example` for the full list:
+
+| Variable | Scope | Required | Description |
+| --- | --- | --- | --- |
+| `VITE_DROPBOX_APP_KEY` | Client (public) | Optional | Pre-fills the Dropbox App Key (OAuth PKCE public client ID) |
+| `VITE_DROPBOX_DEFAULT_FOLDER` | Client (public) | Optional | Default Dropbox folder path (defaults to `/Notes`) |
+| `VITE_GOOGLE_CLIENT_ID` | Client (public) | Optional | Google OAuth Client ID for Google Drive mode |
+| `NOTES_API_TOKEN` | Server (secret) | For API/MCP | Bearer token protecting `/api/*` and `/mcp` (generate with `openssl rand -hex 32`) |
+| `DROPBOX_REFRESH_TOKEN` | Server (secret) | For API/MCP | Dropbox OAuth refresh token used by server-side functions |
+| `DROPBOX_APP_KEY` | Server (secret) | For API/MCP | Dropbox App Key used to mint short-lived access tokens |
+| `DROPBOX_APP_SECRET` | Server (secret) | Optional | Only required if `DROPBOX_REFRESH_TOKEN` was created with a confidential OAuth client (not PKCE) |
+| `DROPBOX_NOTES_FOLDER` | Server | Optional | Dropbox root folder for API/MCP (falls back to `VITE_DROPBOX_DEFAULT_FOLDER` or `/Notes`) |
+| `NOTES_ALLOWED_ORIGIN` | Server | Optional | Restrict CORS `Access-Control-Allow-Origin` (defaults to `*`) |
+
+### Deploying to Netlify
+
+`netlify.toml` is already configured with:
+- Build command: `npm run build` (`tsc --noEmit && vite build`)
+- Publish directory: `dist`
+- SPA fallback redirect (`/* -> /index.html`, `200`)
+- Security headers (`X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`)
+- Serverless functions in `netlify/functions/`
+
+1. Connect the repository to Netlify (or deploy via `npx netlify deploy --prod`).
+2. Add any desired environment variables in **Site configuration → Environment variables** (mark `NOTES_API_TOKEN`, `DROPBOX_REFRESH_TOKEN`, and `DROPBOX_APP_SECRET` as secret/Functions-scoped).
+3. In your Dropbox App Console (and/or Google Cloud Console), add your deployed site URL (e.g., `https://your-site.netlify.app/`) as an allowed OAuth Redirect URI.
+
+---
+
+## Compiling the Desktop App (Tauri 2)
+
+Dropbox Bear uses **Tauri 2** (`src-tauri/`) with native dialog and filesystem plugins (`tauri-plugin-dialog`, `tauri-plugin-fs`) for direct local folder editing.
+
+### Prerequisites
+
+- **Node.js** (18+) and `npm`
+- **Rust toolchain** (Rust `1.92+` / `edition = "2024"`, installed via [rustup](https://rustup.rs/))
+- **Platform build tools:**
+  - **macOS:** Xcode Command Line Tools (`xcode-select --install`)
+  - **Windows:** Microsoft C++ Build Tools & WebView2
+  - **Linux:** `libwebkit2gtk-4.1-dev`, `build-essential`, `libssl-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`
+
+### Run in Desktop Dev Mode
+
+```bash
+npm install
+npx tauri dev
+```
+
+### Compile Production Release
+
+**macOS:**
+```bash
+npm run build:mac
+```
+
+**Other platforms (Windows / Linux):**
+```bash
+npx tauri build
+```
+
+`tauri build` automatically runs `npm run build` first, compiles the Rust binary in release mode, and generates native bundles under `src-tauri/target/release/bundle/`:
+- **macOS App Bundle:** `src-tauri/target/release/bundle/macos/Dropbox Bear.app`
+- **macOS Disk Image:** `src-tauri/target/release/bundle/dmg/Dropbox Bear_1.0.0_aarch64.dmg` (or `x64` on Intel Macs)
+
+### Regenerating App Icons
+
+To update the desktop icon set from a `1024×1024` PNG source image:
+
+```bash
+npx tauri icon path/to/icon-1024.png
+```
