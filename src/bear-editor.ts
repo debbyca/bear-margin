@@ -99,32 +99,73 @@ function toggleInlineWrap(marker: string) {
   };
 }
 
+type TaskMarkerChar = ' ' | '/' | '!' | 'x';
+
 class CheckboxWidget extends WidgetType {
   constructor(
-    readonly checked: boolean,
+    readonly status: TaskMarkerChar,
     readonly pos: number,
   ) {
     super();
   }
 
   eq(other: CheckboxWidget): boolean {
-    return other.checked === this.checked && other.pos === this.pos;
+    return other.status === this.status && other.pos === this.pos;
   }
 
   toDOM(view: EditorView): HTMLElement {
-    const input = document.createElement('input');
-    input.type = 'checkbox';
-    input.checked = this.checked;
-    input.className = 'cm-bear-checkbox';
-    input.setAttribute('aria-label', this.checked ? 'Mark incomplete' : 'Mark complete');
-    input.addEventListener('mousedown', (e) => {
-      e.preventDefault();
-      const replacement = this.checked ? '[ ]' : '[x]';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `cm-bear-task-btn cm-bear-task-${
+      this.status === 'x'
+        ? 'done'
+        : this.status === '/'
+          ? 'progress'
+          : this.status === '!'
+            ? 'blocked'
+            : 'open'
+    }`;
+    const labelMap: Record<TaskMarkerChar, string> = {
+      ' ': 'Mark task complete (Shift+click to cycle status)',
+      '/': 'Task in progress — click to complete, Shift+click to cycle',
+      '!': 'Task blocked — click to complete, Shift+click to cycle',
+      x: 'Mark task incomplete (Shift+click to cycle status)',
+    };
+    btn.setAttribute('aria-label', labelMap[this.status]);
+    btn.title = labelMap[this.status];
+
+    if (this.status === 'x') {
+      btn.innerHTML =
+        '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.5 6.3L4.9 8.7L9.5 3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    } else if (this.status === '/') {
+      btn.innerHTML =
+        '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M6 1.5A4.5 4.5 0 0 1 6 10.5Z" fill="currentColor"/></svg>';
+    } else if (this.status === '!') {
+      btn.innerHTML =
+        '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M6 2.8v3.6M6 8.8h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
+    }
+
+    const cycleOrder: TaskMarkerChar[] = [' ', '/', '!', 'x'];
+    const applyNext = (cycle: boolean) => {
+      const nextChar: TaskMarkerChar = cycle
+        ? cycleOrder[(cycleOrder.indexOf(this.status) + 1) % cycleOrder.length]
+        : this.status === 'x'
+          ? ' '
+          : 'x';
       view.dispatch({
-        changes: { from: this.pos, to: this.pos + 3, insert: replacement },
+        changes: { from: this.pos, to: this.pos + 3, insert: `[${nextChar}]` },
       });
+    };
+
+    btn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      applyNext(e.shiftKey || e.button === 2);
     });
-    return input;
+    btn.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      applyNext(true);
+    });
+    return btn;
   }
 
   ignoreEvent(): boolean {
@@ -661,7 +702,7 @@ function buildLiveDecorations(view: EditorView): DecorationSet {
           if (sameLine(state, node.from, node.to)) {
             decos.push(
               Decoration.replace({
-                widget: new CheckboxWidget(checked, node.from),
+                widget: new CheckboxWidget(checked ? 'x' : ' ', node.from),
               }).range(node.from, node.to),
             );
             if (checked) {
@@ -769,12 +810,50 @@ function buildLiveDecorations(view: EditorView): DecorationSet {
       },
     });
 
-    // Decorate Bear-style inline #tags and #parent/child tags on visible lines
+    // Decorate extended task markers ([/], [!]), Bear-style inline #tags, and @date tokens on visible lines
     const startLine = state.doc.lineAt(from).number;
     const endLine = state.doc.lineAt(to).number;
     for (let ln = startLine; ln <= endLine; ln++) {
-      if (headingLines.has(ln)) continue;
       const lineObj = state.doc.line(ln);
+      const lineInCode = codeRanges.some(([cf, ct]) => lineObj.from >= cf && lineObj.to <= ct);
+
+      // Extended task markers: - [/] In Progress and - [!] Blocked
+      if (!lineInCode) {
+        const extTaskMatch = lineObj.text.match(/^([ \t]*(?:[-*+]|\d+\.)[ \t]+)(\[([/!])\])(?=[ \t]|$)/);
+        if (extTaskMatch) {
+          const markerFrom = lineObj.from + extTaskMatch[1].length;
+          const markerTo = markerFrom + 3;
+          const markerChar = extTaskMatch[3] as '/' | '!';
+          decos.push(
+            Decoration.replace({
+              widget: new CheckboxWidget(markerChar, markerFrom),
+            }).range(markerFrom, markerTo),
+          );
+        }
+
+        // Inline date tokens: @due:YYYY-MM-DD, @YYYY-MM-DD..YYYY-MM-DD, @YYYY-MM-DD
+        if (lineObj.text.includes('@')) {
+          const dateTokenRe = /(^|[\s([{"'])(@(?:due:\d{4}-\d{2}-\d{2}|\d{4}-\d{2}-\d{2}(?:\.\.\d{4}-\d{2}-\d{2})?))(?=$|[\s.,;:!?)\]}"'])/g;
+          for (const m of lineObj.text.matchAll(dateTokenRe)) {
+            const pLen = m[1].length;
+            const tok = m[2];
+            const dFrom = lineObj.from + (m.index ?? 0) + pLen;
+            const dTo = dFrom + tok.length;
+            const inCode = codeRanges.some(([cf, ct]) => dFrom >= cf && dTo <= ct);
+            if (inCode) continue;
+            const kindClass = tok.startsWith('@due:')
+              ? 'cm-bear-date-pill cm-bear-date-due'
+              : tok.includes('..')
+                ? 'cm-bear-date-pill cm-bear-date-span'
+                : 'cm-bear-date-pill';
+            decos.push(
+              Decoration.mark({ class: kindClass }).range(dFrom, dTo),
+            );
+          }
+        }
+      }
+
+      if (headingLines.has(ln)) continue;
       if (!lineObj.text.includes('#')) continue;
 
       const tagRe = /(^|[\s([{"'])(#[\p{L}\p{N}_][\p{L}\p{N}_\-/]*)/gu;
@@ -912,6 +991,93 @@ const rawHighlightStyle = HighlightStyle.define([
   { tag: lezerTags.processingInstruction, color: 'var(--text-muted)' },
 ]);
 
+interface FindSpec {
+  query: string;
+  caseSensitive: boolean;
+  activeIndex: number;
+}
+
+const setFindEffect = StateEffect.define<FindSpec>();
+
+function computeFindMatches(
+  docText: string,
+  query: string,
+  caseSensitive: boolean,
+): Array<{ from: number; to: number }> {
+  if (!query) return [];
+  const haystack = caseSensitive ? docText : docText.toLowerCase();
+  const needle = caseSensitive ? query : query.toLowerCase();
+  const matches: Array<{ from: number; to: number }> = [];
+  let pos = haystack.indexOf(needle);
+  while (pos !== -1) {
+    matches.push({ from: pos, to: pos + needle.length });
+    pos = haystack.indexOf(needle, pos + needle.length);
+  }
+  return matches;
+}
+
+interface FindFieldState {
+  spec: FindSpec;
+  matches: Array<{ from: number; to: number }>;
+  decorations: DecorationSet;
+}
+
+function buildFindDecorations(
+  matches: Array<{ from: number; to: number }>,
+  activeIndex: number,
+): DecorationSet {
+  if (matches.length === 0) return Decoration.none;
+  const decos: Range<Decoration>[] = [];
+  for (let i = 0; i < matches.length; i++) {
+    const m = matches[i];
+    decos.push(
+      Decoration.mark({
+        class: i === activeIndex ? 'cm-find-match cm-find-match-active' : 'cm-find-match',
+      }).range(m.from, m.to),
+    );
+  }
+  return Decoration.set(decos, true);
+}
+
+const findHighlightField = StateField.define<FindFieldState>({
+  create() {
+    return {
+      spec: { query: '', caseSensitive: false, activeIndex: -1 },
+      matches: [],
+      decorations: Decoration.none,
+    };
+  },
+  update(value, tr) {
+    let nextSpec = value.spec;
+    let specChanged = false;
+    for (const eff of tr.effects) {
+      if (eff.is(setFindEffect)) {
+        nextSpec = eff.value;
+        specChanged = true;
+      }
+    }
+    if (!specChanged && !tr.docChanged) return value;
+    if (!nextSpec.query) {
+      return {
+        spec: { query: '', caseSensitive: nextSpec.caseSensitive, activeIndex: -1 },
+        matches: [],
+        decorations: Decoration.none,
+      };
+    }
+    const matches = computeFindMatches(tr.state.doc.toString(), nextSpec.query, nextSpec.caseSensitive);
+    const activeIndex =
+      matches.length === 0
+        ? -1
+        : ((nextSpec.activeIndex % matches.length) + matches.length) % matches.length;
+    return {
+      spec: { ...nextSpec, activeIndex },
+      matches,
+      decorations: buildFindDecorations(matches, activeIndex),
+    };
+  },
+  provide: (f) => EditorView.decorations.from(f, (v) => v.decorations),
+});
+
 export interface BearEditorOptions {
   parent: HTMLElement;
   doc: string;
@@ -953,6 +1119,7 @@ export class BearEditor {
           ]),
           markdown({ extensions: [GFM, HighlightExtension] }),
           syntaxHighlighting(rawHighlightStyle),
+          findHighlightField,
           EditorView.lineWrapping,
           this.modeCompartment.of(modeExtension),
           EditorView.updateListener.of((update) => {
@@ -1043,6 +1210,59 @@ export class BearEditor {
     this.view.dispatch({
       effects: refreshMermaidEffect.of(),
     });
+  }
+
+  setFind(
+    query: string,
+    caseSensitive: boolean,
+    activeIndex = 0,
+    scroll = true,
+  ): { count: number; activeIndex: number } {
+    this.view.dispatch({
+      effects: setFindEffect.of({ query, caseSensitive, activeIndex }),
+    });
+    const st = this.view.state.field(findHighlightField);
+    const activeIdx = st.spec.activeIndex;
+    if (scroll && activeIdx >= 0 && st.matches[activeIdx]) {
+      const m = st.matches[activeIdx];
+      this.view.dispatch({
+        effects: EditorView.scrollIntoView(EditorSelection.range(m.from, m.to), { y: 'center' }),
+      });
+    }
+    return { count: st.matches.length, activeIndex: activeIdx };
+  }
+
+  findStep(delta: 1 | -1): { count: number; activeIndex: number } {
+    const prev = this.view.state.field(findHighlightField);
+    if (!prev.spec.query || prev.matches.length === 0) {
+      return { count: 0, activeIndex: -1 };
+    }
+    const nextIdx = (prev.spec.activeIndex + delta + prev.matches.length) % prev.matches.length;
+    return this.setFind(prev.spec.query, prev.spec.caseSensitive, nextIdx, true);
+  }
+
+  clearFind(): void {
+    const prev = this.view.state.field(findHighlightField);
+    if (!prev.spec.query) return;
+    this.view.dispatch({
+      effects: setFindEffect.of({ query: '', caseSensitive: prev.spec.caseSensitive, activeIndex: -1 }),
+    });
+  }
+
+  getSelectedText(): string {
+    const main = this.view.state.selection.main;
+    if (main.empty) return '';
+    return this.view.state.sliceDoc(main.from, main.to);
+  }
+
+  scrollToLine(lineNumber: number): void {
+    const clamped = Math.min(Math.max(1, lineNumber), this.view.state.doc.lines);
+    const line = this.view.state.doc.line(clamped);
+    this.view.dispatch({
+      selection: { anchor: line.from },
+      effects: EditorView.scrollIntoView(line.from, { y: 'center' }),
+    });
+    this.view.focus();
   }
 
   focus(): void {

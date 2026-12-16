@@ -110,7 +110,7 @@ export function getParentDirPath(pathDisplay: string): string {
  */
 export function getCompanionFolderPath(notePathDisplay: string): string {
   const norm = normalizePath(notePathDisplay);
-  const stem = norm.replace(/\.(md|markdown|canvas)$/i, '');
+  const stem = norm.replace(/\.(md|markdown|txt|canvas)$/i, '');
   return stem;
 }
 
@@ -120,7 +120,7 @@ export function getCompanionFolderPath(notePathDisplay: string): string {
 export function getPathStem(pathDisplay: string): string {
   const norm = normalizePath(pathDisplay);
   const base = norm.slice(norm.lastIndexOf('/') + 1);
-  return base.replace(/\.(md|markdown|canvas)$/i, '');
+  return base.replace(/\.(md|markdown|txt|canvas)$/i, '');
 }
 
 /**

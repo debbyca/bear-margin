@@ -30,8 +30,8 @@ function formatToolError(err: unknown) {
 
 function buildServer(): McpServer {
   const server = new McpServer({
-    name: 'dropbox-bear-notes',
-    version: '1.0.0',
+    name: 'antler-notes',
+    version: '1.1.0',
   });
 
   server.tool(

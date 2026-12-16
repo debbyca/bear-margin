@@ -7,10 +7,21 @@ import {
   type NoteChildrenSummary,
   normalizePath,
 } from './nested-notes';
-import { buildTagTree, hasOpenTodo, isCanvasFile } from './tags';
+import { buildTagTree, isCanvasFile } from './tags';
 import type { FilterSelection, Note, SortOrder, TagNode } from './types';
+import {
+  buildFlashcardDecks,
+  type CalendarSpan,
+  extractNoteTokens,
+  type FlashcardDeck,
+  type FlashcardItem,
+  type IndexedTask,
+  type NoteTokens,
+  type ProjectSummary,
+  type TargetDateMarker,
+} from './workspace-tokens';
 
-const EXT_RE = /\.(md|markdown|canvas)$/i;
+const EXT_RE = /\.(md|markdown|txt|canvas)$/i;
 const TITLE_COLLATOR = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
 
 interface IndexedMeta {
@@ -23,7 +34,7 @@ interface IndexedMeta {
   tagsLower: string[];
   tagsJoinedLower: string;
   contentLower: string | null;
-  hasTodo: boolean;
+  tokens: NoteTokens;
   parentDirLower: string;
   companionFolderLower: string;
   outboundTargets: string[] | null;
@@ -31,8 +42,10 @@ interface IndexedMeta {
 
 export interface SidebarCounts {
   all: number;
+  projects: number;
+  tasks: number;
+  flashcards: number;
   starred: number;
-  todo: number;
   untagged: number;
 }
 
@@ -66,12 +79,16 @@ export class NoteIndex {
 
   // Cached tag tree & counts
   private tagTreeCache: TagNode[] | null = null;
-  private todoCount = 0;
+  private projectCount = 0;
+  private openTaskCount = 0;
   private untaggedCount = 0;
+  private flashcardDecksCache: FlashcardDeck[] | null = null;
+  private calendarActiveDatesCache: Set<string> | null = null;
 
   private buildMeta(note: Note): IndexedMeta {
     const ms = Date.parse(note.serverModified);
     const tagsLower = note.tags.map((t) => t.toLowerCase());
+    const tokens = extractNoteTokens(note);
     return {
       note,
       modifiedMs: Number.isNaN(ms) ? 0 : ms,
@@ -82,11 +99,19 @@ export class NoteIndex {
       tagsLower,
       tagsJoinedLower: tagsLower.join(' '),
       contentLower: null,
-      hasTodo: hasOpenTodo(note.content, note.name),
+      tokens,
       parentDirLower: getParentDirPath(note.pathLower),
       companionFolderLower: getCompanionFolderPath(note.pathLower),
       outboundTargets: null,
     };
+  }
+
+  private countActiveTasks(tokens: NoteTokens): number {
+    let c = 0;
+    for (const t of tokens.tasks) {
+      if (t.status !== 'done') c++;
+    }
+    return c;
   }
 
   /**
@@ -104,7 +129,10 @@ export class NoteIndex {
     this.outboundResolved.clear();
     this.folderIndexBuilt = false;
     this.tagTreeCache = null;
-    this.todoCount = 0;
+    this.flashcardDecksCache = null;
+    this.calendarActiveDatesCache = null;
+    this.projectCount = 0;
+    this.openTaskCount = 0;
     this.untaggedCount = 0;
 
     for (const note of notes) {
@@ -120,7 +148,8 @@ export class NoteIndex {
       if (meta.stemLower && !this.byStem.has(meta.stemLower)) {
         this.byStem.set(meta.stemLower, note);
       }
-      if (meta.hasTodo) this.todoCount++;
+      if (meta.tokens.isProject) this.projectCount++;
+      this.openTaskCount += this.countActiveTasks(meta.tokens);
       if (note.tags.length === 0) this.untaggedCount++;
     }
   }
@@ -158,28 +187,41 @@ export class NoteIndex {
       if (!this.byExactName.has(meta.nameLower)) this.byExactName.set(meta.nameLower, note);
       if (meta.titleLower && !this.byTitle.has(meta.titleLower)) this.byTitle.set(meta.titleLower, note);
       if (meta.stemLower && !this.byStem.has(meta.stemLower)) this.byStem.set(meta.stemLower, note);
-      if (meta.hasTodo) this.todoCount++;
+      if (meta.tokens.isProject) this.projectCount++;
+      const activeTasks = this.countActiveTasks(meta.tokens);
+      this.openTaskCount += activeTasks;
       if (note.tags.length === 0) this.untaggedCount++;
       this.tagTreeCache = null;
+      this.flashcardDecksCache = null;
+      this.calendarActiveDatesCache = null;
       this.folderIndexBuilt = false;
       this.backlinksBuilt = false;
-      return { tagsChanged: true, todoChanged: meta.hasTodo, titleChanged: true, pathChanged: true };
+      return { tagsChanged: true, todoChanged: activeTasks > 0 || meta.tokens.isProject, titleChanged: true, pathChanged: true };
     }
 
     const nextMs = Date.parse(note.serverModified);
     const nextTitleLower = note.title.trim().toLowerCase();
     const nextTagsLower = note.tags.map((t) => t.toLowerCase());
-    const nextHasTodo = hasOpenTodo(note.content, note.name);
+    const nextTokens = extractNoteTokens(note);
+    const prevActiveTasks = this.countActiveTasks(prev.tokens);
+    const nextActiveTasks = this.countActiveTasks(nextTokens);
 
     const titleChanged = prev.titleLower !== nextTitleLower;
-    const todoChanged = prev.hasTodo !== nextHasTodo;
+    const todoChanged =
+      prevActiveTasks !== nextActiveTasks ||
+      prev.tokens.tasks.length !== nextTokens.tasks.length ||
+      prev.tokens.isProject !== nextTokens.isProject ||
+      prev.tokens.flashcards.length !== nextTokens.flashcards.length ||
+      prev.tokens.spans.length !== nextTokens.spans.length;
     const tagsChanged =
       prev.tagsLower.length !== nextTagsLower.length ||
       prev.tagsLower.some((t, i) => t !== nextTagsLower[i]);
 
-    if (prev.hasTodo !== nextHasTodo) {
-      this.todoCount += nextHasTodo ? 1 : -1;
+    if (prev.tokens.isProject !== nextTokens.isProject) {
+      this.projectCount += nextTokens.isProject ? 1 : -1;
     }
+    this.openTaskCount += nextActiveTasks - prevActiveTasks;
+
     const prevUntagged = prev.tagsLower.length === 0;
     const nextUntagged = nextTagsLower.length === 0;
     if (prevUntagged !== nextUntagged) {
@@ -189,6 +231,8 @@ export class NoteIndex {
     if (tagsChanged) {
       this.tagTreeCache = null;
     }
+    this.flashcardDecksCache = null;
+    this.calendarActiveDatesCache = null;
 
     if (pathChanged) {
       this.byPath.delete(prevKey);
@@ -215,7 +259,7 @@ export class NoteIndex {
     prev.tagsLower = nextTagsLower;
     prev.tagsJoinedLower = nextTagsLower.join(' ');
     prev.contentLower = null; // Recomputed lazily on next search
-    prev.hasTodo = nextHasTodo;
+    prev.tokens = nextTokens;
     prev.parentDirLower = getParentDirPath(note.pathLower);
     prev.companionFolderLower = getCompanionFolderPath(note.pathLower);
     prev.outboundTargets = null;
@@ -236,9 +280,12 @@ export class NoteIndex {
     const prev = this.byPath.get(pathLower);
     if (!prev) return;
     this.byPath.delete(pathLower);
-    if (prev.hasTodo) this.todoCount--;
+    if (prev.tokens.isProject) this.projectCount--;
+    this.openTaskCount -= this.countActiveTasks(prev.tokens);
     if (prev.tagsLower.length === 0) this.untaggedCount--;
     this.tagTreeCache = null;
+    this.flashcardDecksCache = null;
+    this.calendarActiveDatesCache = null;
     this.folderIndexBuilt = false;
     this.backlinksBuilt = false;
     this.rebuildLookupMaps();
@@ -280,10 +327,183 @@ export class NoteIndex {
     }
     return {
       all: this.byPath.size,
+      projects: this.projectCount,
+      tasks: this.openTaskCount,
+      flashcards: this.getFlashcardDecks().length,
       starred,
-      todo: this.todoCount,
       untagged: this.untaggedCount,
     };
+  }
+
+  getNoteTokens(pathLower: string | null): NoteTokens | null {
+    if (!pathLower) return null;
+    return this.byPath.get(pathLower)?.tokens ?? null;
+  }
+
+  private buildProjectSummary(meta: IndexedMeta): ProjectSummary {
+    const { note, tokens } = meta;
+    let doneTasks = 0;
+    let inProgressTasks = 0;
+    let blockedTasks = 0;
+    let openTasks = 0;
+    for (const t of tokens.tasks) {
+      if (t.status === 'done') doneTasks++;
+      else if (t.status === 'in-progress') inProgressTasks++;
+      else if (t.status === 'blocked') blockedTasks++;
+      else openTasks++;
+    }
+    const totalTasks = tokens.tasks.length;
+    const percent = totalTasks > 0 ? Math.round((doneTasks / totalTasks) * 100) : 0;
+    return {
+      note,
+      projectTags: tokens.projectTags,
+      targetDate: tokens.projectTargetDate ?? tokens.activeMilestone?.targetDate ?? null,
+      span: tokens.spans[0] ?? null,
+      activeMilestone: tokens.activeMilestone,
+      totalTasks,
+      doneTasks,
+      inProgressTasks,
+      blockedTasks,
+      openTasks,
+      percent,
+    };
+  }
+
+  getProjectSummary(pathLower: string | null): ProjectSummary | null {
+    if (!pathLower) return null;
+    const meta = this.byPath.get(pathLower);
+    if (!meta || !meta.tokens.isProject) return null;
+    return this.buildProjectSummary(meta);
+  }
+
+  getProjects(
+    searchQuery: string,
+    sortOrder: SortOrder,
+    pinnedNotes: Set<string>,
+    statusFilter: 'all' | 'active' | 'completed' = 'all',
+  ): ProjectSummary[] {
+    const q = searchQuery.trim().toLowerCase();
+    const matched: Array<{ meta: IndexedMeta; summary: ProjectSummary }> = [];
+
+    for (const note of this.notes) {
+      const meta = this.byPath.get(note.pathLower);
+      if (!meta || !meta.tokens.isProject) continue;
+      if (q && !this.matchesQuery(meta, q)) continue;
+      const summary = this.buildProjectSummary(meta);
+      const isComplete = summary.totalTasks > 0 && summary.doneTasks === summary.totalTasks;
+      if (statusFilter === 'active' && isComplete) continue;
+      if (statusFilter === 'completed' && !isComplete) continue;
+      matched.push({ meta, summary });
+    }
+
+    matched.sort((a, b) => {
+      const aPinned = pinnedNotes.has(a.meta.note.pathLower) ? 1 : 0;
+      const bPinned = pinnedNotes.has(b.meta.note.pathLower) ? 1 : 0;
+      if (aPinned !== bPinned) return bPinned - aPinned;
+
+      switch (sortOrder) {
+        case 'modified-asc':
+          return a.meta.modifiedMs - b.meta.modifiedMs;
+        case 'title-asc':
+          return TITLE_COLLATOR.compare(a.meta.note.title, b.meta.note.title);
+        case 'title-desc':
+          return TITLE_COLLATOR.compare(b.meta.note.title, a.meta.note.title);
+        case 'modified-desc':
+        default:
+          return b.meta.modifiedMs - a.meta.modifiedMs;
+      }
+    });
+
+    return matched.map((m) => m.summary);
+  }
+
+  getAllTasks(): IndexedTask[] {
+    const out: IndexedTask[] = [];
+    for (const meta of this.byPath.values()) {
+      if (meta.tokens.tasks.length > 0) {
+        out.push(...meta.tokens.tasks);
+      }
+    }
+    return out;
+  }
+
+  getAllSpans(): CalendarSpan[] {
+    const out: CalendarSpan[] = [];
+    for (const meta of this.byPath.values()) {
+      if (meta.tokens.spans.length > 0) {
+        out.push(...meta.tokens.spans);
+      }
+    }
+    out.sort((a, b) => a.startDate.localeCompare(b.startDate) || a.label.localeCompare(b.label));
+    return out;
+  }
+
+  getAllTargetMarkers(): TargetDateMarker[] {
+    const out: TargetDateMarker[] = [];
+    for (const meta of this.byPath.values()) {
+      if (meta.tokens.targetMarkers.length > 0) {
+        out.push(...meta.tokens.targetMarkers);
+      }
+    }
+    out.sort((a, b) => a.date.localeCompare(b.date) || a.label.localeCompare(b.label));
+    return out;
+  }
+
+  getDailyNotesByDate(isoDate: string): Note[] {
+    const out: Note[] = [];
+    for (const meta of this.byPath.values()) {
+      if (meta.tokens.dailyDates.includes(isoDate)) {
+        out.push(meta.note);
+      }
+    }
+    return out;
+  }
+
+  getAllDailyNotesMap(): Map<string, Note[]> {
+    const map = new Map<string, Note[]>();
+    for (const meta of this.byPath.values()) {
+      for (const d of meta.tokens.dailyDates) {
+        let arr = map.get(d);
+        if (!arr) {
+          arr = [];
+          map.set(d, arr);
+        }
+        arr.push(meta.note);
+      }
+    }
+    return map;
+  }
+
+  getCalendarActiveDates(): Set<string> {
+    if (this.calendarActiveDatesCache) return this.calendarActiveDatesCache;
+    const dates = new Set<string>();
+    for (const meta of this.byPath.values()) {
+      for (const t of meta.tokens.tasks) {
+        if (t.dueDate && t.status !== 'done') dates.add(t.dueDate);
+      }
+      for (const m of meta.tokens.targetMarkers) {
+        dates.add(m.date);
+      }
+      for (const d of meta.tokens.dailyDates) {
+        dates.add(d);
+      }
+    }
+    this.calendarActiveDatesCache = dates;
+    return dates;
+  }
+
+  getFlashcardDecks(): FlashcardDeck[] {
+    if (this.flashcardDecksCache) return this.flashcardDecksCache;
+    const allCards: FlashcardItem[] = [];
+    const titles = new Map<string, string>();
+    for (const meta of this.byPath.values()) {
+      if (meta.tokens.flashcards.length > 0) {
+        allCards.push(...meta.tokens.flashcards);
+        titles.set(meta.note.pathLower, meta.note.title);
+      }
+    }
+    this.flashcardDecksCache = buildFlashcardDecks(allCards, titles);
+    return this.flashcardDecksCache;
   }
 
   getTagTree(): TagNode[] {
@@ -322,7 +542,7 @@ export class NoteIndex {
         if (!meta) continue;
 
         if (filter.kind === 'starred' && !starredNotes.has(note.pathLower)) continue;
-        if (filter.kind === 'todo' && !meta.hasTodo) continue;
+        if (filter.kind === 'projects' && !meta.tokens.isProject) continue;
         if (filter.kind === 'untagged' && meta.tagsLower.length > 0) continue;
         if (filter.kind === 'tag') {
           let tagOk = false;

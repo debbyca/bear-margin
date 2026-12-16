@@ -1,12 +1,20 @@
+import { isTauri } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { marked } from 'marked';
 import './styles.css';
 import { BearEditor, getCalloutMeta } from './bear-editor';
 import { CanvasEditor, getCanvasCounts } from './canvas-editor';
 import {
   clearCache,
+  clearDriveCache,
+  deleteCachedDriveNote,
   deleteCachedNote,
   getSavedCursor,
+  loadCachedDriveFolders,
+  loadCachedDriveNotes,
   loadCachedNotes,
+  saveCachedDriveNote,
+  saveCachedDriveNotes,
   saveCachedNote,
   saveCachedNotes,
   setSavedCursor,
@@ -52,6 +60,7 @@ import {
   getStoredGoogleToken,
   requestGoogleAccessToken,
 } from './gdrive-auth';
+import { buildInNoteFindBarHtml, InNoteFindController } from './in-note-find';
 import {
   closeLocalSession,
   createLocalFolder,
@@ -71,12 +80,14 @@ import {
   normalizePath,
 } from './nested-notes';
 import { NoteIndex } from './note-index';
+import { addDays, addMonths, parsePlainDate, todayPlainDate } from './plain-date';
 import { safeSetHTML } from './sanitize';
 import {
   extractNoteSnippet,
   extractNoteTitle,
   extractTags,
   isCanvasFile,
+  isTextFile,
 } from './tags';
 import { VirtualNoteList } from './virtual-note-list';
 import {
@@ -101,6 +112,29 @@ import type {
   TagNode,
   ThemeId,
 } from './types';
+import {
+  buildCalendarMainHtml,
+  buildCalendarSidebarHtml,
+  buildFlashcardsDecksHtml,
+  buildFlashcardsStudyHtml,
+  buildMiniCalendarHtml,
+  buildProjectsListHtml,
+  buildProjectSummaryBannerHtml,
+  buildTasksListHtml,
+  type CalendarFilters,
+  type CalendarRenderContext,
+  type FlashcardStudyState,
+  hydrateFlashcardMarkdown,
+  nextStatusForClick,
+  parseInitialCalendarYM,
+  type TaskFilterMode,
+} from './views/productivity-views';
+import {
+  type FlashcardDeck,
+  type FlashcardItem,
+  type TaskStatus,
+  updateTaskStatusInContent,
+} from './workspace-tokens';
 
 const FOLDER_STORAGE_KEY = 'dropbox_bear_folder';
 const EXPANDED_TAGS_KEY = 'dropbox_bear_expanded_tags';
@@ -113,6 +147,9 @@ const PINNED_NOTES_KEY = 'dropbox_bear_pinned_notes';
 const STARRED_NOTES_KEY = 'dropbox_bear_starred_notes';
 const GDRIVE_FOLDER_ID_KEY = 'dropbox_bear_gdrive_folder_id';
 const GDRIVE_FOLDER_NAME_KEY = 'dropbox_bear_gdrive_folder_name';
+const FC_REVIEWED_KEY = 'dropbox_bear_fc_reviewed';
+const TAGS_SECTION_COLLAPSED_KEY = 'dropbox_bear_tags_collapsed';
+const MINI_CAL_COLLAPSED_KEY = 'dropbox_bear_minical_collapsed';
 
 marked.setOptions({
   gfm: true,
@@ -146,6 +183,18 @@ interface AppState {
   mobilePane: 'sidebar' | 'list' | 'editor';
   hideSidebar: boolean;
   hideList: boolean;
+  projectStatusFilter: 'all' | 'active' | 'completed';
+  taskFilterMode: TaskFilterMode;
+  calendarYear: number;
+  calendarMonth: number;
+  calendarSelectedDate: string;
+  calendarViewMode: 'month' | 'day';
+  calendarFilters: CalendarFilters;
+  miniCalYear: number;
+  miniCalMonth: number;
+  tagsSectionCollapsed: boolean;
+  miniCalCollapsed: boolean;
+  flashcards: FlashcardStudyState;
 }
 
 function loadStringSet(key: string, fallback: string[] = []): Set<string> {
@@ -201,6 +250,9 @@ function getInitialSortOrder(): SortOrder {
   return 'modified-desc';
 }
 
+const initialToday = todayPlainDate();
+const initialYM = parseInitialCalendarYM(initialToday);
+
 const state: AppState = {
   mode: 'auth',
   authTab: 'dropbox',
@@ -228,6 +280,31 @@ const state: AppState = {
   mobilePane: 'list',
   hideSidebar: localStorage.getItem(HIDE_SIDEBAR_KEY) === 'true',
   hideList: localStorage.getItem(HIDE_LIST_KEY) === 'true',
+  projectStatusFilter: 'all',
+  taskFilterMode: 'active',
+  calendarYear: initialYM.year,
+  calendarMonth: initialYM.month,
+  calendarSelectedDate: initialToday,
+  calendarViewMode: 'month',
+  calendarFilters: {
+    showSpans: true,
+    showTasks: true,
+    showTargetDates: true,
+    showCompleted: false,
+  },
+  miniCalYear: initialYM.year,
+  miniCalMonth: initialYM.month,
+  tagsSectionCollapsed: localStorage.getItem(TAGS_SECTION_COLLAPSED_KEY) === 'true',
+  miniCalCollapsed: localStorage.getItem(MINI_CAL_COLLAPSED_KEY) === 'true',
+  flashcards: {
+    selectedDeckId: null,
+    searchQuery: '',
+    shuffle: false,
+    cardOrder: [],
+    currentIndex: 0,
+    flipped: false,
+    reviewedIds: loadStringSet(FC_REVIEWED_KEY),
+  },
 };
 
 const noteIndex = new NoteIndex();
@@ -245,7 +322,32 @@ const INSIDE_PANEL_OPEN_KEY = 'dropbox_bear_inside_panel_open';
 const READ_TOC_COLLAPSED_KEY = 'dropbox_bear_read_toc_collapsed';
 let bearEditor: BearEditor | null = null;
 let canvasEditor: CanvasEditor | null = null;
-let newFileKind: 'markdown' | 'canvas' = 'markdown';
+const inNoteFind = new InNoteFindController({
+  getEditor: () => bearEditor,
+  getReadPreviewEl: () => document.getElementById('markdown-preview'),
+  isReadMode: () => state.editorMode === 'preview',
+  onExpandReadSectionForElement: (el) => {
+    const preview = document.getElementById('markdown-preview');
+    if (!preview) return;
+    let cur: Element | null = el;
+    while (cur && cur.parentElement !== preview) {
+      cur = cur.parentElement;
+    }
+    if (!cur || !cur.classList.contains('section-hidden')) return;
+    // Expand any preceding collapsed headings
+    const children = Array.from(preview.children) as HTMLElement[];
+    const idx = children.indexOf(cur as HTMLElement);
+    for (let i = idx - 1; i >= 0; i--) {
+      const h = children[i];
+      if (/^H[1-6]$/.test(h.tagName) && h.dataset.collapsed === 'true') {
+        h.dataset.collapsed = 'false';
+        h.querySelector('.heading-collapse-btn')?.setAttribute('aria-expanded', 'true');
+      }
+    }
+    recomputeHeadingVisibility(preview);
+  },
+});
+let newFileKind: 'markdown' | 'text' | 'canvas' = 'markdown';
 let insidePanelOpen = (() => {
   try {
     return localStorage.getItem(INSIDE_PANEL_OPEN_KEY) !== 'false';
@@ -503,6 +605,7 @@ async function syncWithGoogleDrive(forceFull = false): Promise<void> {
     );
     state.folders = getDiscoveredDriveFolders();
     ({ selectionChanged, selectedContentChangedRemotely } = mergeSyncedNotes(notes));
+    await saveCachedDriveNotes(state.notes, state.gdriveFolderId, state.folders);
     state.syncMessage = null;
   } catch (err) {
     state.syncMessage = err instanceof Error ? err.message : String(err);
@@ -515,7 +618,9 @@ async function syncWithGoogleDrive(forceFull = false): Promise<void> {
 function downloadNoteAsFile(note: Note): void {
   const mime = isCanvasFile(note.name)
     ? 'application/json;charset=utf-8'
-    : 'text/markdown;charset=utf-8';
+    : isTextFile(note.name)
+      ? 'text/plain;charset=utf-8'
+      : 'text/markdown;charset=utf-8';
   const blob = new Blob([note.content], { type: mime });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -699,6 +804,7 @@ async function performSaveCurrentNote(overwrite: boolean): Promise<void> {
     try {
       const updated = await saveDriveNote(snapshotNote);
       applySavedMetadata(targetPath, snapshotContent, updated);
+      await saveCachedDriveNote(updated);
       renderNoteListOnly();
     } catch (err) {
       if (state.selectedNotePath === targetPath) {
@@ -804,8 +910,15 @@ function flushPendingEditUi(): void {
   }
 
   const listNeedsFullRefresh =
-    (delta.tagsChanged && (state.filter.kind === 'tag' || state.filter.kind === 'untagged')) ||
-    (delta.todoChanged && state.filter.kind === 'todo') ||
+    (delta.tagsChanged &&
+      (state.filter.kind === 'tag' ||
+        state.filter.kind === 'untagged' ||
+        state.filter.kind === 'projects')) ||
+    (delta.todoChanged &&
+      (state.filter.kind === 'tasks' ||
+        state.filter.kind === 'projects' ||
+        state.filter.kind === 'calendar' ||
+        state.filter.kind === 'flashcards')) ||
     (delta.titleChanged && (state.sortOrder === 'title-asc' || state.sortOrder === 'title-desc')) ||
     Boolean(state.searchQuery.trim());
 
@@ -817,11 +930,132 @@ function flushPendingEditUi(): void {
 
   if (state.selectedNotePath === liveNote.pathLower) {
     renderEditorFooterTags(liveNote);
+    renderProjectSummaryStrip(liveNote);
     if (delta.titleChanged) {
       renderNoteBreadcrumbs(liveNote);
       renderBacklinksPanel(liveNote);
     }
   }
+}
+
+async function persistNoteDirectly(note: Note): Promise<void> {
+  const targetPath = note.pathLower;
+  const snapshotContent = note.content;
+  const snapshotNote: Note = { ...note };
+
+  if (state.mode === 'demo' || (state.mode === 'local' && !state.localWritable)) {
+    note.serverModified = new Date().toISOString();
+    dirtyNotePaths.delete(targetPath);
+    if (state.selectedNotePath === targetPath) {
+      state.saveState = 'saved';
+      updateSaveBadge();
+    }
+    return;
+  }
+
+  try {
+    if (state.mode === 'local') {
+      const updated = await saveLocalNote(snapshotNote);
+      applySavedMetadata(targetPath, snapshotContent, updated);
+    } else if (state.mode === 'gdrive') {
+      const updated = await saveDriveNote(snapshotNote);
+      applySavedMetadata(targetPath, snapshotContent, updated);
+      await saveCachedDriveNote(updated);
+    } else if (state.mode === 'dropbox') {
+      const updated = await uploadNote(snapshotNote.pathDisplay, snapshotContent, {
+        rev: snapshotNote.rev || undefined,
+      });
+      applySavedMetadata(targetPath, snapshotContent, updated);
+      await saveCachedNote(updated);
+    }
+  } catch (err) {
+    state.syncMessage = err instanceof Error ? err.message : String(err);
+    renderSyncBanner();
+  }
+}
+
+async function toggleTaskInNote(
+  notePathLower: string,
+  lineNumber: number,
+  nextStatus: TaskStatus,
+): Promise<void> {
+  const note = noteIndex.getByPath(notePathLower);
+  if (!note) return;
+
+  const updatedContent = updateTaskStatusInContent(note.content, lineNumber, nextStatus);
+  if (updatedContent === null || updatedContent === note.content) return;
+
+  note.content = updatedContent;
+  note.title = extractNoteTitle(note.content, note.name);
+  note.snippet = extractNoteSnippet(note.content, note.title, note.name);
+  note.tags = extractTags(note.content, note.name);
+  dirtyNotePaths.add(note.pathLower);
+  noteIndex.updateNote(note);
+
+  // Sync open editor or Read preview if this note is currently open
+  if (
+    state.selectedNotePath === note.pathLower &&
+    state.filter.kind !== 'calendar' &&
+    state.filter.kind !== 'flashcards'
+  ) {
+    if (bearEditor && state.editorMode !== 'preview' && !isCanvasFile(note.name)) {
+      bearEditor.setDoc(updatedContent);
+    } else if (state.editorMode === 'preview' && !isCanvasFile(note.name)) {
+      void updatePreview(updatedContent);
+    }
+    renderProjectSummaryStrip(note);
+    renderEditorFooterTags(note);
+  }
+
+  renderSidebarOnly();
+  renderNoteListOnly();
+  if (state.filter.kind === 'calendar') {
+    renderEditorPaneOnly();
+  }
+
+  await persistNoteDirectly(note);
+}
+
+async function openNoteAtLine(notePathLower: string, lineNumber?: number): Promise<void> {
+  const switchingFromSpecialMain =
+    state.filter.kind === 'calendar' || state.filter.kind === 'flashcards';
+  if (switchingFromSpecialMain) {
+    state.filter = { kind: 'all' };
+    state.searchQuery = '';
+  }
+
+  const wasSame = state.selectedNotePath === notePathLower && !switchingFromSpecialMain;
+  await navigateToNote(notePathLower, { resetFilter: switchingFromSpecialMain });
+
+  if (lineNumber && lineNumber > 0) {
+    // Switch out of preview if needed so line scroll works smoothly, or scroll in editor
+    if (state.editorMode === 'preview') {
+      state.editorMode = 'live';
+      localStorage.setItem(EDITOR_MODE_KEY, 'live');
+      renderEditorPaneOnly();
+    } else if (wasSame) {
+      // already mounted
+    }
+    requestAnimationFrame(() => {
+      bearEditor?.scrollToLine(lineNumber);
+    });
+  }
+}
+
+async function createOrOpenDailyNote(dateIso: string): Promise<void> {
+  const existing = noteIndex.getDailyNotesByDate(dateIso);
+  if (existing.length > 0) {
+    await openNoteAtLine(existing[0].pathLower);
+    return;
+  }
+  await flushPendingSave();
+  state.filter = { kind: 'all' };
+  state.searchQuery = '';
+  const starter = `# ${dateIso}\n\n#daily/${dateIso}\n\n## Tasks\n- [ ] \n\n## Notes\n\n`;
+  await createNewNote(`${dateIso}.md`, `#daily/${dateIso}`, 'markdown', undefined, starter);
+  renderSidebarOnly();
+  renderNoteListOnly();
+  renderEditorPaneOnly();
 }
 
 function applyNoteEdit(notePath: string, val: string): Note | null {
@@ -856,18 +1090,23 @@ function scheduleAutosave(): void {
 async function createNewNote(
   rawTitle: string,
   rawTags: string,
-  kind: 'markdown' | 'canvas' = 'markdown',
+  kind: 'markdown' | 'text' | 'canvas' = 'markdown',
   targetFolderOverride?: string,
-): Promise<void> {
-  const inferredCanvas = kind === 'canvas' || /\.canvas$/i.test(rawTitle.trim());
+  contentOverride?: string,
+): Promise<Note | null> {
+  const trimmedRaw = rawTitle.trim();
+  const inferredCanvas = kind === 'canvas' || /\.canvas$/i.test(trimmedRaw);
+  const inferredText = !inferredCanvas && (kind === 'text' || /\.txt$/i.test(trimmedRaw));
   const cleanTitle =
-    rawTitle.trim().replace(/\.(md|markdown|canvas)$/i, '') ||
+    trimmedRaw.replace(/\.(md|markdown|txt|canvas)$/i, '') ||
     (inferredCanvas ? 'Untitled Canvas' : 'Untitled Note');
-  const ext = inferredCanvas ? '.canvas' : '.md';
+  const ext = inferredCanvas ? '.canvas' : inferredText ? '.txt' : '.md';
   const safeFilename = cleanTitle.replace(/[\\/:*?"<>|]/g, '-') + ext;
 
   let initialContent: string;
-  if (inferredCanvas) {
+  if (contentOverride !== undefined) {
+    initialContent = contentOverride;
+  } else if (inferredCanvas) {
     const starterText = rawTags.trim()
       ? `# ${cleanTitle}\n\n${rawTags.trim()}`
       : `# ${cleanTitle}\n\nDouble-click to edit`;
@@ -889,6 +1128,9 @@ async function createNewNote(
       null,
       2,
     );
+  } else if (inferredText) {
+    const tagsLine = rawTags.trim() ? `\n\n${rawTags.trim()}` : '';
+    initialContent = `${cleanTitle}${tagsLine}\n\n`;
   } else {
     const tagsLine = rawTags.trim() ? `\n\n${rawTags.trim()}` : '';
     initialContent = `# ${cleanTitle}${tagsLine}\n\n`;
@@ -943,7 +1185,7 @@ async function createNewNote(
       tags: extractTags(initialContent, safeFilename),
     };
     commitCreatedNote(note);
-    return;
+    return note;
   }
 
   if (state.mode === 'local') {
@@ -951,11 +1193,12 @@ async function createNewNote(
     try {
       const created = await createLocalNote(safeFilename, initialContent, targetFolderOverride);
       commitCreatedNote(created);
+      return created;
     } catch (err) {
       state.syncMessage = err instanceof Error ? err.message : String(err);
       renderSyncBanner();
+      return null;
     }
-    return;
   }
 
   if (state.mode === 'gdrive') {
@@ -966,12 +1209,14 @@ async function createNewNote(
         : state.gdriveFolderId;
       const folderLabel = targetFolderOverride ? folder : state.gdriveFolderName;
       const created = await createDriveNote(parentId, folderLabel, safeFilename, initialContent);
+      await saveCachedDriveNote(created);
       commitCreatedNote(created);
+      return created;
     } catch (err) {
       state.syncMessage = err instanceof Error ? err.message : String(err);
       renderSyncBanner();
+      return null;
     }
-    return;
   }
 
   state.saveState = 'saving';
@@ -979,9 +1224,11 @@ async function createNewNote(
     const created = await uploadNote(targetPath, initialContent);
     await saveCachedNote(created);
     commitCreatedNote(created);
+    return created;
   } catch (err) {
     state.syncMessage = err instanceof Error ? err.message : String(err);
     renderSyncBanner();
+    return null;
   }
 }
 
@@ -1043,6 +1290,7 @@ async function deleteSelectedNote(): Promise<void> {
   } else if (state.mode === 'gdrive') {
     try {
       await deleteDriveNote(note.id);
+      await deleteCachedDriveNote(note.pathLower);
     } catch (err) {
       state.syncMessage = err instanceof Error ? err.message : String(err);
       renderSyncBanner();
@@ -1155,7 +1403,7 @@ function openSettingsDialog(): void {
   dialog.showModal();
 }
 
-function setNewFileKind(kind: 'markdown' | 'canvas'): void {
+function setNewFileKind(kind: 'markdown' | 'text' | 'canvas'): void {
   newFileKind = kind;
   const dialog = document.getElementById('new-note-dialog');
   if (!dialog) return;
@@ -1165,9 +1413,15 @@ function setNewFileKind(kind: 'markdown' | 'canvas'): void {
   const titleEl = document.getElementById('new-note-title');
   const submitBtn = document.getElementById('new-note-submit-btn');
   const nameInput = document.getElementById('new-note-name') as HTMLInputElement | null;
-  if (titleEl) titleEl.textContent = kind === 'canvas' ? 'New Canvas' : 'New Note';
-  if (submitBtn) submitBtn.textContent = kind === 'canvas' ? 'Create Canvas' : 'Create Note';
-  if (nameInput) nameInput.placeholder = kind === 'canvas' ? 'System Diagram' : 'Project Ideas';
+  if (titleEl) {
+    titleEl.textContent = kind === 'canvas' ? 'New Canvas' : kind === 'text' ? 'New Text File' : 'New Note';
+  }
+  if (submitBtn) {
+    submitBtn.textContent = kind === 'canvas' ? 'Create Canvas' : kind === 'text' ? 'Create Text File' : 'Create Note';
+  }
+  if (nameInput) {
+    nameInput.placeholder = kind === 'canvas' ? 'System Diagram' : kind === 'text' ? 'Scratchpad' : 'Project Ideas';
+  }
 }
 
 function openNewNoteDialog(): void {
@@ -1435,6 +1689,7 @@ function wireDialogs(): void {
     }
     if (state.mode === 'gdrive') {
       settingsDialog.close();
+      await clearDriveCache();
       dirtyNotePaths.clear();
       state.notes = [];
       state.folders = [];
@@ -1469,6 +1724,7 @@ function wireDialogs(): void {
     } else if (state.mode === 'gdrive') {
       clearGoogleToken();
       clearDriveRuntimeCaches();
+      await clearDriveCache();
     } else {
       clearTokens();
       await clearCache();
@@ -1490,7 +1746,7 @@ function wireDialogs(): void {
   const newNoteCancel = document.getElementById('new-note-cancel-btn') as HTMLButtonElement;
   for (const btn of newNoteDialog.querySelectorAll<HTMLButtonElement>('[data-new-file-kind]')) {
     btn.addEventListener('click', () => {
-      setNewFileKind((btn.dataset.newFileKind as 'markdown' | 'canvas') || 'markdown');
+      setNewFileKind((btn.dataset.newFileKind as 'markdown' | 'text' | 'canvas') || 'markdown');
     });
   }
   newNoteCancel.addEventListener('click', () => newNoteDialog.close());
@@ -1560,10 +1816,10 @@ function renderAuthScreen(): void {
       <div class="auth-card">
         <div class="auth-brand">
           <div class="auth-logo">𖠅</div>
-          <h1>Dropbox Bear</h1>
+          <h1>Antler</h1>
         </div>
         <p class="auth-subtitle">
-          A private, Bear-style Markdown workspace for <strong>Dropbox</strong>, <strong>Google Drive</strong>, or a <strong>Local Folder</strong>.
+          Connect and organize your thoughts, projects, and tasks across <strong>Dropbox</strong>, <strong>Google Drive</strong>, or a <strong>Local Folder</strong>.
         </p>
 
         ${state.authError ? `<div class="auth-error" role="alert">${escapeHtml(state.authError)}</div>` : ''}
@@ -1697,10 +1953,7 @@ function renderAuthScreen(): void {
       state.authError = null;
       await requestGoogleAccessToken(idInput.value, 'select_account');
       state.mode = 'gdrive';
-      state.notes = [];
-      state.folders = [];
-      syncNoteIndex();
-      state.selectedNotePath = null;
+      await hydrateDriveFromCache();
       renderApp();
       getGoogleDriveAccount()
         .then((acc) => {
@@ -1709,7 +1962,7 @@ function renderAuthScreen(): void {
         .catch(() => {
           // non-fatal
         });
-      await syncWithGoogleDrive(true);
+      await syncWithGoogleDrive(false);
     } catch (err) {
       state.authError = err instanceof Error ? err.message : String(err);
       renderAuthScreen();
@@ -1790,8 +2043,11 @@ function renderTagTreeHtml(nodes: TagNode[], depth = 0): string {
 
 function getFilterHeading(): string {
   if (state.filter.kind === 'all') return 'All Notes';
+  if (state.filter.kind === 'projects') return 'Projects';
+  if (state.filter.kind === 'tasks') return 'Tasks';
+  if (state.filter.kind === 'calendar') return 'Calendar';
+  if (state.filter.kind === 'flashcards') return 'Flashcards';
   if (state.filter.kind === 'starred') return 'Starred';
-  if (state.filter.kind === 'todo') return 'Todo';
   if (state.filter.kind === 'untagged') return 'Untagged';
   return `#${state.filter.tag}`;
 }
@@ -2018,6 +2274,9 @@ async function updatePreview(markdown: string): Promise<void> {
 
   // 6. Wire collapsible headings & Table of Contents in Read view
   setupReadHeadingsAndToc(preview);
+
+  // 7. Re-apply in-note find highlights if find bar is open
+  inNoteFind.refreshReadHighlightsIfOpen();
 }
 
 function recomputeHeadingVisibility(preview: HTMLElement): void {
@@ -2190,10 +2449,499 @@ function getVirtualListState() {
   };
 }
 
-function renderNoteListOnly(preFiltered?: Note[]): void {
-  if (!virtualNoteList) return;
+function renderMiniCalendarOnly(): void {
+  const host = document.getElementById('sidebar-mini-calendar');
+  if (!host) return;
+  if (state.filter.kind === 'calendar') {
+    host.hidden = true;
+    host.innerHTML = '';
+    return;
+  }
+  host.hidden = false;
+  host.innerHTML = buildMiniCalendarHtml(
+    state.miniCalYear,
+    state.miniCalMonth,
+    state.calendarSelectedDate,
+    noteIndex.getCalendarActiveDates(),
+    state.miniCalCollapsed,
+  );
+
+  const toggleMiniCal = () => {
+    state.miniCalCollapsed = !state.miniCalCollapsed;
+    try {
+      localStorage.setItem(MINI_CAL_COLLAPSED_KEY, String(state.miniCalCollapsed));
+    } catch {
+      // ignore
+    }
+    renderMiniCalendarOnly();
+  };
+
+  document.getElementById('mini-cal-toggle-btn')?.addEventListener('click', toggleMiniCal);
+
+  document.getElementById('mini-cal-prev')?.addEventListener('click', () => {
+    const next = addMonths(state.miniCalYear, state.miniCalMonth, -1);
+    state.miniCalYear = next.year;
+    state.miniCalMonth = next.month;
+    renderMiniCalendarOnly();
+  });
+
+  document.getElementById('mini-cal-next')?.addEventListener('click', () => {
+    const next = addMonths(state.miniCalYear, state.miniCalMonth, 1);
+    state.miniCalYear = next.year;
+    state.miniCalMonth = next.month;
+    renderMiniCalendarOnly();
+  });
+
+  document.getElementById('mini-cal-open-btn')?.addEventListener('click', () => {
+    if (state.miniCalCollapsed) {
+      toggleMiniCal();
+      return;
+    }
+    state.calendarYear = state.miniCalYear;
+    state.calendarMonth = state.miniCalMonth;
+    state.calendarViewMode = 'month';
+    applyFilter({ kind: 'calendar' });
+  });
+
+  for (const dayBtn of host.querySelectorAll<HTMLButtonElement>('[data-mini-cal-date]')) {
+    dayBtn.addEventListener('click', () => {
+      const iso = dayBtn.dataset.miniCalDate!;
+      const p = parsePlainDate(iso);
+      if (p) {
+        state.calendarYear = p.year;
+        state.calendarMonth = p.month;
+        state.miniCalYear = p.year;
+        state.miniCalMonth = p.month;
+      }
+      state.calendarSelectedDate = iso;
+      state.calendarViewMode = 'day';
+      applyFilter({ kind: 'calendar' });
+    });
+  }
+}
+
+function getCalendarContext(): CalendarRenderContext {
+  return {
+    year: state.calendarYear,
+    month: state.calendarMonth,
+    selectedDate: state.calendarSelectedDate,
+    viewMode: state.calendarViewMode,
+    filters: state.calendarFilters,
+    spans: noteIndex.getAllSpans(),
+    tasks: noteIndex.getAllTasks(),
+    targetMarkers: noteIndex.getAllTargetMarkers(),
+    dailyNotesMap: noteIndex.getAllDailyNotesMap(),
+  };
+}
+
+function shuffleIds(ids: string[]): string[] {
+  const arr = [...ids];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function getActiveFlashcardDeck(): FlashcardDeck | null {
+  const decks = noteIndex.getFlashcardDecks();
+  if (decks.length === 0) {
+    state.flashcards.selectedDeckId = null;
+    state.flashcards.cardOrder = [];
+    return null;
+  }
+  let deck = decks.find((d) => d.id === state.flashcards.selectedDeckId) ?? null;
+  if (!deck) {
+    deck = decks[0];
+    state.flashcards.selectedDeckId = deck.id;
+    state.flashcards.currentIndex = 0;
+    state.flashcards.flipped = false;
+    state.flashcards.cardOrder = state.flashcards.shuffle
+      ? shuffleIds(deck.cards.map((c) => c.id))
+      : deck.cards.map((c) => c.id);
+  }
+  return deck;
+}
+
+function getOrderedCardsForDeck(deck: FlashcardDeck): FlashcardItem[] {
+  const byId = new Map(deck.cards.map((c) => [c.id, c]));
+  const existingValid = state.flashcards.cardOrder.filter((id) => byId.has(id));
+  const missing = deck.cards.map((c) => c.id).filter((id) => !existingValid.includes(id));
+  const nextOrder =
+    existingValid.length === 0
+      ? state.flashcards.shuffle
+        ? shuffleIds(deck.cards.map((c) => c.id))
+        : deck.cards.map((c) => c.id)
+      : [...existingValid, ...missing];
+  state.flashcards.cardOrder = nextOrder;
+  return nextOrder.map((id) => byId.get(id)!).filter(Boolean);
+}
+
+function wireCommonListHeaderControls(mode: 'notes' | 'projects' | 'tasks' | 'flashcards'): void {
+  document.getElementById('new-note-btn')?.addEventListener('click', openNewNoteDialog);
+  document.getElementById('dismiss-banner-btn')?.addEventListener('click', () => {
+    state.syncMessage = null;
+    renderSyncBanner();
+  });
+  document.getElementById('mobile-to-sidebar')?.addEventListener('click', () => {
+    state.mobilePane = 'sidebar';
+    const ws = appRoot.querySelector<HTMLElement>('.workspace');
+    if (ws) ws.dataset.mobilePane = 'sidebar';
+  });
+
+  const sortSelect = document.getElementById('sort-select') as HTMLSelectElement | null;
+  sortSelect?.addEventListener('change', () => {
+    state.sortOrder = sortSelect.value as SortOrder;
+    try {
+      localStorage.setItem(SORT_ORDER_KEY, state.sortOrder);
+    } catch {
+      // ignore
+    }
+    renderNoteListOnly();
+  });
+
+  const searchInput = document.getElementById('search-input') as HTMLInputElement | null;
+  searchInput?.addEventListener('input', () => {
+    const val = searchInput.value;
+    if (mode === 'flashcards') {
+      state.flashcards.searchQuery = val;
+    } else {
+      state.searchQuery = val;
+    }
+    if (searchDebounceTimer !== null) {
+      window.clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
+    const rerun = () => {
+      renderNoteListOnly();
+      const refreshed = document.getElementById('search-input') as HTMLInputElement | null;
+      if (refreshed && document.activeElement !== refreshed) {
+        refreshed.focus();
+        refreshed.setSelectionRange(refreshed.value.length, refreshed.value.length);
+      }
+    };
+    if (!val.trim()) {
+      rerun();
+    } else {
+      searchDebounceTimer = window.setTimeout(() => {
+        searchDebounceTimer = null;
+        rerun();
+      }, 120);
+    }
+  });
+}
+
+function wireTaskCheckboxDelegation(container: HTMLElement): void {
+  container.addEventListener('click', (e) => {
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+
+    const toggleBtn = target.closest<HTMLButtonElement>('[data-toggle-task-path]');
+    if (toggleBtn && container.contains(toggleBtn)) {
+      e.stopPropagation();
+      const notePath = toggleBtn.dataset.toggleTaskPath!;
+      const lineNum = Number(toggleBtn.dataset.toggleTaskLine);
+      const curStatus = (toggleBtn.dataset.toggleTaskStatus as TaskStatus) || 'open';
+      const nextStatus = nextStatusForClick(curStatus, e.shiftKey);
+      void toggleTaskInNote(notePath, lineNum, nextStatus);
+      return;
+    }
+
+    const cyclePill = target.closest<HTMLElement>('[data-cycle-task]');
+    if (cyclePill && container.contains(cyclePill)) {
+      const row = cyclePill.closest('.task-row');
+      const btn = row?.querySelector<HTMLButtonElement>('[data-toggle-task-path]');
+      if (btn) {
+        e.stopPropagation();
+        const notePath = btn.dataset.toggleTaskPath!;
+        const lineNum = Number(btn.dataset.toggleTaskLine);
+        const curStatus = (btn.dataset.toggleTaskStatus as TaskStatus) || 'open';
+        void toggleTaskInNote(notePath, lineNum, nextStatusForClick(curStatus, true));
+        return;
+      }
+    }
+
+    const openTaskBtn = target.closest<HTMLElement>('[data-open-task-path]');
+    if (openTaskBtn && container.contains(openTaskBtn)) {
+      const notePath = openTaskBtn.dataset.openTaskPath!;
+      const lineNum = Number(openTaskBtn.dataset.openTaskLine);
+      void openNoteAtLine(notePath, Number.isFinite(lineNum) ? lineNum : undefined);
+      return;
+    }
+
+    const openNoteBtn = target.closest<HTMLElement>('[data-open-note-path]');
+    if (openNoteBtn && container.contains(openNoteBtn)) {
+      const notePath = openNoteBtn.dataset.openNotePath!;
+      const lineNum = Number(openNoteBtn.dataset.openNoteLine);
+      void openNoteAtLine(notePath, Number.isFinite(lineNum) ? lineNum : undefined);
+      return;
+    }
+  });
+}
+
+function renderStandardNoteListPane(pane: HTMLElement, preFiltered?: Note[]): void {
   const filtered = preFiltered ?? getFilteredNotes();
-  virtualNoteList.setData(filtered, getVirtualListState());
+
+  // Fast path: reuse mounted VirtualNoteList if standard list layout is already active
+  if (virtualNoteList && pane.dataset.listKind === 'notes') {
+    const heading = pane.querySelector<HTMLElement>('.list-heading');
+    if (heading) heading.textContent = getFilterHeading();
+    virtualNoteList.setData(filtered, getVirtualListState());
+    return;
+  }
+
+  if (virtualNoteList) {
+    virtualNoteList.destroy();
+    virtualNoteList = null;
+  }
+
+  pane.dataset.listKind = 'notes';
+  pane.innerHTML = `
+    <div class="list-header">
+      <div class="list-header-top">
+        <button type="button" class="icon-btn mobile-back-btn" id="mobile-to-sidebar" aria-label="Show tags">&lsaquo; Tags</button>
+        <h2 class="list-heading">${escapeHtml(getFilterHeading())}</h2>
+        <div class="list-header-actions">
+          <select id="sort-select" class="sort-select" aria-label="Sort notes" title="Sort notes">
+            <option value="modified-desc" ${state.sortOrder === 'modified-desc' ? 'selected' : ''}>Newest</option>
+            <option value="modified-asc" ${state.sortOrder === 'modified-asc' ? 'selected' : ''}>Oldest</option>
+            <option value="title-asc" ${state.sortOrder === 'title-asc' ? 'selected' : ''}>A &rarr; Z</option>
+            <option value="title-desc" ${state.sortOrder === 'title-desc' ? 'selected' : ''}>Z &rarr; A</option>
+          </select>
+          <button type="button" id="new-note-btn" class="icon-btn compose-btn" title="New Note (Cmd/Ctrl+N)" aria-label="New note">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="search-wrap">
+        <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input
+          id="search-input"
+          class="search-input"
+          type="search"
+          placeholder="Search notes..."
+          value="${escapeHtml(state.searchQuery)}"
+          aria-label="Search notes"
+        />
+      </div>
+    </div>
+    <div id="sync-banner" class="sync-banner" ${state.syncMessage ? '' : 'hidden'}>
+      <span>${escapeHtml(state.syncMessage ?? '')}</span>
+      <button type="button" id="dismiss-banner-btn" class="icon-btn" style="padding: 0 4px;" aria-label="Dismiss">&times;</button>
+    </div>
+    <div id="note-list" class="note-list"></div>
+  `;
+
+  wireCommonListHeaderControls('notes');
+
+  const listEl = document.getElementById('note-list');
+  if (listEl) {
+    virtualNoteList = new VirtualNoteList(listEl, {
+      onSelectNote: (pathLower) => {
+        void navigateToNote(pathLower);
+      },
+      onToggleThread: (pathLower) => {
+        if (state.expandedThreads.has(pathLower)) {
+          state.expandedThreads.delete(pathLower);
+        } else {
+          state.expandedThreads.add(pathLower);
+        }
+        saveStringSet(EXPANDED_THREADS_KEY, state.expandedThreads);
+        renderNoteListOnly();
+      },
+    });
+    virtualNoteList.setData(filtered, getVirtualListState());
+  }
+}
+
+function renderNoteListOnly(preFiltered?: Note[]): void {
+  const pane = document.getElementById('list-pane');
+  if (!pane) return;
+
+  if (
+    state.filter.kind === 'all' ||
+    state.filter.kind === 'starred' ||
+    state.filter.kind === 'untagged' ||
+    state.filter.kind === 'tag'
+  ) {
+    renderStandardNoteListPane(pane, preFiltered);
+    return;
+  }
+
+  // Destroy VirtualNoteList when switching to Projects / Tasks / Calendar / Flashcards middle pane
+  if (virtualNoteList) {
+    virtualNoteList.destroy();
+    virtualNoteList = null;
+  }
+
+  if (state.filter.kind === 'projects') {
+    pane.dataset.listKind = 'projects';
+    const projects = noteIndex.getProjects(
+      state.searchQuery,
+      state.sortOrder,
+      state.pinnedNotes,
+      state.projectStatusFilter,
+    );
+    pane.innerHTML = buildProjectsListHtml({
+      projects,
+      selectedNotePath: state.selectedNotePath,
+      pinnedNotes: state.pinnedNotes,
+      starredNotes: state.starredNotes,
+      searchQuery: state.searchQuery,
+      sortOrder: state.sortOrder,
+      statusFilter: state.projectStatusFilter,
+    });
+    renderSyncBanner();
+    wireCommonListHeaderControls('projects');
+
+    for (const chip of pane.querySelectorAll<HTMLButtonElement>('[data-project-status]')) {
+      chip.addEventListener('click', () => {
+        state.projectStatusFilter = chip.dataset.projectStatus as 'all' | 'active' | 'completed';
+        renderNoteListOnly();
+      });
+    }
+    const scrollEl = document.getElementById('projects-list-scroll');
+    scrollEl?.addEventListener('click', (e) => {
+      const card = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-project-path]');
+      if (card) {
+        void navigateToNote(card.dataset.projectPath!);
+      }
+    });
+    scrollEl?.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      const card = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-project-path]');
+      if (card) {
+        e.preventDefault();
+        void navigateToNote(card.dataset.projectPath!);
+      }
+    });
+    return;
+  }
+
+  if (state.filter.kind === 'tasks') {
+    pane.dataset.listKind = 'tasks';
+    pane.innerHTML = buildTasksListHtml({
+      tasks: noteIndex.getAllTasks(),
+      selectedNotePath: state.selectedNotePath,
+      searchQuery: state.searchQuery,
+      filterMode: state.taskFilterMode,
+    });
+    renderSyncBanner();
+    wireCommonListHeaderControls('tasks');
+
+    for (const chip of pane.querySelectorAll<HTMLButtonElement>('[data-task-filter]')) {
+      chip.addEventListener('click', () => {
+        state.taskFilterMode = chip.dataset.taskFilter as TaskFilterMode;
+        renderNoteListOnly();
+      });
+    }
+    const scrollEl = document.getElementById('tasks-list-scroll');
+    if (scrollEl) {
+      wireTaskCheckboxDelegation(scrollEl);
+    }
+    return;
+  }
+
+  if (state.filter.kind === 'calendar') {
+    pane.dataset.listKind = 'calendar';
+    pane.innerHTML = buildCalendarSidebarHtml(getCalendarContext());
+    renderSyncBanner();
+
+    document.getElementById('mobile-to-sidebar')?.addEventListener('click', () => {
+      state.mobilePane = 'sidebar';
+      const ws = appRoot.querySelector<HTMLElement>('.workspace');
+      if (ws) ws.dataset.mobilePane = 'sidebar';
+    });
+    document.getElementById('dismiss-banner-btn')?.addEventListener('click', () => {
+      state.syncMessage = null;
+      renderSyncBanner();
+    });
+    document.getElementById('cal-prev-month')?.addEventListener('click', () => {
+      const next = addMonths(state.calendarYear, state.calendarMonth, -1);
+      state.calendarYear = next.year;
+      state.calendarMonth = next.month;
+      renderNoteListOnly();
+      renderEditorPaneOnly();
+    });
+    document.getElementById('cal-next-month')?.addEventListener('click', () => {
+      const next = addMonths(state.calendarYear, state.calendarMonth, 1);
+      state.calendarYear = next.year;
+      state.calendarMonth = next.month;
+      renderNoteListOnly();
+      renderEditorPaneOnly();
+    });
+    document.getElementById('cal-today-btn')?.addEventListener('click', () => {
+      const t = todayPlainDate();
+      const ym = parseInitialCalendarYM(t);
+      state.calendarYear = ym.year;
+      state.calendarMonth = ym.month;
+      state.calendarSelectedDate = t;
+      renderNoteListOnly();
+      renderEditorPaneOnly();
+    });
+
+    const scrollEl = pane.querySelector<HTMLElement>('.cal-sidebar-scroll');
+    if (scrollEl) {
+      wireTaskCheckboxDelegation(scrollEl);
+      scrollEl.addEventListener('click', (e) => {
+        const dayBtn = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-cal-select-day]');
+        if (dayBtn) {
+          const iso = dayBtn.dataset.calSelectDay!;
+          const p = parsePlainDate(iso);
+          if (p) {
+            state.calendarYear = p.year;
+            state.calendarMonth = p.month;
+          }
+          state.calendarSelectedDate = iso;
+          state.calendarViewMode = 'day';
+          state.mobilePane = 'editor';
+          const ws = appRoot.querySelector<HTMLElement>('.workspace');
+          if (ws) ws.dataset.mobilePane = 'editor';
+          renderNoteListOnly();
+          renderEditorPaneOnly();
+        }
+      });
+    }
+    return;
+  }
+
+  if (state.filter.kind === 'flashcards') {
+    pane.dataset.listKind = 'flashcards';
+    const decks = noteIndex.getFlashcardDecks();
+    getActiveFlashcardDeck();
+    pane.innerHTML = buildFlashcardsDecksHtml(decks, state.flashcards);
+    renderSyncBanner();
+    wireCommonListHeaderControls('flashcards');
+
+    const scrollEl = document.getElementById('decks-list-scroll');
+    const selectDeck = (deckId: string) => {
+      const deck = decks.find((d) => d.id === deckId);
+      if (!deck) return;
+      state.flashcards.selectedDeckId = deck.id;
+      state.flashcards.currentIndex = 0;
+      state.flashcards.flipped = false;
+      state.flashcards.cardOrder = state.flashcards.shuffle
+        ? shuffleIds(deck.cards.map((c) => c.id))
+        : deck.cards.map((c) => c.id);
+      state.mobilePane = 'editor';
+      const ws = appRoot.querySelector<HTMLElement>('.workspace');
+      if (ws) ws.dataset.mobilePane = 'editor';
+      renderNoteListOnly();
+      renderEditorPaneOnly();
+    };
+    scrollEl?.addEventListener('click', (e) => {
+      const card = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-deck-id]');
+      if (card) selectDeck(card.dataset.deckId!);
+    });
+    scrollEl?.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      const card = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-deck-id]');
+      if (card) {
+        e.preventDefault();
+        selectDeck(card.dataset.deckId!);
+      }
+    });
+  }
 }
 
 function renderSidebarOnly(): void {
@@ -2207,18 +2955,41 @@ function renderSidebarOnly(): void {
 
   const counts = noteIndex.getCounts(state.starredNotes);
   const allCount = document.getElementById('count-all');
+  const projectsCount = document.getElementById('count-projects');
+  const tasksCount = document.getElementById('count-tasks');
+  const flashcardsCount = document.getElementById('count-flashcards');
   const starredCount = document.getElementById('count-starred');
-  const todoCount = document.getElementById('count-todo');
   const untaggedCount = document.getElementById('count-untagged');
+
   if (allCount) allCount.textContent = String(counts.all);
+  if (projectsCount) projectsCount.textContent = String(counts.projects);
+  if (tasksCount) tasksCount.textContent = String(counts.tasks);
+  if (flashcardsCount) flashcardsCount.textContent = String(counts.flashcards);
   if (starredCount) starredCount.textContent = String(counts.starred);
-  if (todoCount) todoCount.textContent = String(counts.todo);
   if (untaggedCount) untaggedCount.textContent = String(counts.untagged);
 
   document.getElementById('filter-all-btn')?.classList.toggle('active', state.filter.kind === 'all');
+  document.getElementById('filter-projects-btn')?.classList.toggle('active', state.filter.kind === 'projects');
+  document.getElementById('filter-tasks-btn')?.classList.toggle('active', state.filter.kind === 'tasks');
+  document.getElementById('filter-calendar-btn')?.classList.toggle('active', state.filter.kind === 'calendar');
+  document.getElementById('filter-flashcards-btn')?.classList.toggle('active', state.filter.kind === 'flashcards');
   document.getElementById('filter-starred-btn')?.classList.toggle('active', state.filter.kind === 'starred');
-  document.getElementById('filter-todo-btn')?.classList.toggle('active', state.filter.kind === 'todo');
   document.getElementById('filter-untagged-btn')?.classList.toggle('active', state.filter.kind === 'untagged');
+
+  renderMiniCalendarOnly();
+}
+
+function renderProjectSummaryStrip(note: Note): void {
+  const container = document.getElementById('project-summary-container');
+  if (!container) return;
+  const summary = noteIndex.getProjectSummary(note.pathLower);
+  if (!summary) {
+    container.hidden = true;
+    container.innerHTML = '';
+    return;
+  }
+  container.hidden = false;
+  container.innerHTML = buildProjectSummaryBannerHtml(summary);
 }
 
 function renderNoteBreadcrumbs(note: Note): void {
@@ -2373,6 +3144,7 @@ function renderNoteInsidePanel(
                 ? `
               <div class="segmented inside-kind-toggle" role="radiogroup" aria-label="File type">
                 <button type="button" data-inside-kind="markdown" class="active">.md</button>
+                <button type="button" data-inside-kind="text">.txt</button>
                 <button type="button" data-inside-kind="canvas">.canvas</button>
               </div>
             `
@@ -2460,11 +3232,11 @@ function renderNoteInsidePanel(
     const form = document.getElementById('inside-inline-form') as HTMLFormElement | null;
     const input = document.getElementById('inside-inline-input') as HTMLInputElement | null;
     const cancelBtn = document.getElementById('inside-inline-cancel');
-    let chosenKind: 'markdown' | 'canvas' = 'markdown';
+    let chosenKind: 'markdown' | 'text' | 'canvas' = 'markdown';
 
     for (const kBtn of container.querySelectorAll<HTMLButtonElement>('[data-inside-kind]')) {
       kBtn.addEventListener('click', () => {
-        chosenKind = (kBtn.dataset.insideKind as 'markdown' | 'canvas') || 'markdown';
+        chosenKind = (kBtn.dataset.insideKind as 'markdown' | 'text' | 'canvas') || 'markdown';
         for (const b of container.querySelectorAll<HTMLButtonElement>('[data-inside-kind]')) {
           b.classList.toggle('active', b.dataset.insideKind === chosenKind);
         }
@@ -2568,8 +3340,9 @@ function renderEditorFooterTags(note: Note): void {
 }
 
 function applyFilter(nextFilter: FilterSelection, ensureSelection = false): void {
+  const prevKind = state.filter.kind;
   state.filter = nextFilter;
-  state.mobilePane = 'list';
+  state.mobilePane = nextFilter.kind === 'calendar' || nextFilter.kind === 'flashcards' ? 'editor' : 'list';
 
   const ws = appRoot.querySelector<HTMLElement>('.workspace');
   if (!ws) {
@@ -2577,19 +3350,36 @@ function applyFilter(nextFilter: FilterSelection, ensureSelection = false): void
     return;
   }
 
-  ws.dataset.mobilePane = 'list';
-  const heading = ws.querySelector<HTMLElement>('.list-heading');
-  if (heading) heading.textContent = getFilterHeading();
+  ws.dataset.mobilePane = state.mobilePane;
 
-  const filtered = getFilteredNotes();
-  let selectionChanged = false;
-  if (ensureSelection && !filtered.some((n) => n.pathLower === state.selectedNotePath)) {
-    state.selectedNotePath = filtered[0]?.pathLower ?? null;
-    selectionChanged = true;
+  const prevSpecialMain = prevKind === 'calendar' || prevKind === 'flashcards';
+  const nextSpecialMain = nextFilter.kind === 'calendar' || nextFilter.kind === 'flashcards';
+
+  let selectionChanged = prevSpecialMain !== nextSpecialMain || nextSpecialMain;
+
+  if (!nextSpecialMain) {
+    if (nextFilter.kind === 'projects') {
+      const projects = noteIndex.getProjects(
+        state.searchQuery,
+        state.sortOrder,
+        state.pinnedNotes,
+        state.projectStatusFilter,
+      );
+      if (ensureSelection && !projects.some((p) => p.note.pathLower === state.selectedNotePath)) {
+        state.selectedNotePath = projects[0]?.note.pathLower ?? null;
+        selectionChanged = true;
+      }
+    } else if (nextFilter.kind !== 'tasks') {
+      const filtered = getFilteredNotes();
+      if (ensureSelection && !filtered.some((n) => n.pathLower === state.selectedNotePath)) {
+        state.selectedNotePath = filtered[0]?.pathLower ?? null;
+        selectionChanged = true;
+      }
+    }
   }
 
   renderSidebarOnly();
-  renderNoteListOnly(filtered);
+  renderNoteListOnly();
   if (selectionChanged) {
     renderEditorPaneOnly();
   }
@@ -2599,7 +3389,8 @@ async function navigateToNote(
   targetPath: string,
   options: { resetFilter?: boolean } = {},
 ): Promise<void> {
-  if (targetPath === state.selectedNotePath && !options.resetFilter) {
+  const wasSpecialMain = state.filter.kind === 'calendar' || state.filter.kind === 'flashcards';
+  if (targetPath === state.selectedNotePath && !options.resetFilter && !wasSpecialMain) {
     if (state.mobilePane !== 'editor') {
       state.mobilePane = 'editor';
       const ws = appRoot.querySelector<HTMLElement>('.workspace');
@@ -2615,7 +3406,7 @@ async function navigateToNote(
 
   const ws = appRoot.querySelector<HTMLElement>('.workspace');
   if (!ws) {
-    if (options.resetFilter) {
+    if (options.resetFilter || wasSpecialMain) {
       state.filter = { kind: 'all' };
       state.searchQuery = '';
     }
@@ -2625,22 +3416,20 @@ async function navigateToNote(
 
   ws.dataset.mobilePane = 'editor';
 
-  if (options.resetFilter) {
+  if (options.resetFilter || wasSpecialMain) {
     state.filter = { kind: 'all' };
     state.searchQuery = '';
-    const searchInput = document.getElementById('search-input') as HTMLInputElement | null;
-    if (searchInput) searchInput.value = '';
-    const heading = ws.querySelector<HTMLElement>('.list-heading');
-    if (heading) heading.textContent = getFilterHeading();
     renderSidebarOnly();
     renderNoteListOnly();
     virtualNoteList?.scrollToNote(targetPath);
-  } else {
-    const updatedInPlace = virtualNoteList?.setSelectedPath(targetPath) ?? false;
+  } else if (virtualNoteList) {
+    const updatedInPlace = virtualNoteList.setSelectedPath(targetPath);
     if (!updatedInPlace) {
       renderNoteListOnly();
     }
-    virtualNoteList?.scrollToNote(targetPath);
+    virtualNoteList.scrollToNote(targetPath);
+  } else {
+    renderNoteListOnly();
   }
 
   renderEditorPaneOnly();
@@ -2777,11 +3566,20 @@ function buildEditorPaneHtml(activeNote: Note | null): string {
           `
           }
         </div>
+        <button
+          type="button"
+          id="find-in-note-btn"
+          class="icon-btn"
+          title="Find in Note (Cmd/Ctrl+F)"
+          aria-label="Find in note"
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        </button>
         <button type="button" id="save-now-btn" class="icon-btn save-action-btn" title="${
           state.mode === 'local' && !state.localWritable
-            ? `Download edited ${activeIsCanvas ? '.canvas' : '.md'} file`
+            ? `Download edited ${activeIsCanvas ? '.canvas' : isTextFile(activeNote.name) ? '.txt' : '.md'} file`
             : 'Save (Cmd/Ctrl+S)'
-        }">${state.mode === 'local' && !state.localWritable ? (activeIsCanvas ? 'Download .canvas' : 'Download .md') : 'Save'}</button>
+        }">${state.mode === 'local' && !state.localWritable ? (activeIsCanvas ? 'Download .canvas' : isTextFile(activeNote.name) ? 'Download .txt' : 'Download .md') : 'Save'}</button>
         <button
           type="button"
           id="pin-note-btn"
@@ -2808,7 +3606,10 @@ function buildEditorPaneHtml(activeNote: Note | null): string {
       </div>
     </div>
 
+    ${activeIsCanvas ? '' : buildInNoteFindBarHtml()}
+
     <div id="note-breadcrumbs" class="note-breadcrumbs" hidden></div>
+    <div id="project-summary-container" hidden></div>
 
     <div class="editor-body ${activeIsCanvas && state.editorMode !== 'source' ? 'is-canvas' : ''}" data-mode="${state.editorMode}">
       ${
@@ -2847,12 +3648,20 @@ function wireEditorPane(activeNote: Note | null): void {
 
   updateSaveBadge();
   renderNoteBreadcrumbs(activeNote);
+  renderProjectSummaryStrip(activeNote);
   renderNoteInsidePanel(activeNote);
   renderEditorFooterTags(activeNote);
   renderBacklinksPanel(activeNote);
 
   document.getElementById('toggle-focus-btn')?.addEventListener('click', toggleFocusMode);
   document.getElementById('toggle-sidebar-btn')?.addEventListener('click', toggleSidebarPane);
+  document.getElementById('find-in-note-btn')?.addEventListener('click', () => {
+    if (inNoteFind.open) {
+      inNoteFind.closeFind(true);
+    } else {
+      inNoteFind.openFind();
+    }
+  });
 
   for (const modeBtn of appRoot.querySelectorAll<HTMLButtonElement>('[data-editor-mode]')) {
     modeBtn.addEventListener('click', () => {
@@ -2985,6 +3794,217 @@ function wireEditorPane(activeNote: Note | null): void {
   if (!activeIsCanvas && state.editorMode === 'preview') {
     void updatePreview(activeNote.content);
   }
+
+  if (!activeIsCanvas) {
+    inNoteFind.bindDomAndRefresh();
+  }
+}
+
+function wireCalendarMainPane(pane: HTMLElement): void {
+  document.getElementById('mobile-to-list')?.addEventListener('click', () => {
+    state.mobilePane = 'list';
+    const ws = appRoot.querySelector<HTMLElement>('.workspace');
+    if (ws) ws.dataset.mobilePane = 'list';
+  });
+
+  for (const btn of pane.querySelectorAll<HTMLButtonElement>('[data-cal-view]')) {
+    btn.addEventListener('click', () => {
+      state.calendarViewMode = btn.dataset.calView as 'month' | 'day';
+      renderEditorPaneOnly();
+    });
+  }
+
+  for (const chk of pane.querySelectorAll<HTMLInputElement>('[data-cal-filter]')) {
+    chk.addEventListener('change', () => {
+      const key = chk.dataset.calFilter as keyof CalendarFilters;
+      state.calendarFilters[key] = chk.checked;
+      renderNoteListOnly();
+      renderEditorPaneOnly();
+    });
+  }
+
+  document.getElementById('cal-prev-day')?.addEventListener('click', () => {
+    state.calendarSelectedDate = addDays(state.calendarSelectedDate, -1);
+    const p = parsePlainDate(state.calendarSelectedDate);
+    if (p) {
+      state.calendarYear = p.year;
+      state.calendarMonth = p.month;
+    }
+    renderNoteListOnly();
+    renderEditorPaneOnly();
+  });
+
+  document.getElementById('cal-next-day')?.addEventListener('click', () => {
+    state.calendarSelectedDate = addDays(state.calendarSelectedDate, 1);
+    const p = parsePlainDate(state.calendarSelectedDate);
+    if (p) {
+      state.calendarYear = p.year;
+      state.calendarMonth = p.month;
+    }
+    renderNoteListOnly();
+    renderEditorPaneOnly();
+  });
+
+  document.getElementById('cal-day-today')?.addEventListener('click', () => {
+    const t = todayPlainDate();
+    const ym = parseInitialCalendarYM(t);
+    state.calendarSelectedDate = t;
+    state.calendarYear = ym.year;
+    state.calendarMonth = ym.month;
+    renderNoteListOnly();
+    renderEditorPaneOnly();
+  });
+
+  wireTaskCheckboxDelegation(pane);
+
+  pane.addEventListener('click', (e) => {
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+
+    const createDailyBtn = target.closest<HTMLElement>('[data-create-daily-date]');
+    if (createDailyBtn) {
+      void createOrOpenDailyNote(createDailyBtn.dataset.createDailyDate!);
+      return;
+    }
+
+    const openDayBtn = target.closest<HTMLElement>('[data-cal-open-day]');
+    if (openDayBtn) {
+      const iso = openDayBtn.dataset.calOpenDay!;
+      const p = parsePlainDate(iso);
+      if (p) {
+        state.calendarYear = p.year;
+        state.calendarMonth = p.month;
+      }
+      state.calendarSelectedDate = iso;
+      state.calendarViewMode = 'day';
+      renderNoteListOnly();
+      renderEditorPaneOnly();
+      return;
+    }
+
+    const cellHead = target.closest<HTMLElement>('[data-cal-select-day]');
+    if (cellHead && !target.closest('button')) {
+      const iso = cellHead.dataset.calSelectDay!;
+      state.calendarSelectedDate = iso;
+      state.calendarViewMode = 'day';
+      renderNoteListOnly();
+      renderEditorPaneOnly();
+    }
+  });
+}
+
+function advanceFlashcard(delta: 1 | -1): void {
+  const deck = getActiveFlashcardDeck();
+  if (!deck) return;
+  const ordered = getOrderedCardsForDeck(deck);
+  if (ordered.length === 0) return;
+
+  // Auto-mark reviewed when moving forward after flipping the card
+  const currentCard = ordered[state.flashcards.currentIndex];
+  if (delta === 1 && state.flashcards.flipped && currentCard) {
+    state.flashcards.reviewedIds.add(currentCard.id);
+    saveStringSet(FC_REVIEWED_KEY, state.flashcards.reviewedIds);
+  }
+
+  state.flashcards.currentIndex =
+    (state.flashcards.currentIndex + delta + ordered.length) % ordered.length;
+  state.flashcards.flipped = false;
+  renderNoteListOnly();
+  renderEditorPaneOnly();
+}
+
+function flipFlashcard(): void {
+  const deck = getActiveFlashcardDeck();
+  if (!deck) return;
+  state.flashcards.flipped = !state.flashcards.flipped;
+  renderEditorPaneOnly();
+}
+
+function wireFlashcardsStudyPane(pane: HTMLElement, deck: FlashcardDeck | null, ordered: FlashcardItem[]): void {
+  document.getElementById('mobile-to-list')?.addEventListener('click', () => {
+    state.mobilePane = 'list';
+    const ws = appRoot.querySelector<HTMLElement>('.workspace');
+    if (ws) ws.dataset.mobilePane = 'list';
+  });
+
+  if (!deck || ordered.length === 0) return;
+  const currentCard = ordered[Math.min(state.flashcards.currentIndex, ordered.length - 1)];
+
+  void hydrateFlashcardMarkdown(currentCard, state.flashcards.flipped);
+
+  document.getElementById('fc-shuffle-btn')?.addEventListener('click', () => {
+    state.flashcards.shuffle = !state.flashcards.shuffle;
+    state.flashcards.cardOrder = state.flashcards.shuffle
+      ? shuffleIds(deck.cards.map((c) => c.id))
+      : deck.cards.map((c) => c.id);
+    state.flashcards.currentIndex = 0;
+    state.flashcards.flipped = false;
+    renderEditorPaneOnly();
+  });
+
+  document.getElementById('fc-restart-btn')?.addEventListener('click', () => {
+    for (const c of deck.cards) {
+      state.flashcards.reviewedIds.delete(c.id);
+    }
+    saveStringSet(FC_REVIEWED_KEY, state.flashcards.reviewedIds);
+    state.flashcards.currentIndex = 0;
+    state.flashcards.flipped = false;
+    if (state.flashcards.shuffle) {
+      state.flashcards.cardOrder = shuffleIds(deck.cards.map((c) => c.id));
+    }
+    renderNoteListOnly();
+    renderEditorPaneOnly();
+  });
+
+  document.getElementById('fc-card-surface')?.addEventListener('click', (e) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, a')) return;
+    flipFlashcard();
+  });
+
+  document.getElementById('fc-flip-btn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    flipFlashcard();
+  });
+
+  document.getElementById('fc-prev-btn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    advanceFlashcard(-1);
+  });
+
+  document.getElementById('fc-next-btn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    advanceFlashcard(1);
+  });
+
+  document.getElementById('fc-toggle-reviewed-btn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (state.flashcards.reviewedIds.has(currentCard.id)) {
+      state.flashcards.reviewedIds.delete(currentCard.id);
+    } else {
+      state.flashcards.reviewedIds.add(currentCard.id);
+    }
+    saveStringSet(FC_REVIEWED_KEY, state.flashcards.reviewedIds);
+    renderNoteListOnly();
+    renderEditorPaneOnly();
+  });
+
+  for (const seg of pane.querySelectorAll<HTMLButtonElement>('[data-fc-jump]')) {
+    seg.addEventListener('click', () => {
+      state.flashcards.currentIndex = Number(seg.dataset.fcJump) || 0;
+      state.flashcards.flipped = false;
+      renderEditorPaneOnly();
+    });
+  }
+
+  for (const editBtn of pane.querySelectorAll<HTMLElement>('[data-open-note-path]')) {
+    editBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const notePath = editBtn.dataset.openNotePath!;
+      const lineNum = Number(editBtn.dataset.openNoteLine);
+      void openNoteAtLine(notePath, Number.isFinite(lineNum) ? lineNum : undefined);
+    });
+  }
 }
 
 function renderEditorPaneOnly(): void {
@@ -3001,6 +4021,21 @@ function renderEditorPaneOnly(): void {
     canvasEditor.destroy();
     canvasEditor = null;
   }
+
+  if (state.filter.kind === 'calendar') {
+    pane.innerHTML = buildCalendarMainHtml(getCalendarContext());
+    wireCalendarMainPane(pane);
+    return;
+  }
+
+  if (state.filter.kind === 'flashcards') {
+    const deck = getActiveFlashcardDeck();
+    const ordered = deck ? getOrderedCardsForDeck(deck) : [];
+    pane.innerHTML = buildFlashcardsStudyHtml(deck, ordered, state.flashcards);
+    wireFlashcardsStudyPane(pane, deck, ordered);
+    return;
+  }
+
   const activeNote = getSelectedNote();
   pane.innerHTML = buildEditorPaneHtml(activeNote);
   wireEditorPane(activeNote);
@@ -3022,13 +4057,11 @@ function renderWorkspace(): void {
 
   const tagTree = noteIndex.getTagTree();
   const counts = noteIndex.getCounts(state.starredNotes);
-  const filteredNotes = getFilteredNotes();
-  const activeNote = getSelectedNote();
 
   appRoot.innerHTML = `
     <div class="workspace" data-mobile-pane="${state.mobilePane}" data-hide-sidebar="${state.hideSidebar}" data-hide-list="${state.hideList}">
-      <!-- Pane 1: Nested Tags Sidebar -->
-      <aside class="pane sidebar-pane" aria-label="Tags and collections">
+      <!-- Pane 1: Navigation, Tags Sidebar & Mini Calendar -->
+      <aside class="pane sidebar-pane" aria-label="Navigation and tags">
         <div class="sidebar-header">
           <div class="sidebar-brand">
             <span class="sidebar-brand-dot" aria-hidden="true">𖠅</span>
@@ -3053,15 +4086,29 @@ function renderWorkspace(): void {
             <span class="nav-item-label">Notes</span>
             <span class="nav-item-count" id="count-all">${counts.all}</span>
           </button>
+          <button type="button" class="nav-item ${state.filter.kind === 'projects' ? 'active' : ''}" id="filter-projects-btn">
+            <svg class="nav-item-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+            <span class="nav-item-label">Projects</span>
+            <span class="nav-item-count" id="count-projects">${counts.projects}</span>
+          </button>
+          <button type="button" class="nav-item ${state.filter.kind === 'tasks' ? 'active' : ''}" id="filter-tasks-btn">
+            <svg class="nav-item-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.2l2.3 2.3 4.7-4.8"/></svg>
+            <span class="nav-item-label">Tasks</span>
+            <span class="nav-item-count" id="count-tasks">${counts.tasks}</span>
+          </button>
+          <button type="button" class="nav-item ${state.filter.kind === 'calendar' ? 'active' : ''}" id="filter-calendar-btn">
+            <svg class="nav-item-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+            <span class="nav-item-label">Calendar</span>
+          </button>
+          <button type="button" class="nav-item ${state.filter.kind === 'flashcards' ? 'active' : ''}" id="filter-flashcards-btn">
+            <svg class="nav-item-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="6" width="16" height="13" rx="2"/><path d="M6 6V4a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2h-2"/></svg>
+            <span class="nav-item-label">Flashcards</span>
+            <span class="nav-item-count" id="count-flashcards">${counts.flashcards}</span>
+          </button>
           <button type="button" class="nav-item ${state.filter.kind === 'starred' ? 'active' : ''}" id="filter-starred-btn">
             <svg class="nav-item-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
             <span class="nav-item-label">Starred</span>
             <span class="nav-item-count" id="count-starred">${counts.starred}</span>
-          </button>
-          <button type="button" class="nav-item ${state.filter.kind === 'todo' ? 'active' : ''}" id="filter-todo-btn">
-            <svg class="nav-item-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M8.5 12.2l2.3 2.3 4.7-4.8"/></svg>
-            <span class="nav-item-label">Todo</span>
-            <span class="nav-item-count" id="count-todo">${counts.todo}</span>
           </button>
           <button type="button" class="nav-item ${state.filter.kind === 'untagged' ? 'active' : ''}" id="filter-untagged-btn">
             <svg class="nav-item-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="8.5" y1="15.5" x2="15.5" y2="8.5"/></svg>
@@ -3069,8 +4116,17 @@ function renderWorkspace(): void {
             <span class="nav-item-count" id="count-untagged">${counts.untagged}</span>
           </button>
 
-          <div class="sidebar-section-label">Tags</div>
-          <div id="tag-tree">
+          <button
+            type="button"
+            id="toggle-tags-section-btn"
+            class="sidebar-section-toggle"
+            aria-expanded="${!state.tagsSectionCollapsed}"
+            aria-controls="tag-tree"
+          >
+            <svg class="sidebar-section-chevron" width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true"><path d="M3 2l4 3-4 3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span>Tags</span>
+          </button>
+          <div id="tag-tree" ${state.tagsSectionCollapsed ? 'hidden' : ''}>
             ${
               tagTree.length > 0
                 ? renderTagTreeHtml(tagTree)
@@ -3079,12 +4135,14 @@ function renderWorkspace(): void {
           </div>
         </nav>
 
+        <div id="sidebar-mini-calendar" class="sidebar-mini-calendar-host"></div>
+
         <div class="sidebar-footer">
           <span class="sidebar-folder-pill" title="${escapeHtml(state.mode === 'gdrive' ? state.gdriveFolderName : state.folderPath)}">${escapeHtml(state.mode === 'gdrive' ? state.gdriveFolderName : state.folderPath)}</span>
           ${
             state.mode === 'dropbox' ||
             state.mode === 'gdrive' ||
-            (state.mode === 'local' && getLocalSession()?.rootHandle)
+            (state.mode === 'local' && (getLocalSession()?.rootHandle || getLocalSession()?.tauriRootPath))
               ? `<button type="button" id="sync-now-btn" class="icon-btn" title="${
                   state.mode === 'dropbox'
                     ? 'Sync with Dropbox'
@@ -3097,47 +4155,11 @@ function renderWorkspace(): void {
         </div>
       </aside>
 
-      <!-- Pane 2: Note List -->
-      <section class="pane list-pane" aria-label="Notes list">
-        <div class="list-header">
-          <div class="list-header-top">
-            <button type="button" class="icon-btn mobile-back-btn" id="mobile-to-sidebar" aria-label="Show tags">&lsaquo; Tags</button>
-            <h2 class="list-heading">${escapeHtml(getFilterHeading())}</h2>
-            <div class="list-header-actions">
-              <select id="sort-select" class="sort-select" aria-label="Sort notes" title="Sort notes">
-                <option value="modified-desc" ${state.sortOrder === 'modified-desc' ? 'selected' : ''}>Newest</option>
-                <option value="modified-asc" ${state.sortOrder === 'modified-asc' ? 'selected' : ''}>Oldest</option>
-                <option value="title-asc" ${state.sortOrder === 'title-asc' ? 'selected' : ''}>A &rarr; Z</option>
-                <option value="title-desc" ${state.sortOrder === 'title-desc' ? 'selected' : ''}>Z &rarr; A</option>
-              </select>
-              <button type="button" id="new-note-btn" class="icon-btn compose-btn" title="New Note (Cmd/Ctrl+N)" aria-label="New note">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
-              </button>
-            </div>
-          </div>
-          <div class="search-wrap">
-            <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-            <input
-              id="search-input"
-              class="search-input"
-              type="search"
-              placeholder="Search notes..."
-              value="${escapeHtml(state.searchQuery)}"
-              aria-label="Search notes"
-            />
-          </div>
-        </div>
-        <div id="sync-banner" class="sync-banner" ${state.syncMessage ? '' : 'hidden'}>
-          <span>${escapeHtml(state.syncMessage ?? '')}</span>
-          <button type="button" id="dismiss-banner-btn" class="icon-btn" style="padding: 0 4px;" aria-label="Dismiss">&times;</button>
-        </div>
-        <div id="note-list" class="note-list"></div>
-      </section>
+      <!-- Pane 2: List / Projects / Tasks / Calendar Sidebar / Decks -->
+      <section id="list-pane" class="pane list-pane" aria-label="Workspace list"></section>
 
-      <!-- Pane 3: Markdown Editor & Preview -->
-      <main id="editor-pane" class="pane editor-pane" aria-label="Note editor">
-        ${buildEditorPaneHtml(activeNote)}
-      </main>
+      <!-- Pane 3: Editor / Calendar / Flashcard Study Stage -->
+      <main id="editor-pane" class="pane editor-pane" aria-label="Workspace main view"></main>
     </div>
   `;
 
@@ -3151,79 +4173,42 @@ function renderWorkspace(): void {
   document.getElementById('filter-all-btn')?.addEventListener('click', () => {
     applyFilter({ kind: 'all' });
   });
+  document.getElementById('filter-projects-btn')?.addEventListener('click', () => {
+    applyFilter({ kind: 'projects' }, true);
+  });
+  document.getElementById('filter-tasks-btn')?.addEventListener('click', () => {
+    applyFilter({ kind: 'tasks' });
+  });
+  document.getElementById('filter-calendar-btn')?.addEventListener('click', () => {
+    applyFilter({ kind: 'calendar' });
+  });
+  document.getElementById('filter-flashcards-btn')?.addEventListener('click', () => {
+    applyFilter({ kind: 'flashcards' });
+  });
   document.getElementById('filter-starred-btn')?.addEventListener('click', () => {
     applyFilter({ kind: 'starred' }, true);
-  });
-  document.getElementById('filter-todo-btn')?.addEventListener('click', () => {
-    applyFilter({ kind: 'todo' }, true);
   });
   document.getElementById('filter-untagged-btn')?.addEventListener('click', () => {
     applyFilter({ kind: 'untagged' });
   });
-  wireSidebarTagDelegation();
-
-  // Wire List controls
-  document.getElementById('new-note-btn')?.addEventListener('click', openNewNoteDialog);
-  document.getElementById('dismiss-banner-btn')?.addEventListener('click', () => {
-    state.syncMessage = null;
-    renderSyncBanner();
-  });
-  const sortSelect = document.getElementById('sort-select') as HTMLSelectElement | null;
-  sortSelect?.addEventListener('change', () => {
-    state.sortOrder = sortSelect.value as SortOrder;
+  document.getElementById('toggle-tags-section-btn')?.addEventListener('click', () => {
+    state.tagsSectionCollapsed = !state.tagsSectionCollapsed;
     try {
-      localStorage.setItem(SORT_ORDER_KEY, state.sortOrder);
+      localStorage.setItem(TAGS_SECTION_COLLAPSED_KEY, String(state.tagsSectionCollapsed));
     } catch {
       // ignore
     }
-    renderNoteListOnly();
+    const btn = document.getElementById('toggle-tags-section-btn');
+    const tree = document.getElementById('tag-tree');
+    if (btn) btn.setAttribute('aria-expanded', String(!state.tagsSectionCollapsed));
+    if (tree) tree.hidden = state.tagsSectionCollapsed;
   });
+  wireSidebarTagDelegation();
+  renderMiniCalendarOnly();
 
-  const searchInput = document.getElementById('search-input') as HTMLInputElement | null;
-  searchInput?.addEventListener('input', () => {
-    state.searchQuery = searchInput.value;
-    if (searchDebounceTimer !== null) {
-      window.clearTimeout(searchDebounceTimer);
-      searchDebounceTimer = null;
-    }
-    if (!state.searchQuery.trim()) {
-      renderNoteListOnly();
-    } else {
-      searchDebounceTimer = window.setTimeout(() => {
-        searchDebounceTimer = null;
-        renderNoteListOnly();
-      }, 120);
-    }
-  });
-
-  document.getElementById('mobile-to-sidebar')?.addEventListener('click', () => {
-    state.mobilePane = 'sidebar';
-    const ws = appRoot.querySelector<HTMLElement>('.workspace');
-    if (ws) ws.dataset.mobilePane = 'sidebar';
-  });
-
-  // Mount virtualized note list
-  const listEl = document.getElementById('note-list');
-  if (listEl) {
-    virtualNoteList = new VirtualNoteList(listEl, {
-      onSelectNote: (pathLower) => {
-        void navigateToNote(pathLower);
-      },
-      onToggleThread: (pathLower) => {
-        if (state.expandedThreads.has(pathLower)) {
-          state.expandedThreads.delete(pathLower);
-        } else {
-          state.expandedThreads.add(pathLower);
-        }
-        saveStringSet(EXPANDED_THREADS_KEY, state.expandedThreads);
-        renderNoteListOnly();
-      },
-    });
-    virtualNoteList.setData(filteredNotes, getVirtualListState());
-  }
-
-  // Wire Editor controls
-  wireEditorPane(activeNote);
+  // Render Pane 2 and Pane 3 via dispatchers
+  renderNoteListOnly();
+  renderEditorPaneOnly();
 }
 
 function renderApp(): void {
@@ -3246,46 +4231,160 @@ function renderApp(): void {
   }
 }
 
-// ---------- Global Keyboard Shortcuts ----------
-window.addEventListener('keydown', (e) => {
+// ---------- Global Keyboard Shortcuts & Native Mac Menu Events ----------
+function triggerInNoteFind(): void {
   if (state.mode === 'auth') return;
-  const mod = e.metaKey || e.ctrlKey;
-  if (mod && e.key.toLowerCase() === 's') {
-    e.preventDefault();
-    void saveCurrentNote(false);
-  } else if (mod && e.key.toLowerCase() === 'n') {
-    e.preventDefault();
-    openNewNoteDialog();
-  } else if (mod && (e.key === '=' || e.key === '+')) {
-    e.preventDefault();
-    syncFontSizeControls(applyFontSize(getStoredFontSize() + 1));
-  } else if (mod && e.key === '-') {
-    e.preventDefault();
-    syncFontSizeControls(applyFontSize(getStoredFontSize() - 1));
-  } else if (mod && e.key === '0') {
-    e.preventDefault();
-    syncFontSizeControls(applyFontSize(DEFAULT_FONT_SIZE));
-  } else if (mod && e.key === '\\') {
-    e.preventDefault();
-    if (e.shiftKey) {
-      toggleSidebarPane();
-    } else {
-      toggleFocusMode();
-    }
+  const activeNote = getSelectedNote();
+  const inNoteEditorView =
+    state.filter.kind !== 'calendar' &&
+    state.filter.kind !== 'flashcards' &&
+    activeNote !== null &&
+    !isCanvasFile(activeNote.name);
+
+  if (inNoteEditorView) {
+    inNoteFind.openFind();
+    return;
   }
-});
+  const listSearch = document.getElementById('search-input') as HTMLInputElement | null;
+  if (listSearch) {
+    listSearch.focus();
+    listSearch.select();
+  }
+}
+
+window.addEventListener(
+  'keydown',
+  (e) => {
+    if (state.mode === 'auth') return;
+    const mod = e.metaKey || e.ctrlKey;
+    const lowerKey = e.key.toLowerCase();
+
+    if (mod && lowerKey === 'f') {
+      e.preventDefault();
+      triggerInNoteFind();
+      return;
+    }
+    if (mod && lowerKey === 'g' && inNoteFind.open) {
+      e.preventDefault();
+      inNoteFind.step(e.shiftKey ? -1 : 1);
+      return;
+    }
+    if (e.key === 'Escape' && inNoteFind.open) {
+      e.preventDefault();
+      inNoteFind.closeFind(true);
+      return;
+    }
+
+    if (mod && lowerKey === 's') {
+      e.preventDefault();
+      void saveCurrentNote(false);
+    } else if (mod && lowerKey === 'n') {
+      e.preventDefault();
+      openNewNoteDialog();
+    } else if (mod && (e.key === '=' || e.key === '+')) {
+      e.preventDefault();
+      syncFontSizeControls(applyFontSize(getStoredFontSize() + 1));
+    } else if (mod && e.key === '-') {
+      e.preventDefault();
+      syncFontSizeControls(applyFontSize(getStoredFontSize() - 1));
+    } else if (mod && e.key === '0') {
+      e.preventDefault();
+      syncFontSizeControls(applyFontSize(DEFAULT_FONT_SIZE));
+    } else if (mod && e.key === '\\') {
+      e.preventDefault();
+      if (e.shiftKey) {
+        toggleSidebarPane();
+      } else {
+        toggleFocusMode();
+      }
+    } else if (!mod && !e.altKey && state.filter.kind === 'flashcards') {
+      const activeEl = document.activeElement as HTMLElement | null;
+      const inInput =
+        activeEl &&
+        (activeEl.tagName === 'INPUT' ||
+          activeEl.tagName === 'TEXTAREA' ||
+          activeEl.tagName === 'SELECT' ||
+          activeEl.isContentEditable ||
+          Boolean(activeEl.closest('dialog[open]')));
+      if (inInput) return;
+
+      if (e.key === ' ' || e.code === 'Space') {
+        e.preventDefault();
+        flipFlashcard();
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        advanceFlashcard(1);
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        advanceFlashcard(-1);
+      } else if (lowerKey === 'e') {
+        const deck = getActiveFlashcardDeck();
+        const ordered = deck ? getOrderedCardsForDeck(deck) : [];
+        const card = ordered[state.flashcards.currentIndex];
+        if (card) {
+          e.preventDefault();
+          void openNoteAtLine(card.notePathLower, card.lineNumber);
+        }
+      }
+    }
+  },
+  { capture: true },
+);
+
+if (isTauri()) {
+  void listen('in-note-find', () => {
+    triggerInNoteFind();
+  });
+  void listen('in-note-find-next', () => {
+    if (inNoteFind.open) inNoteFind.step(1);
+    else triggerInNoteFind();
+  });
+  void listen('in-note-find-prev', () => {
+    if (inNoteFind.open) inNoteFind.step(-1);
+    else triggerInNoteFind();
+  });
+}
 
 // Auto-sync when returning to the tab
 window.addEventListener('focus', () => {
   if (
-    state.mode === 'dropbox' &&
     state.saveState === 'saved' &&
     activeSavePromise === null &&
     dirtyNotePaths.size === 0
   ) {
-    void syncWithDropbox(false);
+    if (state.mode === 'dropbox') {
+      void syncWithDropbox(false);
+    } else if (state.mode === 'gdrive') {
+      void syncWithGoogleDrive(false);
+    }
   }
 });
+
+function normalizeCachedNotes(cached: Note[]): Note[] {
+  return cached.map((n) => {
+    if (typeof n.title === 'string' && typeof n.snippet === 'string' && Array.isArray(n.tags)) {
+      return n;
+    }
+    const title = extractNoteTitle(n.content, n.name);
+    return {
+      ...n,
+      title,
+      snippet: extractNoteSnippet(n.content, title, n.name),
+      tags: extractTags(n.content, n.name),
+    };
+  });
+}
+
+async function hydrateDriveFromCache(): Promise<void> {
+  const [cachedNotes, cachedFolders] = await Promise.all([
+    loadCachedDriveNotes(state.gdriveFolderId),
+    loadCachedDriveFolders(state.gdriveFolderId),
+  ]);
+  state.notes = normalizeCachedNotes(cachedNotes);
+  state.folders = cachedFolders;
+  syncNoteIndex();
+  state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
+}
 
 // ---------- Bootstrap ----------
 async function init(): Promise<void> {
@@ -3305,18 +4404,7 @@ async function init(): Promise<void> {
     state.mode = 'dropbox';
     // Hydrate from IndexedDB cache immediately; only recompute derived fields if missing
     const cached = await loadCachedNotes();
-    state.notes = cached.map((n) => {
-      if (typeof n.title === 'string' && typeof n.snippet === 'string' && Array.isArray(n.tags)) {
-        return n;
-      }
-      const title = extractNoteTitle(n.content, n.name);
-      return {
-        ...n,
-        title,
-        snippet: extractNoteSnippet(n.content, title, n.name),
-        tags: extractTags(n.content, n.name),
-      };
-    });
+    state.notes = normalizeCachedNotes(cached);
     syncNoteIndex();
     state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
     renderApp();
@@ -3332,6 +4420,8 @@ async function init(): Promise<void> {
     await syncWithDropbox(false);
   } else if (googleToken && Date.now() < googleToken.expiresAt) {
     state.mode = 'gdrive';
+    // Hydrate cached Google Drive notes from IndexedDB immediately, then refresh from Drive
+    await hydrateDriveFromCache();
     renderApp();
     getGoogleDriveAccount()
       .then((acc) => {
@@ -3340,7 +4430,7 @@ async function init(): Promise<void> {
       .catch(() => {
         // Ignore non-fatal account display fetch errors
       });
-    await syncWithGoogleDrive(true);
+    await syncWithGoogleDrive(false);
   } else {
     state.mode = 'auth';
     renderApp();

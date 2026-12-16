@@ -20,8 +20,8 @@ export default async (req: Request, _context: Context): Promise<Response> => {
   const spec = {
     openapi: '3.1.0',
     info: {
-      title: 'Dropbox Bear Notes API',
-      version: '1.0.0',
+      title: 'Antler Notes API',
+      version: '1.1.0',
       description:
         'REST API for listing, searching, reading, creating, updating, and appending to Markdown notes stored in Dropbox.',
     },

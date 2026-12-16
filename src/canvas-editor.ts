@@ -1340,7 +1340,7 @@ export class CanvasEditor {
       input.className = 'canvas-inline-editor canvas-inline-input';
       input.value = node.type === 'file' ? node.file ?? '' : node.url ?? '';
       input.placeholder =
-        node.type === 'file' ? 'e.g. Welcome to Dropbox Bear.md' : 'https://example.com';
+        node.type === 'file' ? 'e.g. Welcome to Antler.md' : 'https://example.com';
       if (node.type === 'file' && this.listVaultFiles) {
         input.setAttribute('list', this.vaultDatalistId);
       }
