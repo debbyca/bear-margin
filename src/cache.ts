@@ -1,8 +1,9 @@
 import type { Note } from './types';
 
 const DB_NAME = 'dropbox-bear-cache';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const NOTES_STORE = 'notes';
+const GDRIVE_NOTES_STORE = 'gdrive_notes';
 const META_STORE = 'meta';
 const BATCH_SIZE = 500;
 
@@ -16,6 +17,9 @@ function openDb(): Promise<IDBDatabase> {
       const db = req.result;
       if (!db.objectStoreNames.contains(NOTES_STORE)) {
         db.createObjectStore(NOTES_STORE, { keyPath: 'pathLower' });
+      }
+      if (!db.objectStoreNames.contains(GDRIVE_NOTES_STORE)) {
+        db.createObjectStore(GDRIVE_NOTES_STORE, { keyPath: 'pathLower' });
       }
       if (!db.objectStoreNames.contains(META_STORE)) {
         db.createObjectStore(META_STORE);
@@ -185,6 +189,135 @@ export async function clearCache(): Promise<void> {
       const tx = db.transaction([NOTES_STORE, META_STORE], 'readwrite');
       tx.objectStore(NOTES_STORE).clear();
       tx.objectStore(META_STORE).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+// ---------- Google Drive IndexedDB Cache ----------
+
+const GDRIVE_META_FOLDER_KEY = 'gdrive:folderId';
+const GDRIVE_META_FOLDERS_LIST_KEY = 'gdrive:folders';
+
+export async function loadCachedDriveNotes(folderId: string): Promise<Note[]> {
+  try {
+    const db = await openDb();
+    const cachedFolderId = await new Promise<string | undefined>((resolve, reject) => {
+      const tx = db.transaction(META_STORE, 'readonly');
+      const req = tx.objectStore(META_STORE).get(GDRIVE_META_FOLDER_KEY);
+      req.onsuccess = () => resolve(req.result as string | undefined);
+      req.onerror = () => reject(req.error);
+    });
+    if (cachedFolderId && cachedFolderId !== folderId) {
+      return [];
+    }
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(GDRIVE_NOTES_STORE, 'readonly');
+      const req = tx.objectStore(GDRIVE_NOTES_STORE).getAll();
+      req.onsuccess = () => resolve(req.result as Note[]);
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function loadCachedDriveFolders(folderId: string): Promise<string[]> {
+  try {
+    const db = await openDb();
+    const cachedFolderId = await new Promise<string | undefined>((resolve, reject) => {
+      const tx = db.transaction(META_STORE, 'readonly');
+      const req = tx.objectStore(META_STORE).get(GDRIVE_META_FOLDER_KEY);
+      req.onsuccess = () => resolve(req.result as string | undefined);
+      req.onerror = () => reject(req.error);
+    });
+    if (cachedFolderId && cachedFolderId !== folderId) {
+      return [];
+    }
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(META_STORE, 'readonly');
+      const req = tx.objectStore(META_STORE).get(GDRIVE_META_FOLDERS_LIST_KEY);
+      req.onsuccess = () => resolve(Array.isArray(req.result) ? (req.result as string[]) : []);
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function saveCachedDriveNotes(
+  notes: Note[],
+  folderId: string,
+  folders: string[] = [],
+): Promise<void> {
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction([GDRIVE_NOTES_STORE, META_STORE], 'readwrite');
+      tx.objectStore(GDRIVE_NOTES_STORE).clear();
+      const meta = tx.objectStore(META_STORE);
+      meta.put(folderId, GDRIVE_META_FOLDER_KEY);
+      meta.put(folders, GDRIVE_META_FOLDERS_LIST_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    for (let i = 0; i < notes.length; i += BATCH_SIZE) {
+      const slice = notes.slice(i, i + BATCH_SIZE);
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(GDRIVE_NOTES_STORE, 'readwrite');
+        const store = tx.objectStore(GDRIVE_NOTES_STORE);
+        for (const note of slice) {
+          store.put(note);
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+  } catch {
+    // Ignore storage quota / private mode failures
+  }
+}
+
+export async function saveCachedDriveNote(note: Note): Promise<void> {
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(GDRIVE_NOTES_STORE, 'readwrite');
+      tx.objectStore(GDRIVE_NOTES_STORE).put(note);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export async function deleteCachedDriveNote(pathLower: string): Promise<void> {
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(GDRIVE_NOTES_STORE, 'readwrite');
+      tx.objectStore(GDRIVE_NOTES_STORE).delete(pathLower);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export async function clearDriveCache(): Promise<void> {
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction([GDRIVE_NOTES_STORE, META_STORE], 'readwrite');
+      tx.objectStore(GDRIVE_NOTES_STORE).clear();
+      const meta = tx.objectStore(META_STORE);
+      meta.delete(GDRIVE_META_FOLDER_KEY);
+      meta.delete(GDRIVE_META_FOLDERS_LIST_KEY);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });

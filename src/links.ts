@@ -45,7 +45,7 @@ export function extractWikilinks(markdown: string): WikilinkMatch[] {
 }
 
 export function normalizeLinkKey(s: string): string {
-  return s.trim().replace(/\.(md|markdown|canvas)$/i, '').toLowerCase();
+  return s.trim().replace(/\.(md|markdown|txt|canvas)$/i, '').toLowerCase();
 }
 
 export function resolveNoteByWikilink(target: string, notes: Note[]): Note | null {
@@ -53,8 +53,8 @@ export function resolveNoteByWikilink(target: string, notes: Note[]): Note | nul
   if (!trimmed) return null;
   const lowerTarget = trimmed.toLowerCase();
 
-  // 0. If the target explicitly specifies an extension (.md/.markdown/.canvas), prefer exact filename/path match
-  if (/\.(md|markdown|canvas)$/i.test(lowerTarget)) {
+  // 0. If the target explicitly specifies an extension (.md/.markdown/.txt/.canvas), prefer exact filename/path match
+  if (/\.(md|markdown|txt|canvas)$/i.test(lowerTarget)) {
     const byExactName = notes.find((n) => n.name.toLowerCase() === lowerTarget);
     if (byExactName) return byExactName;
     const byExactPath = notes.find(

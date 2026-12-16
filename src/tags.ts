@@ -17,8 +17,12 @@ export function isCanvasFile(name: string): boolean {
   return /\.canvas$/i.test(name);
 }
 
+export function isTextFile(name: string): boolean {
+  return /\.txt$/i.test(name);
+}
+
 export function isSupportedNoteFile(name: string): boolean {
-  return /\.(md|markdown|canvas)$/i.test(name);
+  return /\.(md|markdown|txt|canvas)$/i.test(name);
 }
 
 interface ParsedCanvasSummary {
@@ -141,7 +145,7 @@ export function extractNoteTitle(content: string, filename: string): string {
       return trimmed.slice(0, 80);
     }
   }
-  return filename.replace(/\.(md|markdown|canvas)$/i, '');
+  return filename.replace(/\.(md|markdown|txt|canvas)$/i, '');
 }
 
 export function extractNoteSnippet(content: string, title: string, filename?: string): string {

@@ -33,8 +33,11 @@ export interface DropboxAccount {
 
 export type FilterSelection =
   | { kind: 'all' }
+  | { kind: 'projects' }
+  | { kind: 'tasks' }
+  | { kind: 'calendar' }
+  | { kind: 'flashcards' }
   | { kind: 'starred' }
-  | { kind: 'todo' }
   | { kind: 'untagged' }
   | { kind: 'tag'; tag: string };
 

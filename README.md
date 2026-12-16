@@ -1,6 +1,8 @@
-# 𖠅 Dropbox Bear
+# 𖠅 Antler
 
-A private, Bear-inspired Markdown and JSON Canvas notes app for the web and desktop (Tauri 2). Keep all your notes as plain `.md` and `.canvas` files in **Dropbox**, **Google Drive**, or a **local folder**—with zero proprietary lock-in.
+**Connect and organize your thoughts, projects, and tasks.**
+
+A private Markdown, plain text, and JSON Canvas workspace for the web and desktop (Tauri 2). Keep all your notes as plain `.md`, `.txt`, and `.canvas` files in **Dropbox**, **Google Drive**, or a **local folder**—with zero proprietary lock-in.
 
 ## Features
 
@@ -106,7 +108,7 @@ curl -X PATCH "https://your-site.netlify.app/api/notes/work/Weekly%20Sync.md" \
 
 ## MCP Server
 
-A remote **Model Context Protocol (MCP)** server is served at `POST /mcp` (`netlify/functions/mcp.mts`) using the Streamable HTTP transport (`@modelcontextprotocol/sdk`, server name `dropbox-bear-notes`).
+A remote **Model Context Protocol (MCP)** server is served at `POST /mcp` (`netlify/functions/mcp.mts`) using the Streamable HTTP transport (`@modelcontextprotocol/sdk`, server name `antler-notes`).
 
 - **Authentication:** `Authorization: Bearer <NOTES_API_TOKEN>`
 - **Rate Limit:** 100 requests per 60 seconds per IP and domain
@@ -130,7 +132,7 @@ Add the remote server to your MCP client configuration (such as Claude Code, Cur
 ```json
 {
   "mcpServers": {
-    "dropbox-bear-notes": {
+    "antler-notes": {
       "url": "https://your-site.netlify.app/mcp",
       "headers": {
         "Authorization": "Bearer YOUR_NOTES_API_TOKEN"
@@ -191,7 +193,7 @@ See `.env.example` for the full list:
 
 ## Compiling the Desktop App (Tauri 2)
 
-Dropbox Bear uses **Tauri 2** (`src-tauri/`) with native dialog and filesystem plugins (`tauri-plugin-dialog`, `tauri-plugin-fs`) for direct local folder editing.
+Antler uses **Tauri 2** (`src-tauri/`) with native dialog and filesystem plugins (`tauri-plugin-dialog`, `tauri-plugin-fs`) for direct local folder editing.
 
 ### Prerequisites
 
@@ -222,8 +224,8 @@ npx tauri build
 ```
 
 `tauri build` automatically runs `npm run build` first, compiles the Rust binary in release mode, and generates native bundles under `src-tauri/target/release/bundle/`:
-- **macOS App Bundle:** `src-tauri/target/release/bundle/macos/Dropbox Bear.app`
-- **macOS Disk Image:** `src-tauri/target/release/bundle/dmg/Dropbox Bear_1.0.0_aarch64.dmg` (or `x64` on Intel Macs)
+- **macOS App Bundle:** `src-tauri/target/release/bundle/macos/Antler.app`
+- **macOS Disk Image:** `src-tauri/target/release/bundle/dmg/Antler_1.1.0_aarch64.dmg` (or `x64` on Intel Macs)
 
 ### Regenerating App Icons
 

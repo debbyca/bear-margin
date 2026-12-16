@@ -31,11 +31,11 @@ export function createDemoNotes(): Note[] {
   return [
     makeDemoNote(
       'demo-1',
-      'Welcome to Dropbox Bear.md',
+      'Welcome to Antler.md',
       0.5,
-      `# Welcome to Dropbox Bear
+      `# Welcome to Antler
 
-Your private Markdown workspace backed directly by **Dropbox**.
+Connect and organize your thoughts, projects, and tasks across **Dropbox**, **Google Drive**, or a **Local Folder**.
 
 ## What you can do
 - Organize notes with **Bear-style nested tags** like \`#work/projects/web\` or \`#journal/2026/december\`.
@@ -52,7 +52,7 @@ flowchart LR
 
 > **Tip:** Click the diagram above to edit its Mermaid source, jump to [[Q4 Launch Checklist]], or click any tag in the sidebar to filter your notes.
 
-#welcome #work/projects/dropbox-bear`,
+#welcome #work/projects/antler`,
     ),
     makeDemoNote(
       'demo-1b',
@@ -60,9 +60,9 @@ flowchart LR
       0.4,
       `# Keyboard Shortcuts
 
-This is a nested child note stored inside \`/Notes/Welcome to Dropbox Bear/Keyboard Shortcuts.md\`.
+This is a nested child note stored inside \`/Notes/Welcome to Antler/Keyboard Shortcuts.md\`.
 
-Use the breadcrumb bar above to jump back up to **Welcome to Dropbox Bear**, or add more subnotes and folders below!
+Use the breadcrumb bar above to jump back up to **Welcome to Antler**, or add more subnotes and folders below!
 
 - \`Cmd/Ctrl + S\` — Save now
 - \`Cmd/Ctrl + N\` — Create new note or canvas
@@ -70,7 +70,7 @@ Use the breadcrumb bar above to jump back up to **Welcome to Dropbox Bear**, or 
 - \`Cmd/Ctrl + Shift + \\\\\` — Toggle Tags Sidebar
 
 #welcome`,
-      '/Notes/Welcome to Dropbox Bear',
+      '/Notes/Welcome to Antler',
     ),
     makeDemoNote(
       'demo-2',
@@ -78,7 +78,7 @@ Use the breadcrumb bar above to jump back up to **Welcome to Dropbox Bear**, or 
       4,
       `# Q4 Launch Checklist
 
-#work/projects/dropbox-bear #work/planning
+#work/projects/antler #work/planning
 
 ## Pre-flight
 - [x] Configure Dropbox OAuth (PKCE)
@@ -134,13 +134,89 @@ Favorite quote this week:
     ),
     makeDemoNote(
       'demo-6',
-      'Quick Scratchpad.md',
+      'Quick Scratchpad.txt',
       180,
-      `# Quick Scratchpad
+      `Quick Scratchpad
 
-This note has no tags yet, so it appears under **Untagged** in the sidebar.
+This is a plain .txt file — Antler now supports reading, editing, searching, and creating .txt files alongside .md and .canvas!
 
-Try adding \`#ideas/app\` anywhere in this text and watch the tag tree update live!`,
+- [ ] Try pressing Cmd/Ctrl+F to search inside this note
+- [ ] Add a tag like #ideas/app to see it appear in the tag tree`,
+    ),
+    makeDemoNote(
+      'demo-8',
+      'Increments.md',
+      0.2,
+      `# Increments
+
+#goal
+
+## Tasks
+- [x] VTN product creation
+- [/] Create user survey #website-redesign @2026-12-18
+- [ ] Update security bulletin data @2026-12-20
+
+| Goal | Status | Start Date | Target Date |
+| --- | --- | --- | --- |
+| Fuchsia 1 | In progress | 2026-11-23 | 2026-12-18 |
+| Fuchsia 2 | Not started | 2027-01-04 | 2027-01-29 |
+| Gold 1 | Not started | 2027-02-01 | 2027-02-26 |
+| Gold 2 | Not started | 2027-03-01 | 2027-03-26 |
+| Hazel 1 | Not started | 2027-03-29 | 2027-04-23 |`,
+    ),
+    makeDemoNote(
+      'demo-9',
+      'Website Redesign.md',
+      0.3,
+      `# Website Redesign
+#goal/website-redesign @2026-12-07..2026-12-23 @due:2026-12-23
+
+## Tasks
+- [x] VTN product creation
+- [/] Create user survey #design @2026-12-18
+- [!] Security compliance review #admin @2026-12-16
+- [ ] Finalize UI kit @2026-12-20
+
+## Study Notes
+#cards/architecture
+- Reverse proxy :: A server that forwards client requests to backend servers
+- Idempotency :: Making the same request multiple times produces the same result as making it once`,
+    ),
+    makeDemoNote(
+      'demo-10',
+      'Japanese Vocabulary.md',
+      0.6,
+      `# Japanese Vocabulary
+
+#cards/vocab
+
+- 習慣 (しゅうかん) :: habit, custom
+- 設計 (せっけい) :: design, plan, architecture
+- 進捗 (しんちょく) :: progress, advancement
+
+What is the difference between **継続 (けいぞく)** and **習慣 (しゅうかん)**?
+?
+**継続** means continuation / keeping something going, while **習慣** means an established habit or custom.
+
+| Term | Meaning |
+| --- | --- |
+| 改善 (かいぜん) | continuous improvement |
+| 確認 (かくにん) | confirmation, verification |`,
+    ),
+    makeDemoNote(
+      'demo-11',
+      '2026-12-16.md',
+      0.1,
+      `# 2026-12-16
+
+#daily/2026-12-16 #journal/2026/december
+
+## Today's Focus
+- [ ] Review Fuchsia 1 milestone readiness @2026-12-16
+- [x] Sync with design team on component tokens
+
+## Notes
+Daily notes named \`YYYY-MM-DD.md\` or tagged with \`#daily/YYYY-MM-DD\` link automatically to the Calendar Day view.`,
     ),
     makeDemoNote(
       'demo-7',
@@ -167,7 +243,7 @@ Try adding \`#ideas/app\` anywhere in this text and watch the tag tree update li
               width: 280,
               height: 150,
               color: '6',
-              text: '### Visual Canvas\n\nDouble-click any card to edit Markdown, drag corners to resize, or click **Draw Arrow** to connect cards.\n\nSee [[Q4 Launch Checklist]] #work/projects/dropbox-bear',
+              text: '### Visual Canvas\n\nDouble-click any card to edit Markdown, drag corners to resize, or click **Draw Arrow** to connect cards.\n\nSee [[Q4 Launch Checklist]] #work/projects/antler',
             },
             {
               id: 'node-file',
@@ -176,7 +252,7 @@ Try adding \`#ideas/app\` anywhere in this text and watch the tag tree update li
               y: 10,
               width: 300,
               height: 180,
-              file: 'Welcome to Dropbox Bear.md',
+              file: 'Welcome to Antler.md',
             },
             {
               id: 'node-link',

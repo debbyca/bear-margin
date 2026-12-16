@@ -1,5 +1,5 @@
 import { buildThreadedNoteTree, type ThreadedNoteItem } from './nested-notes';
-import { isCanvasFile } from './tags';
+import { isCanvasFile, isTextFile } from './tags';
 import type { Note } from './types';
 
 export interface FlatNoteRow {
@@ -108,6 +108,7 @@ function renderRowHtml(row: FlatNoteRow, listState: VirtualNoteListState): strin
   const isPinned = listState.pinnedNotes.has(note.pathLower);
   const isStarred = listState.starredNotes.has(note.pathLower);
   const isCanvas = isCanvasFile(note.name);
+  const isTxt = isTextFile(note.name);
   const hasChildren = totalDescendants > 0;
 
   const tagBadges = note.tags
@@ -133,9 +134,13 @@ function renderRowHtml(row: FlatNoteRow, listState: VirtualNoteListState): strin
     : '';
 
   const statusIcons =
-    isPinned || isStarred || isCanvas || hasChildren
+    isPinned || isStarred || isCanvas || isTxt || hasChildren
       ? `<span class="note-card-badges">${insideCountHtml}${
-          isCanvas ? '<span class="note-card-kind-badge">Canvas</span>' : ''
+          isCanvas
+            ? '<span class="note-card-kind-badge">Canvas</span>'
+            : isTxt
+              ? '<span class="note-card-kind-badge">TXT</span>'
+              : ''
         }${
           isPinned
             ? '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-label="Pinned"><path d="M16 3l5 5-4 4 1 6-5-5-6 6-1-1 6-6-5-5 6 1 4-4z"/></svg>'

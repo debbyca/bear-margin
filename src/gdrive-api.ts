@@ -5,6 +5,7 @@ import {
   extractTags,
   isCanvasFile,
   isSupportedNoteFile,
+  isTextFile,
 } from './tags';
 import type { DropboxAccount, Note } from './types';
 
@@ -241,7 +242,11 @@ export async function syncDriveFolder(
 }
 
 export async function saveDriveNote(note: Note): Promise<Note> {
-  const mimeType = isCanvasFile(note.name) ? 'application/json' : 'text/markdown';
+  const mimeType = isCanvasFile(note.name)
+    ? 'application/json'
+    : isTextFile(note.name)
+      ? 'text/plain'
+      : 'text/markdown';
   const resp = await driveFetch(
     `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(note.id)}?uploadType=media&fields=id,name,mimeType,modifiedTime,md5Checksum&supportsAllDrives=true`,
     {
@@ -265,7 +270,11 @@ export async function createDriveNote(
   initialContent: string,
 ): Promise<Note> {
   const boundary = '-------bearmargin' + Date.now().toString(16);
-  const mimeType = isCanvasFile(safeFilename) ? 'application/json' : 'text/markdown';
+  const mimeType = isCanvasFile(safeFilename)
+    ? 'application/json'
+    : isTextFile(safeFilename)
+      ? 'text/plain'
+      : 'text/markdown';
   const metadata = {
     name: safeFilename,
     mimeType,
