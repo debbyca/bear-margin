@@ -1,3 +1,6 @@
+mod local_ai;
+mod oauth;
+
 use tauri::menu::{Menu, MenuItemBuilder, MenuItemKind, PredefinedMenuItem};
 use tauri::Emitter;
 
@@ -6,6 +9,15 @@ pub fn run() {
   tauri::Builder::default()
     .plugin(tauri_plugin_dialog::init())
     .plugin(tauri_plugin_fs::init())
+    .invoke_handler(tauri::generate_handler![
+      oauth::open_external_url,
+      oauth::oauth_loopback_login,
+      oauth::cancel_oauth_loopback,
+      oauth::oauth_post_form,
+      local_ai::detect_local_ai_clis,
+      local_ai::run_local_ai_prompt,
+      local_ai::cancel_local_ai_run,
+    ])
     .setup(|app| {
       if cfg!(debug_assertions) {
         app.handle().plugin(

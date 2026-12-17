@@ -69,6 +69,17 @@
           <p class="field-hint">Tip: You can also press <code>Cmd/Ctrl +</code> / <code>-</code> / <code>0</code> while editing.</p>
         </section>
 
+        <section class="settings-section" id="settings-local-ai-section" hidden>
+          <div class="field-label-row">
+            <span class="field-label" style="margin-bottom: 0;">Local AI CLIs (Desktop)</span>
+            <button type="button" id="rescan-local-ai-btn" class="icon-btn" style="font-size: 12px;">Rescan</button>
+          </div>
+          <p class="field-hint" style="margin-top: 2px; margin-bottom: 10px;">
+            Uses your locally installed CLIs (Claude Code, Antigravity, GitHub Copilot CLI, Gemini CLI, Codex) — no API keys needed. Press <code>Cmd/Ctrl + Shift + A</code> to toggle the AI panel.
+          </p>
+          <div id="settings-local-ai-list" class="ai-settings-list"></div>
+        </section>
+
         <section class="settings-section" id="settings-account-section">
           <span class="field-label">Account</span>
           <div class="account-box">

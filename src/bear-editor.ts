@@ -11,6 +11,7 @@ import {
   type DecorationSet,
   EditorView,
   keymap,
+  placeholder,
   ViewPlugin,
   type ViewUpdate,
   WidgetType,
@@ -19,6 +20,7 @@ import { Tag, tags as lezerTags } from '@lezer/highlight';
 import { GFM, type DelimiterType, type MarkdownConfig } from '@lezer/markdown';
 import { createEmbedElement, extractStandaloneEmbed, type EmbedInfo } from './embeds';
 import { getCachedMermaidSvg, renderMermaidSvg } from './mermaid-render';
+import { openExternalUrl } from './tauri-oauth';
 import { isActiveThemeDark } from './themes';
 
 const highlightTag = Tag.define();
@@ -1082,6 +1084,7 @@ export interface BearEditorOptions {
   parent: HTMLElement;
   doc: string;
   liveMode: boolean;
+  placeholder?: string;
   onChange: (value: string) => void;
   onTagClick?: (tag: string) => void;
   onWikilinkClick?: (target: string) => void;
@@ -1121,6 +1124,7 @@ export class BearEditor {
           syntaxHighlighting(rawHighlightStyle),
           findHighlightField,
           EditorView.lineWrapping,
+          ...(options.placeholder ? [placeholder(options.placeholder)] : []),
           this.modeCompartment.of(modeExtension),
           EditorView.updateListener.of((update) => {
             if (update.docChanged && !this.suppressChange) {
@@ -1164,7 +1168,7 @@ export class BearEditor {
                 const href = linkEl.dataset.href;
                 if (href && /^https?:\/\//i.test(href)) {
                   event.preventDefault();
-                  window.open(href, '_blank', 'noopener,noreferrer');
+                  void openExternalUrl(href);
                   return true;
                 }
               }
