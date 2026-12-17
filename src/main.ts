@@ -293,8 +293,10 @@ const state: AppState = {
   pinnedNotes: loadStringSet(PINNED_NOTES_KEY),
   starredNotes: loadStringSet(STARRED_NOTES_KEY),
   mobilePane: 'list',
-  hideSidebar: localStorage.getItem(HIDE_SIDEBAR_KEY) === 'true',
-  hideList: localStorage.getItem(HIDE_LIST_KEY) === 'true',
+  hideSidebar:
+    localStorage.getItem(HIDE_SIDEBAR_KEY) === 'true' &&
+    localStorage.getItem(HIDE_LIST_KEY) !== 'true',
+  hideList: false,
   showAiPane: isTauri() && localStorage.getItem(SHOW_AI_PANE_KEY) === 'true',
   projectStatusFilter: 'all',
   taskFilterMode: 'active',
@@ -3338,6 +3340,18 @@ function renderStandardNoteListPane(pane: HTMLElement, preFiltered?: Note[]): vo
     virtualNoteList = null;
   }
 
+  // Never trap the user in Focus Mode (hidden list/sidebar) when no note is selected
+  if (!getSelectedNote() && state.hideList) {
+    state.hideList = false;
+    state.hideSidebar = false;
+    try {
+      localStorage.setItem(HIDE_LIST_KEY, 'false');
+      localStorage.setItem(HIDE_SIDEBAR_KEY, 'false');
+    } catch {
+      // ignore
+    }
+  }
+
   pane.dataset.listKind = 'notes';
   pane.innerHTML = `
     <div class="list-header">
@@ -3415,6 +3429,18 @@ function renderNoteListOnly(preFiltered?: Note[]): void {
   if (virtualNoteList) {
     virtualNoteList.destroy();
     virtualNoteList = null;
+  }
+
+  // Never trap the user in Focus Mode (hidden list/sidebar) when no note is selected
+  if (!getSelectedNote() && state.hideList) {
+    state.hideList = false;
+    state.hideSidebar = false;
+    try {
+      localStorage.setItem(HIDE_LIST_KEY, 'false');
+      localStorage.setItem(HIDE_SIDEBAR_KEY, 'false');
+    } catch {
+      // ignore
+    }
   }
 
   if (state.filter.kind === 'projects') {
@@ -4209,6 +4235,49 @@ function buildEditorPaneHtml(activeNote: Note | null): string {
     const hasNotes = state.notes.length > 0;
     const shortcutLabel = getNewNoteShortcutLabel();
     return `
+      <div class="editor-toolbar">
+        <div class="editor-path">
+          <button type="button" class="icon-btn mobile-back-btn" id="mobile-to-list" aria-label="Back to notes">&lsaquo; Notes</button>
+          <span class="pane-toggle-group">
+            <button
+              type="button"
+              id="toggle-sidebar-btn"
+              class="icon-btn ${!state.hideSidebar ? 'active' : ''}"
+              title="Toggle Tags Sidebar (Cmd/Ctrl+Shift+\\)"
+              aria-label="Toggle tags sidebar"
+              aria-pressed="${!state.hideSidebar}"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+            </button>
+            <button
+              type="button"
+              id="toggle-focus-btn"
+              class="icon-btn ${state.hideSidebar && state.hideList ? 'active' : ''}"
+              title="Focus Mode — Hide Sidebars (Cmd/Ctrl+\\)"
+              aria-label="Toggle focus mode"
+              aria-pressed="${state.hideSidebar && state.hideList}"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+            </button>
+          </span>
+        </div>
+        <div class="editor-toolbar-right">
+          ${
+            isTauri()
+              ? `<button
+            type="button"
+            id="toggle-ai-btn"
+            class="icon-btn ${state.showAiPane ? 'active' : ''}"
+            title="Toggle Local AI Assistant (Cmd/Ctrl+Shift+A)"
+            aria-label="Toggle Local AI assistant"
+            aria-pressed="${state.showAiPane}"
+          >
+            <span style="font-size: 14px; line-height: 1;" aria-hidden="true">✦</span>
+          </button>`
+              : ''
+          }
+        </div>
+      </div>
       <div class="empty-state editor-empty-state">
         <div class="empty-state-content">
           <div class="empty-state-app-icon" aria-hidden="true">𖠅</div>
@@ -4397,6 +4466,11 @@ function wireEditorPane(activeNote: Note | null): void {
     const ws = appRoot.querySelector<HTMLElement>('.workspace');
     if (ws) ws.dataset.mobilePane = 'list';
   });
+  document.getElementById('toggle-focus-btn')?.addEventListener('click', toggleFocusMode);
+  document.getElementById('toggle-sidebar-btn')?.addEventListener('click', toggleSidebarPane);
+  document.getElementById('toggle-ai-btn')?.addEventListener('click', () => {
+    toggleAiPane();
+  });
 
   if (!activeNote) return;
   const activeIsCanvas = isCanvasFile(activeNote.name);
@@ -4408,8 +4482,6 @@ function wireEditorPane(activeNote: Note | null): void {
   renderEditorFooterTags(activeNote);
   renderBacklinksPanel(activeNote);
 
-  document.getElementById('toggle-focus-btn')?.addEventListener('click', toggleFocusMode);
-  document.getElementById('toggle-sidebar-btn')?.addEventListener('click', toggleSidebarPane);
   document.getElementById('nav-back-btn')?.addEventListener('click', () => {
     if (!canGoBack()) return;
     void navigateNoteHistory(-1);
@@ -4427,9 +4499,6 @@ function wireEditorPane(activeNote: Note | null): void {
     } else {
       inNoteFind.openFind();
     }
-  });
-  document.getElementById('toggle-ai-btn')?.addEventListener('click', () => {
-    toggleAiPane();
   });
 
   for (const modeBtn of appRoot.querySelectorAll<HTMLButtonElement>('[data-editor-mode]')) {
@@ -4993,6 +5062,18 @@ function renderWorkspace(): void {
   if (virtualNoteList) {
     virtualNoteList.destroy();
     virtualNoteList = null;
+  }
+
+  // Never trap the user in Focus Mode (hidden list/sidebar) when no note is selected
+  if (!getSelectedNote() && state.hideList) {
+    state.hideList = false;
+    state.hideSidebar = false;
+    try {
+      localStorage.setItem(HIDE_LIST_KEY, 'false');
+      localStorage.setItem(HIDE_SIDEBAR_KEY, 'false');
+    } catch {
+      // ignore
+    }
   }
 
   const tagTree = noteIndex.getTagTree();
