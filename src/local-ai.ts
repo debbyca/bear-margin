@@ -4,6 +4,7 @@ import type { Note } from './types';
 
 export type LocalAiProviderId = 'claude' | 'antigravity' | 'copilot' | 'gemini' | 'codex' | 'custom';
 export type AiContextScope = 'current' | 'relevant' | 'none';
+export type ClaudeEffortLevel = '' | 'low' | 'medium' | 'high' | 'max';
 
 export interface DetectedLocalAiCli {
   id: LocalAiProviderId;
@@ -17,6 +18,9 @@ export interface LocalAiSettings {
   provider: LocalAiProviderId;
   customPaths: Partial<Record<LocalAiProviderId, string>>;
   models: Partial<Record<LocalAiProviderId, string>>;
+  webAccess: boolean;
+  claudeEffort: ClaudeEffortLevel;
+  timeoutSecs: number;
 }
 
 export interface AiChatMessage {
@@ -44,6 +48,9 @@ interface LocalAiChunkPayload {
 }
 
 const SETTINGS_KEY = 'dropbox_bear_local_ai_settings';
+const DEFAULT_AI_TIMEOUT_SECS = 600;
+const MIN_AI_TIMEOUT_SECS = 30;
+const MAX_AI_TIMEOUT_SECS = 1800;
 const MAX_SINGLE_NOTE_CHARS = 28_000;
 const MAX_VAULT_CONTEXT_CHARS = 36_000;
 const MAX_VAULT_NOTES = 6;
@@ -103,6 +110,20 @@ export function getProviderDisplayName(id: LocalAiProviderId): string {
   return LOCAL_AI_PROVIDERS.find((p) => p.id === id)?.name ?? id;
 }
 
+function normalizeClaudeEffort(raw: unknown): ClaudeEffortLevel {
+  if (raw === 'low' || raw === 'medium' || raw === 'high' || raw === 'max') {
+    return raw;
+  }
+  return '';
+}
+
+function normalizeTimeoutSecs(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return Math.min(MAX_AI_TIMEOUT_SECS, Math.max(MIN_AI_TIMEOUT_SECS, Math.round(raw)));
+  }
+  return DEFAULT_AI_TIMEOUT_SECS;
+}
+
 export function loadLocalAiSettings(): LocalAiSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
@@ -113,6 +134,9 @@ export function loadLocalAiSettings(): LocalAiSettings {
         provider,
         customPaths: parsed.customPaths ?? {},
         models: parsed.models ?? {},
+        webAccess: typeof parsed.webAccess === 'boolean' ? parsed.webAccess : true,
+        claudeEffort: normalizeClaudeEffort(parsed.claudeEffort),
+        timeoutSecs: normalizeTimeoutSecs(parsed.timeoutSecs),
       };
     }
   } catch {
@@ -122,6 +146,9 @@ export function loadLocalAiSettings(): LocalAiSettings {
     provider: 'claude',
     customPaths: {},
     models: {},
+    webAccess: true,
+    claudeEffort: '',
+    timeoutSecs: DEFAULT_AI_TIMEOUT_SECS,
   };
 }
 
@@ -294,6 +321,9 @@ export async function runLocalAiPrompt(options: {
   instruction: string;
   stdinPayload: string;
   cwd?: string | null;
+  webAccess?: boolean;
+  effort?: ClaudeEffortLevel;
+  timeoutSecs?: number;
   onChunk?: (chunk: string) => void;
 }): Promise<LocalAiResponse> {
   if (!isTauri()) {
@@ -321,6 +351,9 @@ export async function runLocalAiPrompt(options: {
         instruction: options.instruction,
         stdinPayload: options.stdinPayload,
         cwd: options.cwd?.trim() || null,
+        webAccess: Boolean(options.webAccess),
+        effort: options.effort?.trim() || null,
+        timeoutSecs: options.timeoutSecs ?? DEFAULT_AI_TIMEOUT_SECS,
       },
     });
   } catch (err) {
