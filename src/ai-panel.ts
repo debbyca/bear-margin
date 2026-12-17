@@ -11,6 +11,7 @@ import {
   saveLocalAiSettings,
   type AiChatMessage,
   type AiContextScope,
+  type ClaudeEffortLevel,
   type DetectedLocalAiCli,
   type LocalAiProviderId,
   type LocalAiSettings,
@@ -286,10 +287,17 @@ export class LocalAiPanelController {
             ${isRunning ? 'disabled' : ''}
           >${escapeHtml(this.draftPrompt)}</textarea>
           <div class="ai-composer-bar">
-            <div class="ai-scope-tabs" role="group" aria-label="Note context scope" title="${escapeHtml(contextHint)}">
-              <button type="button" data-ai-scope="current" class="${effectiveScope === 'current' ? 'active' : ''}" ${!activeNote ? 'disabled title="Open a note first"' : ''}>Note</button>
-              <button type="button" data-ai-scope="relevant" class="${effectiveScope === 'relevant' ? 'active' : ''}">Vault</button>
-              <button type="button" data-ai-scope="none" class="${effectiveScope === 'none' ? 'active' : ''}">None</button>
+            <div class="ai-composer-left">
+              <div class="ai-scope-tabs" role="group" aria-label="Note context scope" title="${escapeHtml(contextHint)}">
+                <button type="button" data-ai-scope="current" class="${effectiveScope === 'current' ? 'active' : ''}" ${!activeNote ? 'disabled title="Open a note first"' : ''}>Note</button>
+                <button type="button" data-ai-scope="relevant" class="${effectiveScope === 'relevant' ? 'active' : ''}">Vault</button>
+                <button type="button" data-ai-scope="none" class="${effectiveScope === 'none' ? 'active' : ''}">None</button>
+              </div>
+              ${
+                this.settings.provider === 'claude'
+                  ? `<button type="button" id="ai-web-toggle" class="ai-web-toggle ${this.settings.webAccess ? 'active' : ''}" aria-pressed="${this.settings.webAccess}" title="${this.settings.webAccess ? 'Web access on (WebSearch & WebFetch)' : 'Web access off — click to enable WebSearch & WebFetch'}" ${isRunning ? 'disabled' : ''}>Web</button>`
+                  : ''
+              }
             </div>
             ${
               isRunning
@@ -419,6 +427,13 @@ export class LocalAiPanelController {
         this.renderPane();
       });
     }
+
+    host.querySelector('#ai-web-toggle')?.addEventListener('click', () => {
+      this.settings.webAccess = !this.settings.webAccess;
+      saveLocalAiSettings(this.settings);
+      this.renderPane();
+      this.renderSettingsSection();
+    });
 
     for (const chip of host.querySelectorAll<HTMLButtonElement>('[data-ai-quick]')) {
       chip.addEventListener('click', () => {
@@ -591,6 +606,9 @@ export class LocalAiPanelController {
         instruction,
         stdinPayload,
         cwd: this.callbacks.getLocalRootPath(),
+        webAccess: this.settings.provider === 'claude' ? this.settings.webAccess : false,
+        effort: this.settings.provider === 'claude' ? this.settings.claudeEffort : '',
+        timeoutSecs: this.settings.timeoutSecs,
         onChunk: (chunk) => {
           assistantMsg.content += chunk;
           if (renderTimer === null) {
@@ -672,9 +690,70 @@ export class LocalAiPanelController {
       `;
     }).join('');
 
+    const timeoutChoices = [
+      { value: 180, label: '3 min' },
+      { value: 300, label: '5 min' },
+      { value: 600, label: '10 min (default)' },
+      { value: 900, label: '15 min' },
+      { value: 1800, label: '30 min' },
+    ];
+    const timeoutOptionsHtml = timeoutChoices
+      .map(
+        (opt) =>
+          `<option value="${opt.value}" ${this.settings.timeoutSecs === opt.value ? 'selected' : ''}>${opt.label}</option>`,
+      )
+      .join('');
+
+    const effortChoices: Array<{ value: ClaudeEffortLevel; label: string }> = [
+      { value: '', label: 'CLI default' },
+      { value: 'low', label: 'Low' },
+      { value: 'medium', label: 'Medium' },
+      { value: 'high', label: 'High' },
+      { value: 'max', label: 'Max' },
+    ];
+    const effortOptionsHtml = effortChoices
+      .map(
+        (opt) =>
+          `<option value="${opt.value}" ${this.settings.claudeEffort === opt.value ? 'selected' : ''}>${opt.label}</option>`,
+      )
+      .join('');
+
     listEl.innerHTML = `
       <div class="ai-settings-rows">
         ${rowsHtml}
+      </div>
+      <div class="ai-settings-options">
+        ${
+          selectedMeta.id === 'claude'
+            ? `
+          <label class="ai-settings-option-row ai-settings-toggle">
+            <span class="ai-settings-option-label">
+              <span>Allow web access</span>
+              <span class="ai-settings-option-hint">Enable <code>WebSearch</code> &amp; <code>WebFetch</code></span>
+            </span>
+            <input type="checkbox" id="ai-settings-web-access" ${this.settings.webAccess ? 'checked' : ''} />
+          </label>
+          <label class="ai-settings-option-row" for="ai-settings-effort">
+            <span class="ai-settings-option-label">
+              <span>Reasoning effort</span>
+              <span class="ai-settings-option-hint">Higher effort thinks deeper before replying</span>
+            </span>
+            <select id="ai-settings-effort" class="ai-settings-select">
+              ${effortOptionsHtml}
+            </select>
+          </label>
+        `
+            : ''
+        }
+        <label class="ai-settings-option-row" for="ai-settings-timeout">
+          <span class="ai-settings-option-label">
+            <span>Response timeout</span>
+            <span class="ai-settings-option-hint">Max wait before cancelling a CLI run</span>
+          </span>
+          <select id="ai-settings-timeout" class="ai-settings-select">
+            ${timeoutOptionsHtml}
+          </select>
+        </label>
       </div>
       <details class="ai-settings-advanced" ${openAdvanced ? 'open' : ''}>
         <summary>Path &amp; model override for ${escapeHtml(selectedMeta.name)}</summary>
@@ -712,6 +791,28 @@ export class LocalAiPanelController {
         }
       });
     }
+
+    const webAccessCheckbox = listEl.querySelector<HTMLInputElement>('#ai-settings-web-access');
+    webAccessCheckbox?.addEventListener('change', () => {
+      this.settings.webAccess = webAccessCheckbox.checked;
+      saveLocalAiSettings(this.settings);
+      this.renderPane();
+    });
+
+    const effortSelect = listEl.querySelector<HTMLSelectElement>('#ai-settings-effort');
+    effortSelect?.addEventListener('change', () => {
+      this.settings.claudeEffort = effortSelect.value as ClaudeEffortLevel;
+      saveLocalAiSettings(this.settings);
+    });
+
+    const timeoutSelect = listEl.querySelector<HTMLSelectElement>('#ai-settings-timeout');
+    timeoutSelect?.addEventListener('change', () => {
+      const parsed = Number.parseInt(timeoutSelect.value, 10);
+      if (Number.isFinite(parsed)) {
+        this.settings.timeoutSecs = parsed;
+        saveLocalAiSettings(this.settings);
+      }
+    });
 
     const pathInput = listEl.querySelector<HTMLInputElement>('#ai-settings-path-input');
     pathInput?.addEventListener('change', () => {

@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::Emitter;
 
-const AI_TIMEOUT: Duration = Duration::from_secs(180);
+const DEFAULT_AI_TIMEOUT_SECS: u64 = 600;
+const MIN_AI_TIMEOUT_SECS: u64 = 30;
+const MAX_AI_TIMEOUT_SECS: u64 = 1800;
 
 struct RunningAiProcess {
   pid: u32,
@@ -43,6 +45,12 @@ pub struct LocalAiPromptRequest {
   pub instruction: String,
   pub stdin_payload: String,
   pub cwd: Option<String>,
+  #[serde(default)]
+  pub web_access: bool,
+  #[serde(default)]
+  pub effort: Option<String>,
+  #[serde(default)]
+  pub timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -252,14 +260,35 @@ fn provider_default_binary(provider: &str) -> Option<(&'static str, &'static str
   }
 }
 
+fn normalize_effort(effort: Option<&str>) -> Option<&'static str> {
+  match effort.map(|e| e.trim().to_ascii_lowercase()).as_deref() {
+    Some("low") => Some("low"),
+    Some("medium") => Some("medium"),
+    Some("high") => Some("high"),
+    Some("xhigh") => Some("xhigh"),
+    Some("max") => Some("max"),
+    _ => None,
+  }
+}
+
+fn resolve_timeout(timeout_secs: Option<u64>) -> Duration {
+  let secs = timeout_secs
+    .unwrap_or(DEFAULT_AI_TIMEOUT_SECS)
+    .clamp(MIN_AI_TIMEOUT_SECS, MAX_AI_TIMEOUT_SECS);
+  Duration::from_secs(secs)
+}
+
 fn build_provider_args(
   provider: &str,
   instruction: &str,
   stdin_payload: &str,
   model: Option<&str>,
+  web_access: bool,
+  effort: Option<&str>,
 ) -> (Vec<String>, bool) {
   let mut args: Vec<String> = Vec::new();
   let clean_model = model.map(str::trim).filter(|m| !m.is_empty());
+  let clean_effort = normalize_effort(effort);
   let mut use_stdin = true;
 
   match provider {
@@ -269,11 +298,22 @@ fn build_provider_args(
       args.push("--output-format".to_string());
       args.push("text".to_string());
       args.push("--no-session-persistence".to_string());
-      args.push("--tools".to_string());
-      args.push(String::new());
+      if web_access {
+        args.push("--tools".to_string());
+        args.push("WebSearch,WebFetch".to_string());
+        args.push("--allowedTools".to_string());
+        args.push("WebSearch,WebFetch".to_string());
+      } else {
+        args.push("--tools".to_string());
+        args.push(String::new());
+      }
       if let Some(m) = clean_model {
         args.push("--model".to_string());
         args.push(m.to_string());
+      }
+      if let Some(e) = clean_effort {
+        args.push("--effort".to_string());
+        args.push(e.to_string());
       }
     }
     "antigravity" => {
@@ -490,7 +530,10 @@ pub async fn run_local_ai_prompt(
       &request.instruction,
       &request.stdin_payload,
       request.model.as_deref(),
+      request.web_access,
+      request.effort.as_deref(),
     );
+    let ai_timeout = resolve_timeout(request.timeout_secs);
     let enriched_path = build_enriched_path_env();
 
     let mut cmd = Command::new(&resolved_path);
@@ -616,7 +659,7 @@ pub async fn run_local_ai_prompt(
       match child.try_wait() {
         Ok(Some(st)) => break Some(st),
         Ok(None) => {
-          if start.elapsed() >= AI_TIMEOUT {
+          if start.elapsed() >= ai_timeout {
             timed_out = true;
             let _ = child.kill();
             let _ = child.wait();
@@ -652,7 +695,7 @@ pub async fn run_local_ai_prompt(
     if timed_out {
       return Err(format!(
         "Local AI CLI timed out after {} seconds.",
-        AI_TIMEOUT.as_secs()
+        ai_timeout.as_secs()
       ));
     }
 
@@ -690,7 +733,8 @@ mod tests {
 
   #[test]
   fn builds_expected_provider_args() {
-    let (claude, claude_stdin) = build_provider_args("claude", "Summarize", "ctx", Some("sonnet"));
+    let (claude, claude_stdin) =
+      build_provider_args("claude", "Summarize", "ctx", Some("sonnet"), false, None);
     assert!(claude_stdin);
     assert_eq!(
       claude,
@@ -707,21 +751,65 @@ mod tests {
       ]
     );
 
-    let (agy, agy_stdin) = build_provider_args("antigravity", "Summarize", "ctx", None);
+    let (claude_web, claude_web_stdin) = build_provider_args(
+      "claude",
+      "Research",
+      "ctx",
+      Some("opus"),
+      true,
+      Some("high"),
+    );
+    assert!(claude_web_stdin);
+    assert_eq!(
+      claude_web,
+      vec![
+        "-p",
+        "Research",
+        "--output-format",
+        "text",
+        "--no-session-persistence",
+        "--tools",
+        "WebSearch,WebFetch",
+        "--allowedTools",
+        "WebSearch,WebFetch",
+        "--model",
+        "opus",
+        "--effort",
+        "high",
+      ]
+    );
+
+    let (agy, agy_stdin) =
+      build_provider_args("antigravity", "Summarize", "ctx", None, true, Some("high"));
     assert!(agy_stdin);
     assert_eq!(agy, vec!["-p", "Summarize", "--output-format", "text"]);
 
-    let (copilot, copilot_stdin) =
-      build_provider_args("copilot", "Summarize", "Note body", Some("gpt-5"));
+    let (copilot, copilot_stdin) = build_provider_args(
+      "copilot",
+      "Summarize",
+      "Note body",
+      Some("gpt-5"),
+      false,
+      None,
+    );
     assert!(!copilot_stdin);
     assert_eq!(
       copilot,
       vec!["-s", "--model", "gpt-5", "-p", "Summarize\n\nNote body"]
     );
 
-    let (codex, codex_stdin) = build_provider_args("codex", "Ignored", "ctx", Some("o4-mini"));
+    let (codex, codex_stdin) =
+      build_provider_args("codex", "Ignored", "ctx", Some("o4-mini"), false, None);
     assert!(codex_stdin);
     assert_eq!(codex, vec!["exec", "-m", "o4-mini", "-"]);
+  }
+
+  #[test]
+  fn clamps_timeout_values() {
+    assert_eq!(resolve_timeout(None), Duration::from_secs(600));
+    assert_eq!(resolve_timeout(Some(5)), Duration::from_secs(30));
+    assert_eq!(resolve_timeout(Some(300)), Duration::from_secs(300));
+    assert_eq!(resolve_timeout(Some(9999)), Duration::from_secs(1800));
   }
 
   #[test]
