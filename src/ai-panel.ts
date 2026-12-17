@@ -31,16 +31,24 @@ export interface LocalAiPanelCallbacks {
   onClosePane: () => void;
 }
 
-const QUICK_PROMPTS: Array<{ id: string; label: string; prompt: string; scope?: AiContextScope }> = [
+const QUICK_PROMPTS: Array<{
+  id: string;
+  label: string;
+  desc: string;
+  prompt: string;
+  scope?: AiContextScope;
+}> = [
   {
     id: 'summarize',
-    label: 'Summarize',
+    label: 'Summarize note',
+    desc: 'Key points & takeaways',
     prompt: 'Summarize this note into concise key takeaways and main points.',
     scope: 'current',
   },
   {
     id: 'tasks',
     label: 'Extract tasks',
+    desc: 'Pull out - [ ] action items',
     prompt:
       'Extract all actionable next steps and tasks from this note as a Markdown checklist (`- [ ] ...`).',
     scope: 'current',
@@ -48,6 +56,7 @@ const QUICK_PROMPTS: Array<{ id: string; label: string; prompt: string; scope?: 
   {
     id: 'polish',
     label: 'Polish writing',
+    desc: 'Tighter structure & clarity',
     prompt:
       'Rewrite this note to be clearer, tighter, and better structured while preserving all facts, headings, links, and #tags. Output only the improved Markdown note.',
     scope: 'current',
@@ -55,13 +64,15 @@ const QUICK_PROMPTS: Array<{ id: string; label: string; prompt: string; scope?: 
   {
     id: 'tags',
     label: 'Suggest tags',
+    desc: 'Match your #tag hierarchy',
     prompt:
       'Suggest 3 to 5 relevant Bear-style #tags (nested #parent/child where helpful, preferring existing workspace tags when appropriate) and briefly explain each.',
     scope: 'current',
   },
   {
     id: 'vault',
-    label: 'Ask vault',
+    label: 'Search across notes',
+    desc: 'Themes & open tasks in vault',
     prompt: 'What are the key themes, open tasks, and connections across my recent notes?',
     scope: 'relevant',
   },
@@ -125,7 +136,6 @@ export class LocalAiPanelController {
       this.detected = await detectLocalAiClis(this.settings.customPaths);
       this.hasScanned = true;
 
-      // Auto-pick first available CLI if current selection isn't installed and user hasn't explicitly configured custom.
       const currentAvail = this.detected.find(
         (d) => d.id === this.settings.provider && d.available,
       );
@@ -151,66 +161,71 @@ export class LocalAiPanelController {
 
   renderPane(): void {
     const host = document.getElementById('ai-pane');
-    if (!host) return;
+    if (!host || !isTauri()) return;
 
-    const desktop = isTauri();
     const activeNote = this.callbacks.getActiveNote();
     const effectiveScope: AiContextScope =
       this.scope === 'current' && !activeNote ? 'relevant' : this.scope;
     const isRunning = this.activeRunId !== null;
     const currentStatus = this.getCliStatus(this.settings.provider);
+    const providerName = getProviderDisplayName(this.settings.provider);
     const anyAvailable = this.detected.some((d) => d.available);
 
     const providerOptionsHtml = LOCAL_AI_PROVIDERS.map((p) => {
       const info = this.getCliStatus(p.id);
-      const badge = desktop
-        ? info?.available
-          ? '● '
-          : '○ '
-        : '';
+      const badge = info?.available ? '● ' : '○ ';
       const selected = p.id === this.settings.provider ? 'selected' : '';
       return `<option value="${p.id}" ${selected}>${badge}${escapeHtml(p.name)}</option>`;
     }).join('');
 
     let bodyHtml = '';
-    if (!desktop) {
-      bodyHtml = `
-        <div class="ai-empty-state">
-          <div class="ai-empty-icon" aria-hidden="true">✦</div>
-          <h3>Local AI requires Desktop App</h3>
-          <p>
-            Run your locally installed <strong>Claude Code</strong>, <strong>Antigravity</strong>, <strong>GitHub Copilot CLI</strong>, <strong>Gemini CLI</strong>, or <strong>Codex</strong> directly against your notes — with zero API keys — inside the Antler Mac/Desktop app.
-          </p>
-        </div>
-      `;
-    } else if (this.messages.length === 0) {
-      const activeTitle = activeNote ? escapeHtml(activeNote.title || activeNote.name) : 'your workspace';
+    if (this.messages.length === 0) {
+      const activeTitle = activeNote ? activeNote.title || activeNote.name : null;
       const statusHtml = this.detecting
-        ? `<p class="ai-status-pill">Scanning installed local AI CLIs…</p>`
+        ? `<p class="ai-status-line">Scanning local CLIs…</p>`
         : currentStatus?.available
-          ? `<p class="ai-status-pill is-ready"><span class="ai-dot ready"></span>Ready: <strong>${escapeHtml(getProviderDisplayName(this.settings.provider))}</strong> <code>${escapeHtml(currentStatus.path ?? currentStatus.binary)}</code></p>`
-          : `<div class="ai-setup-notice">
-              <p><strong>${escapeHtml(getProviderDisplayName(this.settings.provider))}</strong> wasn't detected in your PATH.</p>
-              <p class="ai-setup-hint">${escapeHtml(
-                LOCAL_AI_PROVIDERS.find((p) => p.id === this.settings.provider)?.installHint ?? '',
-              )}</p>
-              <div class="ai-setup-actions">
-                <button type="button" class="btn-secondary ai-mini-btn" id="ai-rescan-btn">Rescan CLIs</button>
-                <button type="button" class="btn-secondary ai-mini-btn" id="ai-open-settings-btn">Configure Path…</button>
+          ? `<p class="ai-status-line is-ready" title="${escapeHtml(currentStatus.path ?? currentStatus.binary)}"><span class="ai-dot ready"></span><span>${escapeHtml(providerName)} ready</span></p>`
+          : `<div class="ai-missing-note">
+              <p>${escapeHtml(providerName)} wasn't found in your PATH.</p>
+              <div class="ai-missing-links">
+                <button type="button" class="ai-link-btn" id="ai-rescan-btn">Rescan</button>
+                <span aria-hidden="true">&middot;</span>
+                <button type="button" class="ai-link-btn" id="ai-open-settings-btn">Configure path…</button>
               </div>
               ${
                 anyAvailable
-                  ? `<p class="ai-setup-hint" style="margin-top: 8px;">Tip: Switch the provider dropdown above to an installed CLI marked with <strong>●</strong>.</p>`
+                  ? `<p class="ai-missing-tip">Or pick an installed CLI (●) from the menu above.</p>`
                   : ''
               }
             </div>`;
 
+      const suggestions = QUICK_PROMPTS.filter((q) => q.scope !== 'current' || Boolean(activeNote));
+      const suggestionsHtml = suggestions
+        .map(
+          (q) => `
+            <button type="button" class="ai-suggestion-row" data-ai-quick="${q.id}" ${isRunning ? 'disabled' : ''}>
+              <span class="ai-suggestion-label">${escapeHtml(q.label)}</span>
+              <span class="ai-suggestion-desc">${escapeHtml(q.desc)}</span>
+            </button>
+          `,
+        )
+        .join('');
+
       bodyHtml = `
         <div class="ai-empty-state">
           <div class="ai-empty-icon" aria-hidden="true">✦</div>
-          <h3>Local AI Assistant</h3>
-          <p>Ask questions, summarize, extract tasks, or rewrite <strong>${activeTitle}</strong> using your local CLI installation.</p>
+          <h3>${escapeHtml(providerName)}</h3>
+          <p class="ai-empty-sub">
+            ${
+              activeTitle
+                ? `Working with <strong>${escapeHtml(activeTitle)}</strong>`
+                : 'Ask anything across your notes'
+            }
+          </p>
           ${statusHtml}
+          <div class="ai-suggestions" role="group" aria-label="Suggested prompts">
+            ${suggestionsHtml}
+          </div>
         </div>
       `;
     } else {
@@ -221,100 +236,75 @@ export class LocalAiPanelController {
       `;
     }
 
-    const quickPillsHtml = desktop
-      ? `
-        <div class="ai-quick-actions" role="group" aria-label="Quick AI actions">
-          ${QUICK_PROMPTS.filter((q) => q.scope !== 'current' || Boolean(activeNote))
-            .map(
-              (q) =>
-                `<button type="button" class="ai-quick-chip" data-ai-quick="${q.id}" ${isRunning ? 'disabled' : ''}>${escapeHtml(q.label)}</button>`,
-            )
-            .join('')}
-        </div>
-      `
-      : '';
-
-    const contextSummary =
+    const contextHint =
       effectiveScope === 'current' && activeNote
-        ? `Context: ${activeNote.title || activeNote.name}`
+        ? `Using "${activeNote.title || activeNote.name}"`
         : effectiveScope === 'relevant'
-          ? `Context: Relevant notes (${this.callbacks.getAllNotes().length})`
-          : 'Context: None';
+          ? `Searching ${this.callbacks.getAllNotes().length} notes`
+          : 'General chat';
 
     host.innerHTML = `
       <div class="ai-pane-header">
-        <div class="ai-pane-title-row">
-          <span class="ai-pane-title">
-            <span class="ai-sparkle" aria-hidden="true">✦</span>
-            Local AI
-          </span>
-          <div class="ai-pane-header-actions">
-            ${
-              desktop
-                ? `<button type="button" id="ai-settings-btn" class="icon-btn" title="Configure Local AI CLIs" aria-label="Configure Local AI CLIs">
-                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-                   </button>`
-                : ''
-            }
-            ${
-              this.messages.length > 0
-                ? `<button type="button" id="ai-clear-btn" class="icon-btn" title="Clear conversation" aria-label="Clear conversation" ${isRunning ? 'disabled' : ''}>Clear</button>`
-                : ''
-            }
-            <button type="button" id="ai-close-btn" class="icon-btn" title="Close Local AI (Cmd/Ctrl+Shift+A)" aria-label="Close Local AI">&times;</button>
-          </div>
+        <div class="ai-header-left">
+          <span class="ai-sparkle" aria-hidden="true">✦</span>
+          <select
+            id="ai-provider-select"
+            class="ai-provider-trigger"
+            aria-label="Local AI CLI provider"
+            title="${escapeHtml(currentStatus?.path ?? providerName)}"
+            ${isRunning ? 'disabled' : ''}
+          >
+            ${providerOptionsHtml}
+          </select>
         </div>
-        ${
-          desktop
-            ? `
-          <div class="ai-controls-row">
-            <select id="ai-provider-select" class="select-input ai-provider-select" aria-label="Local AI CLI provider" ${isRunning ? 'disabled' : ''}>
-              ${providerOptionsHtml}
-            </select>
-            <div class="segmented ai-scope-segmented" role="group" aria-label="Note context scope">
-              <button type="button" data-ai-scope="current" class="${effectiveScope === 'current' ? 'active' : ''}" ${!activeNote ? 'disabled title="Open a note first"' : ''}>Note</button>
-              <button type="button" data-ai-scope="relevant" class="${effectiveScope === 'relevant' ? 'active' : ''}">Vault</button>
-              <button type="button" data-ai-scope="none" class="${effectiveScope === 'none' ? 'active' : ''}">None</button>
-            </div>
-          </div>
-        `
-            : ''
-        }
+        <div class="ai-pane-header-actions">
+          ${
+            this.messages.length > 0
+              ? `<button type="button" id="ai-clear-btn" class="icon-btn" title="New conversation" aria-label="Clear conversation" ${isRunning ? 'disabled' : ''}>
+                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/></svg>
+                 </button>`
+              : ''
+          }
+          <button type="button" id="ai-settings-btn" class="icon-btn" title="Configure Local AI CLIs" aria-label="Configure Local AI CLIs">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          </button>
+          <button type="button" id="ai-close-btn" class="icon-btn" title="Close Local AI (Cmd/Ctrl+Shift+A)" aria-label="Close Local AI">&times;</button>
+        </div>
       </div>
 
       <div class="ai-pane-body" id="ai-pane-body">
         ${bodyHtml}
       </div>
 
-      ${
-        desktop
-          ? `
-        <div class="ai-pane-footer">
-          ${quickPillsHtml}
-          <form id="ai-prompt-form" class="ai-prompt-form">
-            <textarea
-              id="ai-prompt-input"
-              class="ai-prompt-input"
-              rows="2"
-              placeholder="Ask ${escapeHtml(getProviderDisplayName(this.settings.provider))}… (Enter to send, Shift+Enter for newline)"
-              ${isRunning ? 'disabled' : ''}
-            >${escapeHtml(this.draftPrompt)}</textarea>
-            <div class="ai-prompt-bar">
-              <span class="ai-context-label" title="${escapeHtml(contextSummary)}">${escapeHtml(contextSummary)}</span>
-              ${
-                isRunning
-                  ? `<button type="button" id="ai-stop-btn" class="btn-danger ai-send-btn">Stop</button>`
-                  : `<button type="submit" id="ai-send-btn" class="btn-primary ai-send-btn">Send</button>`
-              }
+      <div class="ai-pane-footer">
+        <form id="ai-prompt-form" class="ai-composer">
+          <textarea
+            id="ai-prompt-input"
+            class="ai-prompt-input"
+            rows="2"
+            placeholder="Ask ${escapeHtml(providerName)}…"
+            ${isRunning ? 'disabled' : ''}
+          >${escapeHtml(this.draftPrompt)}</textarea>
+          <div class="ai-composer-bar">
+            <div class="ai-scope-tabs" role="group" aria-label="Note context scope" title="${escapeHtml(contextHint)}">
+              <button type="button" data-ai-scope="current" class="${effectiveScope === 'current' ? 'active' : ''}" ${!activeNote ? 'disabled title="Open a note first"' : ''}>Note</button>
+              <button type="button" data-ai-scope="relevant" class="${effectiveScope === 'relevant' ? 'active' : ''}">Vault</button>
+              <button type="button" data-ai-scope="none" class="${effectiveScope === 'none' ? 'active' : ''}">None</button>
             </div>
-          </form>
-        </div>
-      `
-          : ''
-      }
+            ${
+              isRunning
+                ? `<button type="button" id="ai-stop-btn" class="ai-submit-btn is-stop" title="Stop generating" aria-label="Stop generating">
+                     <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><rect x="2" y="2" width="8" height="8" rx="1.5"/></svg>
+                   </button>`
+                : `<button type="submit" id="ai-send-btn" class="ai-submit-btn" title="Send (Enter)" aria-label="Send message">
+                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+                   </button>`
+            }
+          </div>
+        </form>
+      </div>
     `;
 
-    // Render sanitized Markdown into assistant message bodies.
     for (const msg of this.messages) {
       if (msg.role === 'assistant' && !msg.error) {
         const el = host.querySelector<HTMLElement>(`[data-ai-msg-body="${msg.id}"]`);
@@ -347,11 +337,10 @@ export class LocalAiPanelController {
     if (msg.role === 'user') {
       return `
         <div class="ai-msg ai-msg-user">
-          <div class="ai-msg-meta">
-            <span>You</span>
-            ${msg.contextLabel ? `<span class="ai-msg-ctx">${escapeHtml(msg.contextLabel)}</span>` : ''}
+          <div class="ai-msg-bubble">
+            <div class="ai-msg-text">${escapeHtml(msg.content).replace(/\n/g, '<br>')}</div>
+            ${msg.contextLabel ? `<div class="ai-msg-ctx">${escapeHtml(msg.contextLabel)}</div>` : ''}
           </div>
-          <div class="ai-msg-text">${escapeHtml(msg.content).replace(/\n/g, '<br>')}</div>
         </div>
       `;
     }
@@ -363,7 +352,7 @@ export class LocalAiPanelController {
     return `
       <div class="ai-msg ai-msg-assistant ${msg.error ? 'is-error' : ''}">
         <div class="ai-msg-meta">
-          <span>${escapeHtml(providerLabel)}</span>
+          <span class="ai-msg-author">${escapeHtml(providerLabel)}</span>
           ${msg.streaming ? `<span class="ai-msg-streaming">Running…</span>` : ''}
         </div>
         ${
@@ -447,8 +436,15 @@ export class LocalAiPanelController {
     });
 
     const promptInput = host.querySelector<HTMLTextAreaElement>('#ai-prompt-input');
+    const resizePromptInput = () => {
+      if (!promptInput) return;
+      promptInput.style.height = 'auto';
+      promptInput.style.height = `${Math.min(promptInput.scrollHeight, 140)}px`;
+    };
+    resizePromptInput();
     promptInput?.addEventListener('input', () => {
       this.draftPrompt = promptInput.value;
+      resizePromptInput();
     });
     promptInput?.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
@@ -469,14 +465,13 @@ export class LocalAiPanelController {
       }
     });
 
-    // Message action buttons
     for (const btn of host.querySelectorAll<HTMLButtonElement>('[data-ai-copy]')) {
       btn.addEventListener('click', async () => {
         const msg = this.messages.find((m) => m.id === btn.dataset.aiCopy);
         if (!msg) return;
         await navigator.clipboard.writeText(msg.content);
         const orig = btn.textContent;
-        btn.textContent = 'Copied!';
+        btn.textContent = 'Copied';
         window.setTimeout(() => {
           btn.textContent = orig;
         }, 1200);
@@ -646,53 +641,66 @@ export class LocalAiPanelController {
 
     section.hidden = false;
 
+    const selectedMeta =
+      LOCAL_AI_PROVIDERS.find((p) => p.id === this.settings.provider) ?? LOCAL_AI_PROVIDERS[0];
+    const selectedInfo = this.getCliStatus(selectedMeta.id);
+    const selectedCustomPath = this.settings.customPaths[selectedMeta.id] ?? '';
+    const selectedCustomModel = this.settings.models[selectedMeta.id] ?? '';
+    const openAdvanced =
+      selectedMeta.id === 'custom' ||
+      Boolean(selectedCustomPath) ||
+      Boolean(selectedCustomModel);
+
     const rowsHtml = LOCAL_AI_PROVIDERS.map((p) => {
       const info = this.getCliStatus(p.id);
-      const customPath = this.settings.customPaths[p.id] ?? '';
-      const customModel = this.settings.models[p.id] ?? '';
-      const statusBadge = this.detecting
-        ? '<span class="ai-settings-badge">Scanning…</span>'
+      const isSelected = this.settings.provider === p.id;
+      const statusHtml = this.detecting
+        ? '<span class="ai-settings-status">Scanning…</span>'
         : info?.available
-          ? `<span class="ai-settings-badge is-ready" title="${escapeHtml(info.path ?? '')}">Installed</span>`
-          : '<span class="ai-settings-badge">Not found</span>';
-
-      const detectedPathLine =
-        info?.available && info.path
-          ? `<div class="ai-settings-detected-path">Detected: <code>${escapeHtml(info.path)}</code></div>`
-          : '';
+          ? `<span class="ai-settings-status is-ready" title="${escapeHtml(info.path ?? '')}"><span class="ai-dot ready"></span>Installed</span>`
+          : '<span class="ai-settings-status">Not found</span>';
 
       return `
-        <div class="ai-settings-card" data-ai-settings-provider="${p.id}">
-          <div class="ai-settings-card-head">
-            <label class="ai-settings-radio">
-              <input type="radio" name="local-ai-provider" value="${p.id}" ${this.settings.provider === p.id ? 'checked' : ''} />
-              <strong>${escapeHtml(p.name)}</strong>
-              ${p.id !== 'custom' ? `<code>${escapeHtml(p.binary)}</code>` : ''}
-            </label>
-            ${statusBadge}
-          </div>
-          ${detectedPathLine}
-          <div class="ai-settings-inputs">
-            <input
-              type="text"
-              data-ai-path="${p.id}"
-              placeholder="${p.id === 'custom' ? '/path/to/your-ai-cli' : `Optional custom path (auto: ${p.binary})`}"
-              value="${escapeHtml(customPath)}"
-              autocomplete="off"
-            />
-            <input
-              type="text"
-              data-ai-model="${p.id}"
-              placeholder="${escapeHtml(p.modelPlaceholder)}"
-              value="${escapeHtml(customModel)}"
-              autocomplete="off"
-            />
-          </div>
-        </div>
+        <label class="ai-settings-row ${isSelected ? 'is-selected' : ''}">
+          <span class="ai-settings-row-left">
+            <input type="radio" name="local-ai-provider" value="${p.id}" ${isSelected ? 'checked' : ''} />
+            <span class="ai-settings-name">${escapeHtml(p.name)}</span>
+            ${p.id !== 'custom' ? `<span class="ai-settings-cmd">${escapeHtml(p.binary)}</span>` : ''}
+          </span>
+          ${statusHtml}
+        </label>
       `;
     }).join('');
 
-    listEl.innerHTML = rowsHtml;
+    listEl.innerHTML = `
+      <div class="ai-settings-rows">
+        ${rowsHtml}
+      </div>
+      <details class="ai-settings-advanced" ${openAdvanced ? 'open' : ''}>
+        <summary>Path &amp; model override for ${escapeHtml(selectedMeta.name)}</summary>
+        ${
+          selectedInfo?.available && selectedInfo.path
+            ? `<p class="ai-settings-detected-path">Detected: <code>${escapeHtml(selectedInfo.path)}</code></p>`
+            : ''
+        }
+        <div class="ai-settings-inputs">
+          <input
+            type="text"
+            id="ai-settings-path-input"
+            placeholder="${selectedMeta.id === 'custom' ? '/path/to/your-ai-cli' : `Custom path (auto: ${selectedMeta.binary})`}"
+            value="${escapeHtml(selectedCustomPath)}"
+            autocomplete="off"
+          />
+          <input
+            type="text"
+            id="ai-settings-model-input"
+            placeholder="${escapeHtml(selectedMeta.modelPlaceholder)}"
+            value="${escapeHtml(selectedCustomModel)}"
+            autocomplete="off"
+          />
+        </div>
+      </details>
+    `;
 
     for (const radio of listEl.querySelectorAll<HTMLInputElement>('input[name="local-ai-provider"]')) {
       radio.addEventListener('change', () => {
@@ -700,29 +708,26 @@ export class LocalAiPanelController {
           this.settings.provider = radio.value as LocalAiProviderId;
           saveLocalAiSettings(this.settings);
           this.renderPane();
+          this.renderSettingsSection();
         }
       });
     }
 
-    for (const input of listEl.querySelectorAll<HTMLInputElement>('[data-ai-path]')) {
-      input.addEventListener('change', () => {
-        const id = input.dataset.aiPath as LocalAiProviderId;
-        const val = input.value.trim();
-        if (val) this.settings.customPaths[id] = val;
-        else delete this.settings.customPaths[id];
-        saveLocalAiSettings(this.settings);
-        void this.ensureDetected(true);
-      });
-    }
+    const pathInput = listEl.querySelector<HTMLInputElement>('#ai-settings-path-input');
+    pathInput?.addEventListener('change', () => {
+      const val = pathInput.value.trim();
+      if (val) this.settings.customPaths[selectedMeta.id] = val;
+      else delete this.settings.customPaths[selectedMeta.id];
+      saveLocalAiSettings(this.settings);
+      void this.ensureDetected(true);
+    });
 
-    for (const input of listEl.querySelectorAll<HTMLInputElement>('[data-ai-model]')) {
-      input.addEventListener('change', () => {
-        const id = input.dataset.aiModel as LocalAiProviderId;
-        const val = input.value.trim();
-        if (val) this.settings.models[id] = val;
-        else delete this.settings.models[id];
-        saveLocalAiSettings(this.settings);
-      });
-    }
+    const modelInput = listEl.querySelector<HTMLInputElement>('#ai-settings-model-input');
+    modelInput?.addEventListener('change', () => {
+      const val = modelInput.value.trim();
+      if (val) this.settings.models[selectedMeta.id] = val;
+      else delete this.settings.models[selectedMeta.id];
+      saveLocalAiSettings(this.settings);
+    });
   }
 }
