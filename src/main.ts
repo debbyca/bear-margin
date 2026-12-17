@@ -2,6 +2,7 @@ import { isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { marked } from 'marked';
 import './styles.css';
+import { LocalAiPanelController } from './ai-panel';
 import { BearEditor, getCalloutMeta } from './bear-editor';
 import { CanvasEditor, getCanvasCounts } from './canvas-editor';
 import {
@@ -57,6 +58,8 @@ import {
 import {
   clearGoogleToken,
   getGoogleClientId,
+  getGoogleClientSecret,
+  getGoogleRedirectUri,
   getStoredGoogleToken,
   requestGoogleAccessToken,
 } from './gdrive-auth';
@@ -80,7 +83,7 @@ import {
   normalizePath,
 } from './nested-notes';
 import { NoteIndex } from './note-index';
-import { addDays, addMonths, parsePlainDate, todayPlainDate } from './plain-date';
+import { addDays, addMonths, formatShortDate, parsePlainDate, todayPlainDate } from './plain-date';
 import { safeSetHTML } from './sanitize';
 import {
   extractNoteSnippet,
@@ -89,6 +92,11 @@ import {
   isCanvasFile,
   isTextFile,
 } from './tags';
+import {
+  cancelTauriLoopbackOAuth,
+  isOAuthCancelledError,
+  openExternalUrl,
+} from './tauri-oauth';
 import { VirtualNoteList } from './virtual-note-list';
 import {
   applyFont,
@@ -113,6 +121,9 @@ import type {
   ThemeId,
 } from './types';
 import {
+  buildCalendarDayNoteFooterHtml,
+  buildCalendarDayPillsHtml,
+  buildCalendarDayTasksHtml,
   buildCalendarMainHtml,
   buildCalendarSidebarHtml,
   buildFlashcardsDecksHtml,
@@ -143,6 +154,7 @@ const EDITOR_MODE_KEY = 'dropbox_bear_editor_mode';
 const SORT_ORDER_KEY = 'dropbox_bear_sort_order';
 const HIDE_SIDEBAR_KEY = 'dropbox_bear_hide_sidebar';
 const HIDE_LIST_KEY = 'dropbox_bear_hide_list';
+const SHOW_AI_PANE_KEY = 'dropbox_bear_show_ai_pane';
 const PINNED_NOTES_KEY = 'dropbox_bear_pinned_notes';
 const STARRED_NOTES_KEY = 'dropbox_bear_starred_notes';
 const GDRIVE_FOLDER_ID_KEY = 'dropbox_bear_gdrive_folder_id';
@@ -160,6 +172,7 @@ interface AppState {
   mode: 'auth' | 'dropbox' | 'gdrive' | 'local' | 'demo';
   authTab: 'dropbox' | 'gdrive';
   authError: string | null;
+  authPendingProvider: 'dropbox' | 'gdrive' | null;
   account: DropboxAccount | null;
   folderPath: string;
   gdriveFolderId: string;
@@ -183,6 +196,7 @@ interface AppState {
   mobilePane: 'sidebar' | 'list' | 'editor';
   hideSidebar: boolean;
   hideList: boolean;
+  showAiPane: boolean;
   projectStatusFilter: 'all' | 'active' | 'completed';
   taskFilterMode: TaskFilterMode;
   calendarYear: number;
@@ -257,6 +271,7 @@ const state: AppState = {
   mode: 'auth',
   authTab: 'dropbox',
   authError: null,
+  authPendingProvider: null,
   account: null,
   folderPath: getDefaultFolder(),
   gdriveFolderId: localStorage.getItem(GDRIVE_FOLDER_ID_KEY) || 'root',
@@ -280,6 +295,7 @@ const state: AppState = {
   mobilePane: 'list',
   hideSidebar: localStorage.getItem(HIDE_SIDEBAR_KEY) === 'true',
   hideList: localStorage.getItem(HIDE_LIST_KEY) === 'true',
+  showAiPane: isTauri() && localStorage.getItem(SHOW_AI_PANE_KEY) === 'true',
   projectStatusFilter: 'all',
   taskFilterMode: 'active',
   calendarYear: initialYM.year,
@@ -322,6 +338,20 @@ const INSIDE_PANEL_OPEN_KEY = 'dropbox_bear_inside_panel_open';
 const READ_TOC_COLLAPSED_KEY = 'dropbox_bear_read_toc_collapsed';
 let bearEditor: BearEditor | null = null;
 let canvasEditor: CanvasEditor | null = null;
+interface ActiveDailyInlineSession {
+  dateIso: string;
+  notePathLower: string | null;
+  latestContent: string;
+  creatingPromise: Promise<Note | null> | null;
+  saveTimer: number | null;
+  uiTimer: number | null;
+  statusClearTimer: number | null;
+}
+let activeDailySession: ActiveDailyInlineSession | null = null;
+let calendarPaneAbortController: AbortController | null = null;
+const noteNavHistory: string[] = [];
+let noteNavIndex = -1;
+const MAX_NOTE_NAV_HISTORY = 100;
 const inNoteFind = new InNoteFindController({
   getEditor: () => bearEditor,
   getReadPreviewEl: () => document.getElementById('markdown-preview'),
@@ -345,6 +375,59 @@ const inNoteFind = new InNoteFindController({
       }
     }
     recomputeHeadingVisibility(preview);
+  },
+});
+
+function collectAllWorkspaceTags(): string[] {
+  const tags: string[] = [];
+  const walk = (nodes: TagNode[]) => {
+    for (const node of nodes) {
+      tags.push(node.fullPath);
+      if (node.children.length > 0) walk(node.children);
+    }
+  };
+  walk(noteIndex.getTagTree());
+  return tags;
+}
+
+function applyAiContentToActiveNote(nextContent: string): void {
+  const active = getSelectedNote();
+  if (!active || isCanvasFile(active.name)) return;
+  const liveNote = applyNoteEdit(active.pathLower, nextContent);
+  if (!liveNote) return;
+  if (bearEditor && state.editorMode !== 'preview') {
+    bearEditor.setDoc(nextContent);
+  } else if (state.editorMode === 'preview') {
+    void updatePreview(nextContent);
+  }
+  scheduleAutosave();
+  scheduleEditUiSync(liveNote.pathLower);
+}
+
+const aiPanel = new LocalAiPanelController({
+  getActiveNote: () => getSelectedNote(),
+  getAllNotes: () => state.notes,
+  getExistingTags: () => collectAllWorkspaceTags(),
+  getSelectedText: () => bearEditor?.getSelectedText() ?? '',
+  getLocalRootPath: () => getLocalSession()?.tauriRootPath ?? null,
+  onAppendToActiveNote: (markdown) => {
+    const active = getSelectedNote();
+    if (!active) return;
+    const base = active.content.replace(/\s+$/, '');
+    const sep = base ? '\n\n' : '';
+    applyAiContentToActiveNote(`${base}${sep}${markdown.trim()}\n`);
+  },
+  onReplaceActiveNote: (markdown) => {
+    applyAiContentToActiveNote(markdown.trimEnd() + '\n');
+  },
+  onCreateNoteFromAi: async (title, markdown) => {
+    await createNewNote(title, '', 'markdown', undefined, markdown.trimEnd() + '\n');
+  },
+  onOpenSettings: () => {
+    openSettingsDialog();
+  },
+  onClosePane: () => {
+    if (state.showAiPane) toggleAiPane();
   },
 });
 let newFileKind: 'markdown' | 'text' | 'canvas' = 'markdown';
@@ -446,11 +529,114 @@ function escapeHtml(str: string): string {
 }
 
 // ---------- Sync & Persistence ----------
+function getRefreshTooltip(): string {
+  if (state.mode === 'dropbox') return 'Sync with Dropbox';
+  if (state.mode === 'gdrive') return 'Sync with Google Drive';
+  if (state.mode === 'local') return 'Rescan local folder';
+  return 'Refresh notes';
+}
+
+function renderRefreshIconSvg(size = 15): string {
+  return `<svg class="refresh-icon-svg" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>`;
+}
+
 function updateSyncButtonUi(): void {
-  const btn = document.getElementById('sync-now-btn');
-  if (btn) {
-    btn.textContent = state.syncing ? '…' : '↻';
+  for (const id of ['sync-now-btn', 'editor-refresh-btn']) {
+    const btn = document.getElementById(id);
+    if (!btn) continue;
+    btn.classList.toggle('is-syncing', state.syncing);
+    btn.setAttribute('aria-busy', String(state.syncing));
+    btn.setAttribute('title', state.syncing ? 'Refreshing…' : getRefreshTooltip());
   }
+}
+
+function refreshWorkspaceNotes(): void {
+  if (state.syncing) return;
+  if (state.mode === 'dropbox') {
+    void syncWithDropbox(false);
+  } else if (state.mode === 'gdrive') {
+    void syncWithGoogleDrive(false);
+  } else if (
+    state.mode === 'local' &&
+    (getLocalSession()?.rootHandle || getLocalSession()?.tauriRootPath)
+  ) {
+    void refreshLocalFolder();
+  } else {
+    syncNoteIndex();
+    renderSidebarOnly();
+    renderNoteListOnly();
+    renderEditorPaneOnly();
+  }
+}
+
+// ---------- Note Navigation History (Back / Forward) ----------
+function clearNoteNavHistory(): void {
+  noteNavHistory.length = 0;
+  noteNavIndex = -1;
+  updateNavHistoryButtonsUi();
+}
+
+function pushNoteHistory(pathLower: string): void {
+  if (!pathLower) return;
+  if (noteNavIndex >= 0 && noteNavHistory[noteNavIndex] === pathLower) {
+    updateNavHistoryButtonsUi();
+    return;
+  }
+  if (noteNavIndex < noteNavHistory.length - 1) {
+    noteNavHistory.splice(noteNavIndex + 1);
+  }
+  noteNavHistory.push(pathLower);
+  if (noteNavHistory.length > MAX_NOTE_NAV_HISTORY) {
+    noteNavHistory.shift();
+  }
+  noteNavIndex = noteNavHistory.length - 1;
+  updateNavHistoryButtonsUi();
+}
+
+function renameNoteInHistory(oldPathLower: string, newPathLower: string): void {
+  for (let i = 0; i < noteNavHistory.length; i++) {
+    if (noteNavHistory[i] === oldPathLower) {
+      noteNavHistory[i] = newPathLower;
+    }
+  }
+}
+
+function findNoteHistoryTarget(delta: -1 | 1): { index: number; pathLower: string } | null {
+  let idx = noteNavIndex + delta;
+  while (idx >= 0 && idx < noteNavHistory.length) {
+    const candidate = noteNavHistory[idx];
+    if (noteIndex.hasPath(candidate) && candidate !== state.selectedNotePath) {
+      return { index: idx, pathLower: candidate };
+    }
+    idx += delta;
+  }
+  return null;
+}
+
+function canGoBack(): boolean {
+  return findNoteHistoryTarget(-1) !== null;
+}
+
+function canGoForward(): boolean {
+  return findNoteHistoryTarget(1) !== null;
+}
+
+function updateNavHistoryButtonsUi(): void {
+  const backBtn = document.getElementById('nav-back-btn');
+  const fwdBtn = document.getElementById('nav-forward-btn');
+  if (backBtn) {
+    backBtn.setAttribute('aria-disabled', String(!canGoBack()));
+  }
+  if (fwdBtn) {
+    fwdBtn.setAttribute('aria-disabled', String(!canGoForward()));
+  }
+}
+
+async function navigateNoteHistory(delta: -1 | 1): Promise<void> {
+  const target = findNoteHistoryTarget(delta);
+  if (!target) return;
+  noteNavIndex = target.index;
+  await navigateToNote(target.pathLower, { fromHistory: true });
 }
 
 function mergeSyncedNotes(incomingNotes: Note[]): {
@@ -486,9 +672,7 @@ function mergeSyncedNotes(incomingNotes: Note[]): {
   syncNoteIndex();
 
   if (state.selectedNotePath && !noteIndex.hasPath(state.selectedNotePath)) {
-    state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? state.notes[0]?.pathLower ?? null;
-  } else if (!state.selectedNotePath && state.notes.length > 0) {
-    state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
+    state.selectedNotePath = null;
   }
 
   const nextSelectedNote = getSelectedNote();
@@ -668,7 +852,8 @@ async function openLocalFolder(): Promise<void> {
     syncNoteIndex();
     state.filter = { kind: 'all' };
     state.searchQuery = '';
-    state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
+    state.selectedNotePath = null;
+    clearNoteNavHistory();
     state.saveState = 'saved';
     state.syncMessage = null;
     renderApp();
@@ -697,7 +882,8 @@ async function openLocalFolderFallback(files: FileList): Promise<void> {
   syncNoteIndex();
   state.filter = { kind: 'all' };
   state.searchQuery = '';
-  state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
+  state.selectedNotePath = null;
+  clearNoteNavHistory();
   state.saveState = 'saved';
   state.syncMessage = null;
   renderApp();
@@ -727,6 +913,7 @@ function applySavedMetadata(
 
   if (updated.pathLower !== targetPath) {
     dirtyNotePaths.delete(targetPath);
+    renameNoteInHistory(targetPath, updated.pathLower);
     if (state.selectedNotePath === targetPath) {
       state.selectedNotePath = updated.pathLower;
     }
@@ -878,6 +1065,9 @@ async function saveCurrentNote(overwrite = false): Promise<void> {
 
 async function flushPendingSave(): Promise<void> {
   flushPendingEditUi();
+  if (activeDailySession) {
+    await flushDailyInlineSave(activeDailySession);
+  }
   if (
     state.saveState === 'unsaved' ||
     state.saveState === 'saving' ||
@@ -1010,7 +1200,15 @@ async function toggleTaskInNote(
   renderSidebarOnly();
   renderNoteListOnly();
   if (state.filter.kind === 'calendar') {
-    renderEditorPaneOnly();
+    if (state.calendarViewMode === 'day') {
+      if (activeDailySession?.notePathLower === note.pathLower && bearEditor) {
+        activeDailySession.latestContent = updatedContent;
+        bearEditor.setDoc(updatedContent);
+      }
+      refreshCalendarDayDynamicSections(state.calendarSelectedDate);
+    } else {
+      renderEditorPaneOnly();
+    }
   }
 
   await persistNoteDirectly(note);
@@ -1039,6 +1237,333 @@ async function openNoteAtLine(notePathLower: string, lineNumber?: number): Promi
     requestAnimationFrame(() => {
       bearEditor?.scrollToLine(lineNumber);
     });
+  }
+}
+
+function clearDailySessionTimers(session: ActiveDailyInlineSession | null): void {
+  if (!session) return;
+  if (session.saveTimer !== null) {
+    window.clearTimeout(session.saveTimer);
+    session.saveTimer = null;
+  }
+  if (session.uiTimer !== null) {
+    window.clearTimeout(session.uiTimer);
+    session.uiTimer = null;
+  }
+  if (session.statusClearTimer !== null) {
+    window.clearTimeout(session.statusClearTimer);
+    session.statusClearTimer = null;
+  }
+}
+
+function setDailySaveStatus(text: string, autoClearMs = 0): void {
+  const statusEl = document.getElementById('cal-day-save-status');
+  const footerEl = document.getElementById('cal-day-note-footer');
+  if (statusEl) {
+    statusEl.textContent = text;
+  }
+  if (footerEl && text) {
+    footerEl.hidden = false;
+  }
+  if (activeDailySession && activeDailySession.statusClearTimer !== null) {
+    window.clearTimeout(activeDailySession.statusClearTimer);
+    activeDailySession.statusClearTimer = null;
+  }
+  if (autoClearMs > 0 && activeDailySession) {
+    const sess = activeDailySession;
+    sess.statusClearTimer = window.setTimeout(() => {
+      sess.statusClearTimer = null;
+      const el = document.getElementById('cal-day-save-status');
+      if (el && el.textContent === text) {
+        el.textContent = '';
+      }
+    }, autoClearMs);
+  }
+}
+
+function refreshCalendarDayFooter(dateIso: string, saveStateText = ''): void {
+  const footerEl = document.getElementById('cal-day-note-footer');
+  if (!footerEl) return;
+  const dailyNotes = noteIndex.getDailyNotesByDate(dateIso);
+  const html = buildCalendarDayNoteFooterHtml(dailyNotes, saveStateText);
+  footerEl.innerHTML = html;
+  footerEl.hidden = !html;
+}
+
+function refreshCalendarDayDynamicSections(dateIso: string): void {
+  const ctx = getCalendarContext();
+  const pillsSlot = document.getElementById('cal-day-pills-slot');
+  if (pillsSlot) {
+    const pillsHtml = buildCalendarDayPillsHtml(ctx, dateIso);
+    pillsSlot.innerHTML = pillsHtml;
+    pillsSlot.hidden = !pillsHtml;
+  }
+  const tasksSection = document.getElementById('cal-day-tasks-section');
+  if (tasksSection) {
+    tasksSection.innerHTML = buildCalendarDayTasksHtml(ctx, dateIso);
+    wireCalendarDayTasksSection(tasksSection, dateIso);
+  }
+}
+
+async function ensureDailyNoteExistsInPlace(dateIso: string, initialContent: string): Promise<Note | null> {
+  const existing = noteIndex.getDailyNotesByDate(dateIso);
+  if (existing.length > 0) return existing[0];
+
+  const safeFilename = `${dateIso}.md`;
+  const defaultRoot =
+    state.mode === 'gdrive'
+      ? normalizePath(state.gdriveFolderName)
+      : normalizeFolderPath(state.folderPath);
+  const targetPath = defaultRoot ? `${defaultRoot}/${safeFilename}` : `/${safeFilename}`;
+
+  const commitDailyNote = (created: Note) => {
+    if (defaultRoot && !state.folders.some((f) => f.toLowerCase() === defaultRoot.toLowerCase())) {
+      state.folders.push(defaultRoot);
+      noteIndex.addFolder(defaultRoot);
+    }
+    state.notes.unshift(created);
+    noteIndex.updateNote(created);
+    renderSidebarOnly();
+    if (state.filter.kind === 'calendar') {
+      renderNoteListOnly();
+    }
+  };
+
+  if (state.mode === 'demo' || (state.mode === 'local' && !state.localWritable)) {
+    const id = `mem-${Date.now()}`;
+    const note: Note = {
+      id,
+      pathLower: targetPath.toLowerCase(),
+      pathDisplay: targetPath,
+      name: safeFilename,
+      rev: id,
+      serverModified: new Date().toISOString(),
+      content: initialContent,
+      title: extractNoteTitle(initialContent, safeFilename),
+      snippet: extractNoteSnippet(initialContent, dateIso, safeFilename),
+      tags: extractTags(initialContent, safeFilename),
+    };
+    commitDailyNote(note);
+    return note;
+  }
+
+  try {
+    let created: Note;
+    if (state.mode === 'local') {
+      created = await createLocalNote(safeFilename, initialContent);
+    } else if (state.mode === 'gdrive') {
+      created = await createDriveNote(state.gdriveFolderId, state.gdriveFolderName, safeFilename, initialContent);
+      await saveCachedDriveNote(created);
+    } else {
+      created = await uploadNote(targetPath, initialContent);
+      await saveCachedNote(created);
+    }
+    commitDailyNote(created);
+    return created;
+  } catch (err) {
+    state.syncMessage = err instanceof Error ? err.message : String(err);
+    renderSyncBanner();
+    return null;
+  }
+}
+
+async function flushDailyInlineSave(session: ActiveDailyInlineSession | null): Promise<void> {
+  if (!session) return;
+  if (session.saveTimer !== null) {
+    window.clearTimeout(session.saveTimer);
+    session.saveTimer = null;
+  }
+  if (session.uiTimer !== null) {
+    window.clearTimeout(session.uiTimer);
+    session.uiTimer = null;
+  }
+
+  if (session.creatingPromise) {
+    await session.creatingPromise;
+  }
+
+  if (!session.notePathLower) {
+    if (session.latestContent.trim().length === 0) return;
+    const created = await ensureDailyNoteExistsInPlace(session.dateIso, session.latestContent);
+    if (!created) return;
+    session.notePathLower = created.pathLower;
+    if (activeDailySession === session) {
+      const host = document.getElementById('cal-day-editor-host');
+      if (host) host.dataset.dailyNotePath = created.pathLower;
+      refreshCalendarDayFooter(session.dateIso, 'Saved');
+      setDailySaveStatus('Saved', 1500);
+    }
+    return;
+  }
+
+  const liveNote = noteIndex.getByPath(session.notePathLower);
+  if (!liveNote) return;
+
+  if (liveNote.content !== session.latestContent) {
+    liveNote.content = session.latestContent;
+    dirtyNotePaths.add(liveNote.pathLower);
+  }
+
+  liveNote.title = extractNoteTitle(liveNote.content, liveNote.name);
+  liveNote.snippet = extractNoteSnippet(liveNote.content, liveNote.title, liveNote.name);
+  liveNote.tags = extractTags(liveNote.content, liveNote.name);
+  const delta = noteIndex.updateNote(liveNote);
+  if (delta.tagsChanged || delta.todoChanged) {
+    renderSidebarOnly();
+    if (state.filter.kind === 'calendar') {
+      renderNoteListOnly();
+    }
+  }
+
+  if (!dirtyNotePaths.has(liveNote.pathLower)) return;
+
+  if (activeDailySession === session) {
+    setDailySaveStatus('Saving…');
+  }
+  await persistNoteDirectly(liveNote);
+  if (activeDailySession === session) {
+    setDailySaveStatus('Saved', 1600);
+  }
+}
+
+function handleDailyInlineChange(session: ActiveDailyInlineSession, val: string): void {
+  session.latestContent = val;
+
+  if (!session.notePathLower) {
+    if (val.trim().length === 0) return;
+    if (!session.creatingPromise) {
+      if (activeDailySession === session) {
+        setDailySaveStatus('Saving…');
+      }
+      session.creatingPromise = ensureDailyNoteExistsInPlace(session.dateIso, val)
+        .then(async (created) => {
+          session.creatingPromise = null;
+          if (!created) return null;
+          session.notePathLower = created.pathLower;
+          if (activeDailySession === session) {
+            const host = document.getElementById('cal-day-editor-host');
+            if (host) host.dataset.dailyNotePath = created.pathLower;
+          }
+          if (session.latestContent !== created.content) {
+            applyNoteEdit(created.pathLower, session.latestContent);
+            await flushDailyInlineSave(session);
+          } else if (activeDailySession === session) {
+            refreshCalendarDayFooter(session.dateIso, 'Saved');
+            setDailySaveStatus('Saved', 1600);
+            refreshCalendarDayDynamicSections(session.dateIso);
+          }
+          return created;
+        })
+        .catch(() => {
+          session.creatingPromise = null;
+          return null;
+        });
+    }
+    return;
+  }
+
+  applyNoteEdit(session.notePathLower, val);
+
+  if (session.uiTimer !== null) {
+    window.clearTimeout(session.uiTimer);
+  }
+  session.uiTimer = window.setTimeout(() => {
+    session.uiTimer = null;
+    if (!session.notePathLower) return;
+    const liveNote = noteIndex.getByPath(session.notePathLower);
+    if (!liveNote) return;
+    liveNote.title = extractNoteTitle(liveNote.content, liveNote.name);
+    liveNote.snippet = extractNoteSnippet(liveNote.content, liveNote.title, liveNote.name);
+    liveNote.tags = extractTags(liveNote.content, liveNote.name);
+    const delta = noteIndex.updateNote(liveNote);
+    if (delta.tagsChanged || delta.todoChanged) {
+      renderSidebarOnly();
+      if (state.filter.kind === 'calendar') {
+        renderNoteListOnly();
+      }
+    }
+    if (
+      state.filter.kind === 'calendar' &&
+      activeDailySession === session &&
+      state.calendarViewMode === 'day'
+    ) {
+      const addForm = document.getElementById('cal-day-add-task-form');
+      if (!addForm || addForm.hidden) {
+        refreshCalendarDayDynamicSections(session.dateIso);
+      }
+    }
+  }, 300);
+
+  if (session.saveTimer !== null) {
+    window.clearTimeout(session.saveTimer);
+  }
+  session.saveTimer = window.setTimeout(() => {
+    void flushDailyInlineSave(session);
+  }, 1200);
+}
+
+async function addTaskForDate(dateIso: string, rawTaskText: string): Promise<void> {
+  const cleanText = rawTaskText.trim();
+  if (!cleanText) return;
+
+  if (!state.calendarFilters.showTasks) {
+    state.calendarFilters.showTasks = true;
+    const tasksFilterInput = document.querySelector<HTMLInputElement>('[data-cal-filter="showTasks"]');
+    if (tasksFilterInput) tasksFilterInput.checked = true;
+  }
+
+  const hasDateToken = /(?:^|\s)@\d{4}-\d{2}-\d{2}\b/.test(cleanText);
+  const taskLine = hasDateToken ? `- [ ] ${cleanText}` : `- [ ] ${cleanText} @${dateIso}`;
+
+  if (activeDailySession && activeDailySession.dateIso === dateIso && activeDailySession.creatingPromise) {
+    await activeDailySession.creatingPromise;
+  }
+
+  const existing = noteIndex.getDailyNotesByDate(dateIso);
+  let targetNote: Note | null = existing[0] ?? null;
+
+  if (targetNote) {
+    const base = targetNote.content;
+    const prefix = base.length === 0 ? '' : base.endsWith('\n') ? '' : '\n';
+    const nextContent = `${base}${prefix}${taskLine}\n`;
+    targetNote.content = nextContent;
+    targetNote.title = extractNoteTitle(nextContent, targetNote.name);
+    targetNote.snippet = extractNoteSnippet(nextContent, targetNote.title, targetNote.name);
+    targetNote.tags = extractTags(nextContent, targetNote.name);
+    dirtyNotePaths.add(targetNote.pathLower);
+    noteIndex.updateNote(targetNote);
+
+    if (activeDailySession && activeDailySession.notePathLower === targetNote.pathLower) {
+      activeDailySession.latestContent = nextContent;
+      bearEditor?.setDoc(nextContent);
+    }
+
+    renderSidebarOnly();
+    renderNoteListOnly();
+    if (state.filter.kind === 'calendar' && state.calendarViewMode === 'day' && state.calendarSelectedDate === dateIso) {
+      refreshCalendarDayDynamicSections(dateIso);
+      refreshCalendarDayFooter(dateIso, 'Saving…');
+    }
+
+    await persistNoteDirectly(targetNote);
+    if (state.filter.kind === 'calendar' && state.calendarViewMode === 'day' && state.calendarSelectedDate === dateIso) {
+      setDailySaveStatus('Saved', 1600);
+    }
+  } else {
+    const created = await ensureDailyNoteExistsInPlace(dateIso, `${taskLine}\n`);
+    if (!created) return;
+    if (activeDailySession && activeDailySession.dateIso === dateIso) {
+      activeDailySession.notePathLower = created.pathLower;
+      activeDailySession.latestContent = created.content;
+      const host = document.getElementById('cal-day-editor-host');
+      if (host) host.dataset.dailyNotePath = created.pathLower;
+      bearEditor?.setDoc(created.content);
+    }
+    if (state.filter.kind === 'calendar' && state.calendarViewMode === 'day' && state.calendarSelectedDate === dateIso) {
+      refreshCalendarDayDynamicSections(dateIso);
+      refreshCalendarDayFooter(dateIso, 'Saved');
+      setDailySaveStatus('Saved', 1600);
+    }
   }
 }
 
@@ -1156,6 +1681,7 @@ async function createNewNote(
     state.notes.unshift(created);
     noteIndex.updateNote(created);
     state.selectedNotePath = created.pathLower;
+    pushNoteHistory(created.pathLower);
     state.saveState = 'saved';
     state.mobilePane = 'editor';
     if (appRoot.querySelector('.workspace')) {
@@ -1309,8 +1835,7 @@ async function deleteSelectedNote(): Promise<void> {
   dirtyNotePaths.delete(note.pathLower);
   state.notes = state.notes.filter((n) => n.pathLower !== note.pathLower);
   noteIndex.removeNote(note.pathLower);
-  const remaining = getFilteredNotes();
-  state.selectedNotePath = remaining[0]?.pathLower ?? null;
+  state.selectedNotePath = null;
   state.saveState = 'saved';
   if (appRoot.querySelector('.workspace')) {
     renderSidebarOnly();
@@ -1398,6 +1923,11 @@ function openSettingsDialog(): void {
   } else {
     accountInfo.textContent = 'Signed in with Dropbox';
     signOutBtn.textContent = 'Sign out';
+  }
+
+  aiPanel.renderSettingsSection();
+  if (isTauri()) {
+    void aiPanel.ensureDetected();
   }
 
   dialog.showModal();
@@ -1695,6 +2225,7 @@ function wireDialogs(): void {
       state.folders = [];
       syncNoteIndex();
       state.selectedNotePath = null;
+      clearNoteNavHistory();
       await syncWithGoogleDrive(true);
       return;
     }
@@ -1710,10 +2241,15 @@ function wireDialogs(): void {
       state.folders = [];
       syncNoteIndex();
       state.selectedNotePath = null;
+      clearNoteNavHistory();
       await syncWithDropbox(true);
     } else {
       renderApp();
     }
+  });
+
+  document.getElementById('rescan-local-ai-btn')?.addEventListener('click', () => {
+    void aiPanel.ensureDetected(true);
   });
 
   signOutBtn.addEventListener('click', async () => {
@@ -1736,6 +2272,7 @@ function wireDialogs(): void {
     state.folders = [];
     syncNoteIndex();
     state.selectedNotePath = null;
+    clearNoteNavHistory();
     state.syncMessage = null;
     renderApp();
   });
@@ -1806,10 +2343,13 @@ function wireDialogs(): void {
 
 // ---------- Rendering ----------
 function renderAuthScreen(): void {
+  const desktopApp = isTauri();
   const existingKey = getAppKey();
   const existingGoogleId = getGoogleClientId();
+  const existingGoogleSecret = desktopApp ? getGoogleClientSecret() : '';
   const redirectUri = getRedirectUri();
-  const originUri = window.location.origin;
+  const googleRedirectOrOrigin = desktopApp ? getGoogleRedirectUri() : window.location.origin;
+  const isPending = state.authPendingProvider !== null;
 
   appRoot.innerHTML = `
     <main class="auth-screen">
@@ -1841,13 +2381,32 @@ function renderAuthScreen(): void {
                 placeholder="e.g. a1b2c3d4e5f6g7h"
                 value="${escapeHtml(existingKey)}"
                 autocomplete="off"
+                ${isPending ? 'disabled' : ''}
                 required
               />
               <p class="field-hint">
-                Uses OAuth 2.0 PKCE directly from your browser — no App Secret required.
+                ${
+                  desktopApp
+                    ? 'Opens your default browser using OAuth 2.0 PKCE — no App Secret required.'
+                    : 'Uses OAuth 2.0 PKCE directly from your browser — no App Secret required.'
+                }
               </p>
             </div>
-            <button type="submit" class="btn-primary">Sign in with Dropbox</button>
+            <div style="display: flex; gap: 8px;">
+              <button type="submit" class="btn-primary" style="flex: 1;" ${isPending ? 'disabled' : ''}>
+                ${state.authPendingProvider === 'dropbox' ? 'Waiting for browser sign-in…' : 'Sign in with Dropbox'}
+              </button>
+              ${
+                state.authPendingProvider === 'dropbox'
+                  ? `<button type="button" id="cancel-oauth-btn" class="btn-secondary">Cancel</button>`
+                  : ''
+              }
+            </div>
+            ${
+              state.authPendingProvider === 'dropbox'
+                ? `<p class="field-hint" style="margin-top: 4px;">Complete sign-in in your browser window — Antler will return automatically.</p>`
+                : ''
+            }
           </form>
         `
             : `
@@ -1860,13 +2419,49 @@ function renderAuthScreen(): void {
                 placeholder="e.g. 1234567890-abc.apps.googleusercontent.com"
                 value="${escapeHtml(existingGoogleId)}"
                 autocomplete="off"
+                ${isPending ? 'disabled' : ''}
                 required
               />
-              <p class="field-hint">
-                Uses Google Identity Services directly from your browser — no Client Secret required.
-              </p>
+              ${
+                desktopApp
+                  ? `
+                <label class="field-label" for="google-client-secret" style="margin-top: 12px;">
+                  Google Client Secret <span style="font-weight: 400; opacity: 0.75;">(recommended for desktop)</span>
+                </label>
+                <input
+                  id="google-client-secret"
+                  type="password"
+                  placeholder="Optional for Web client ID; required for Desktop app client ID"
+                  value="${escapeHtml(existingGoogleSecret)}"
+                  autocomplete="off"
+                  ${isPending ? 'disabled' : ''}
+                />
+                <p class="field-hint">
+                  Opens your default browser for Google sign-in. Using a <strong>Desktop app</strong> Client ID + Client Secret enables automatic background token refresh without configuring redirect URIs.
+                </p>
+              `
+                  : `
+                <p class="field-hint">
+                  Uses Google Identity Services directly from your browser — no Client Secret required.
+                </p>
+              `
+              }
             </div>
-            <button type="submit" class="btn-primary">Sign in with Google Drive</button>
+            <div style="display: flex; gap: 8px;">
+              <button type="submit" class="btn-primary" style="flex: 1;" ${isPending ? 'disabled' : ''}>
+                ${state.authPendingProvider === 'gdrive' ? 'Waiting for browser sign-in…' : 'Sign in with Google Drive'}
+              </button>
+              ${
+                state.authPendingProvider === 'gdrive'
+                  ? `<button type="button" id="cancel-oauth-btn" class="btn-secondary">Cancel</button>`
+                  : ''
+              }
+            </div>
+            ${
+              state.authPendingProvider === 'gdrive'
+                ? `<p class="field-hint" style="margin-top: 4px;">Complete sign-in in your browser window — Antler will return automatically.</p>`
+                : ''
+            }
           </form>
         `
         }
@@ -1902,19 +2497,37 @@ function renderAuthScreen(): void {
             </ol>
           </details>
         `
-            : `
+            : desktopApp
+              ? `
+          <details class="setup-details">
+            <summary>First-time Google Drive desktop setup (takes 2 minutes)</summary>
+            <ol>
+              <li>Open <a href="https://console.cloud.google.com/apis/library/drive.googleapis.com" target="_blank" rel="noopener noreferrer">Google Cloud Console</a> and enable the <strong>Google Drive API</strong>.</li>
+              <li>Under <strong>OAuth consent screen</strong>, add your Gmail as a <strong>Test user</strong>.</li>
+              <li><strong>Option A — Desktop app Client ID (recommended):</strong> In <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener noreferrer">Credentials</a>, click <strong>+ Create Credentials &rarr; OAuth client ID &rarr; Desktop app</strong>, then paste both the <strong>Client ID</strong> and <strong>Client Secret</strong> above. No redirect URI is needed, and Antler refreshes your session automatically in the background.</li>
+              <li><strong>Option B — Reuse a Web application Client ID:</strong> Open your existing Web client in <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener noreferrer">Credentials</a>, scroll to <strong>Authorized redirect URIs</strong> (separate from <em>Authorized JavaScript origins</em>), click <strong>+ ADD URI</strong>, add this exact URL, click <strong>Save</strong>, and wait ~30 seconds:
+                <div class="redirect-copy-row">
+                  <code id="redirect-uri-code">${escapeHtml(googleRedirectOrOrigin)}</code>
+                  <button type="button" id="copy-redirect-btn" class="btn-secondary" style="padding: 4px 8px; font-size: 11.5px;">Copy</button>
+                </div>
+              </li>
+            </ol>
+          </details>
+        `
+              : `
           <details class="setup-details">
             <summary>First-time Google Drive setup (takes 2 minutes)</summary>
             <ol>
               <li>Open <a href="https://console.cloud.google.com/apis/library/drive.googleapis.com" target="_blank" rel="noopener noreferrer">Google Cloud Console</a> and enable the <strong>Google Drive API</strong>.</li>
               <li>Under <strong>OAuth consent screen</strong>, add your Gmail as a <strong>Test user</strong>.</li>
-              <li>Under <strong>Credentials &rarr; Create Credentials &rarr; OAuth client ID</strong>, choose <strong>Web application</strong>.</li>
+              <li>Under <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener noreferrer">Credentials</a> &rarr; <strong>Create Credentials &rarr; OAuth client ID</strong>, choose <strong>Web application</strong>.</li>
               <li>Under <strong>Authorized JavaScript origins</strong>, add this exact origin:
                 <div class="redirect-copy-row">
-                  <code id="redirect-uri-code">${escapeHtml(originUri)}</code>
+                  <code id="redirect-uri-code">${escapeHtml(googleRedirectOrOrigin)}</code>
                   <button type="button" id="copy-redirect-btn" class="btn-secondary" style="padding: 4px 8px; font-size: 11.5px;">Copy</button>
                 </div>
               </li>
+              <li><em>Using the Mac desktop app too?</em> Also add <code>http://localhost:43821/oauth/callback</code> under <strong>Authorized redirect URIs</strong> (or create a separate <strong>Desktop app</strong> Client ID).</li>
               <li>Copy your <strong>Client ID</strong> and paste it above (or set <code>VITE_GOOGLE_CLIENT_ID</code> in Netlify).</li>
             </ol>
           </details>
@@ -1926,21 +2539,45 @@ function renderAuthScreen(): void {
 
   for (const tabBtn of appRoot.querySelectorAll<HTMLButtonElement>('[data-auth-tab]')) {
     tabBtn.addEventListener('click', () => {
+      if (state.authPendingProvider) {
+        void cancelTauriLoopbackOAuth();
+        state.authPendingProvider = null;
+      }
       state.authTab = tabBtn.dataset.authTab as 'dropbox' | 'gdrive';
       state.authError = null;
       renderAuthScreen();
     });
   }
 
+  const cancelBtn = document.getElementById('cancel-oauth-btn') as HTMLButtonElement | null;
+  cancelBtn?.addEventListener('click', () => {
+    void cancelTauriLoopbackOAuth();
+    state.authPendingProvider = null;
+    state.authError = null;
+    renderAuthScreen();
+  });
+
   const authForm = document.getElementById('auth-form') as HTMLFormElement | null;
   authForm?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const keyInput = document.getElementById('dropbox-app-key') as HTMLInputElement;
+    const keyVal = keyInput.value;
     try {
       state.authError = null;
-      await startDropboxLogin(keyInput.value);
+      if (desktopApp) {
+        state.authPendingProvider = 'dropbox';
+        renderAuthScreen();
+      }
+      const tokens = await startDropboxLogin(keyVal);
+      state.authPendingProvider = null;
+      if (tokens) {
+        await enterDropboxSession();
+      }
     } catch (err) {
-      state.authError = err instanceof Error ? err.message : String(err);
+      state.authPendingProvider = null;
+      if (!isOAuthCancelledError(err)) {
+        state.authError = err instanceof Error ? err.message : String(err);
+      }
       renderAuthScreen();
     }
   });
@@ -1949,22 +2586,23 @@ function renderAuthScreen(): void {
   gdriveForm?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const idInput = document.getElementById('google-client-id') as HTMLInputElement;
+    const secretInput = document.getElementById('google-client-secret') as HTMLInputElement | null;
+    const clientIdVal = idInput.value;
+    const clientSecretVal = secretInput ? secretInput.value : undefined;
     try {
       state.authError = null;
-      await requestGoogleAccessToken(idInput.value, 'select_account');
-      state.mode = 'gdrive';
-      await hydrateDriveFromCache();
-      renderApp();
-      getGoogleDriveAccount()
-        .then((acc) => {
-          state.account = acc;
-        })
-        .catch(() => {
-          // non-fatal
-        });
-      await syncWithGoogleDrive(false);
+      if (desktopApp) {
+        state.authPendingProvider = 'gdrive';
+        renderAuthScreen();
+      }
+      await requestGoogleAccessToken(clientIdVal, 'select_account', clientSecretVal);
+      state.authPendingProvider = null;
+      await enterGoogleDriveSession();
     } catch (err) {
-      state.authError = err instanceof Error ? err.message : String(err);
+      state.authPendingProvider = null;
+      if (!isOAuthCancelledError(err)) {
+        state.authError = err instanceof Error ? err.message : String(err);
+      }
       renderAuthScreen();
     }
   });
@@ -1990,14 +2628,15 @@ function renderAuthScreen(): void {
     state.notes = createDemoNotes();
     state.folders = [];
     syncNoteIndex();
-    state.selectedNotePath = state.notes[0]?.pathLower ?? null;
+    state.selectedNotePath = null;
+    clearNoteNavHistory();
     state.filter = { kind: 'all' };
     state.saveState = 'saved';
     renderApp();
   });
 
   const copyBtn = document.getElementById('copy-redirect-btn') as HTMLButtonElement;
-  const copyTarget = state.authTab === 'dropbox' ? redirectUri : originUri;
+  const copyTarget = state.authTab === 'dropbox' ? redirectUri : googleRedirectOrOrigin;
   copyBtn.addEventListener('click', async () => {
     await navigator.clipboard.writeText(copyTarget);
     copyBtn.textContent = 'Copied!';
@@ -2857,27 +3496,33 @@ function renderNoteListOnly(preFiltered?: Note[]): void {
       renderSyncBanner();
     });
     document.getElementById('cal-prev-month')?.addEventListener('click', () => {
-      const next = addMonths(state.calendarYear, state.calendarMonth, -1);
-      state.calendarYear = next.year;
-      state.calendarMonth = next.month;
-      renderNoteListOnly();
-      renderEditorPaneOnly();
+      void flushDailyInlineSave(activeDailySession).then(() => {
+        const next = addMonths(state.calendarYear, state.calendarMonth, -1);
+        state.calendarYear = next.year;
+        state.calendarMonth = next.month;
+        renderNoteListOnly();
+        renderEditorPaneOnly();
+      });
     });
     document.getElementById('cal-next-month')?.addEventListener('click', () => {
-      const next = addMonths(state.calendarYear, state.calendarMonth, 1);
-      state.calendarYear = next.year;
-      state.calendarMonth = next.month;
-      renderNoteListOnly();
-      renderEditorPaneOnly();
+      void flushDailyInlineSave(activeDailySession).then(() => {
+        const next = addMonths(state.calendarYear, state.calendarMonth, 1);
+        state.calendarYear = next.year;
+        state.calendarMonth = next.month;
+        renderNoteListOnly();
+        renderEditorPaneOnly();
+      });
     });
     document.getElementById('cal-today-btn')?.addEventListener('click', () => {
-      const t = todayPlainDate();
-      const ym = parseInitialCalendarYM(t);
-      state.calendarYear = ym.year;
-      state.calendarMonth = ym.month;
-      state.calendarSelectedDate = t;
-      renderNoteListOnly();
-      renderEditorPaneOnly();
+      void flushDailyInlineSave(activeDailySession).then(() => {
+        const t = todayPlainDate();
+        const ym = parseInitialCalendarYM(t);
+        state.calendarYear = ym.year;
+        state.calendarMonth = ym.month;
+        state.calendarSelectedDate = t;
+        renderNoteListOnly();
+        renderEditorPaneOnly();
+      });
     });
 
     const scrollEl = pane.querySelector<HTMLElement>('.cal-sidebar-scroll');
@@ -2887,18 +3532,20 @@ function renderNoteListOnly(preFiltered?: Note[]): void {
         const dayBtn = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-cal-select-day]');
         if (dayBtn) {
           const iso = dayBtn.dataset.calSelectDay!;
-          const p = parsePlainDate(iso);
-          if (p) {
-            state.calendarYear = p.year;
-            state.calendarMonth = p.month;
-          }
-          state.calendarSelectedDate = iso;
-          state.calendarViewMode = 'day';
-          state.mobilePane = 'editor';
-          const ws = appRoot.querySelector<HTMLElement>('.workspace');
-          if (ws) ws.dataset.mobilePane = 'editor';
-          renderNoteListOnly();
-          renderEditorPaneOnly();
+          void flushDailyInlineSave(activeDailySession).then(() => {
+            const p = parsePlainDate(iso);
+            if (p) {
+              state.calendarYear = p.year;
+              state.calendarMonth = p.month;
+            }
+            state.calendarSelectedDate = iso;
+            state.calendarViewMode = 'day';
+            state.mobilePane = 'editor';
+            const ws = appRoot.querySelector<HTMLElement>('.workspace');
+            if (ws) ws.dataset.mobilePane = 'editor';
+            renderNoteListOnly();
+            renderEditorPaneOnly();
+          });
         }
       });
     }
@@ -3341,6 +3988,9 @@ function renderEditorFooterTags(note: Note): void {
 
 function applyFilter(nextFilter: FilterSelection, ensureSelection = false): void {
   const prevKind = state.filter.kind;
+  if (prevKind === 'calendar' && nextFilter.kind !== 'calendar' && activeDailySession) {
+    void flushDailyInlineSave(activeDailySession);
+  }
   state.filter = nextFilter;
   state.mobilePane = nextFilter.kind === 'calendar' || nextFilter.kind === 'flashcards' ? 'editor' : 'list';
 
@@ -3387,7 +4037,7 @@ function applyFilter(nextFilter: FilterSelection, ensureSelection = false): void
 
 async function navigateToNote(
   targetPath: string,
-  options: { resetFilter?: boolean } = {},
+  options: { resetFilter?: boolean; fromHistory?: boolean } = {},
 ): Promise<void> {
   const wasSpecialMain = state.filter.kind === 'calendar' || state.filter.kind === 'flashcards';
   if (targetPath === state.selectedNotePath && !options.resetFilter && !wasSpecialMain) {
@@ -3401,6 +4051,9 @@ async function navigateToNote(
 
   await flushPendingSave();
   state.selectedNotePath = targetPath;
+  if (!options.fromHistory) {
+    pushNoteHistory(targetPath);
+  }
   state.saveState = dirtyNotePaths.has(targetPath) ? 'unsaved' : 'saved';
   state.mobilePane = 'editor';
 
@@ -3458,7 +4111,7 @@ function wireSidebarTagDelegation(): void {
 
     const selectBtn = target.closest<HTMLButtonElement>('[data-select-tag]');
     if (selectBtn && treeEl.contains(selectBtn)) {
-      applyFilter({ kind: 'tag', tag: selectBtn.dataset.selectTag! }, true);
+      applyFilter({ kind: 'tag', tag: selectBtn.dataset.selectTag! });
     }
   });
 }
@@ -3505,14 +4158,61 @@ function toggleSidebarPane(): void {
   applyPaneVisibility();
 }
 
+function toggleAiPane(): void {
+  state.showAiPane = !state.showAiPane;
+  try {
+    localStorage.setItem(SHOW_AI_PANE_KEY, String(state.showAiPane));
+  } catch {
+    // ignore
+  }
+  const ws = appRoot.querySelector<HTMLElement>('.workspace');
+  if (ws) {
+    ws.dataset.showAi = String(state.showAiPane);
+  }
+  const pane = document.getElementById('ai-pane');
+  if (pane) {
+    pane.hidden = !state.showAiPane;
+  }
+  for (const id of ['toggle-ai-btn', 'sidebar-ai-btn']) {
+    const btn = document.getElementById(id);
+    if (btn) {
+      btn.classList.toggle('active', state.showAiPane);
+      btn.setAttribute('aria-pressed', String(state.showAiPane));
+    }
+  }
+  if (state.showAiPane) {
+    aiPanel.renderPane();
+    void aiPanel.ensureDetected();
+    window.setTimeout(() => {
+      document.getElementById('ai-prompt-input')?.focus();
+    }, 30);
+  }
+}
+
+function isApplePlatform(): boolean {
+  const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+  const platform = nav.userAgentData?.platform || navigator.platform || navigator.userAgent || '';
+  return /mac|iphone|ipad|ipod/i.test(platform);
+}
+
+function getNewNoteShortcutLabel(): string {
+  return isApplePlatform() ? '⌘N' : 'Ctrl+N';
+}
+
 function buildEditorPaneHtml(activeNote: Note | null): string {
   if (!activeNote) {
+    const hasNotes = state.notes.length > 0;
+    const shortcutLabel = getNewNoteShortcutLabel();
     return `
-      <div class="empty-state">
-        <div>
-          <h2>Select or create a note</h2>
-          <p>Your Markdown files in <code>${escapeHtml(state.folderPath)}</code> will appear here.</p>
-          <button type="button" id="empty-new-note-btn" class="btn-primary">+ Create New Note</button>
+      <div class="empty-state editor-empty-state">
+        <div class="empty-state-content">
+          <div class="empty-state-app-icon" aria-hidden="true">𖠅</div>
+          <h2>${hasNotes ? 'No note selected' : 'No notes yet'}</h2>
+          <p>${
+            hasNotes
+              ? `Select a note from the list, or press ${shortcutLabel} to create a new one`
+              : `Press ${shortcutLabel} to create your first note`
+          }</p>
         </div>
       </div>
     `;
@@ -3521,6 +4221,10 @@ function buildEditorPaneHtml(activeNote: Note | null): string {
   const activeIsCanvas = isCanvasFile(activeNote.name);
   const activePinned = state.pinnedNotes.has(activeNote.pathLower);
   const activeStarred = state.starredNotes.has(activeNote.pathLower);
+  const canBack = canGoBack();
+  const canForward = canGoForward();
+  const mac = isApplePlatform();
+  const refreshTitle = state.syncing ? 'Refreshing…' : getRefreshTooltip();
 
   return `
     <div class="editor-toolbar">
@@ -3548,6 +4252,38 @@ function buildEditorPaneHtml(activeNote: Note | null): string {
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
           </button>
         </span>
+        <span class="nav-history-group" role="group" aria-label="Note history">
+          <button
+            type="button"
+            id="nav-back-btn"
+            class="icon-btn"
+            title="Back (${mac ? '⌘[' : 'Alt+←'})"
+            aria-label="Go back"
+            aria-disabled="${!canBack}"
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
+          </button>
+          <button
+            type="button"
+            id="nav-forward-btn"
+            class="icon-btn"
+            title="Forward (${mac ? '⌘]' : 'Alt+→'})"
+            aria-label="Go forward"
+            aria-disabled="${!canForward}"
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+          </button>
+        </span>
+        <button
+          type="button"
+          id="editor-refresh-btn"
+          class="icon-btn editor-refresh-btn ${state.syncing ? 'is-syncing' : ''}"
+          title="${escapeHtml(refreshTitle)}"
+          aria-label="${escapeHtml(refreshTitle)}"
+          aria-busy="${state.syncing}"
+        >
+          ${renderRefreshIconSvg(14)}
+        </button>
         <span class="editor-filename" title="${escapeHtml(activeNote.pathDisplay)}">${escapeHtml(activeNote.name)}</span>
       </div>
       <div class="editor-toolbar-right">
@@ -3574,6 +4310,16 @@ function buildEditorPaneHtml(activeNote: Note | null): string {
           aria-label="Find in note"
         >
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        </button>
+        <button
+          type="button"
+          id="toggle-ai-btn"
+          class="icon-btn ${state.showAiPane ? 'active' : ''}"
+          title="Toggle Local AI Assistant (Cmd/Ctrl+Shift+A)"
+          aria-label="Toggle Local AI assistant"
+          aria-pressed="${state.showAiPane}"
+        >
+          <span style="font-size: 14px; line-height: 1;" aria-hidden="true">✦</span>
         </button>
         <button type="button" id="save-now-btn" class="icon-btn save-action-btn" title="${
           state.mode === 'local' && !state.localWritable
@@ -3655,12 +4401,26 @@ function wireEditorPane(activeNote: Note | null): void {
 
   document.getElementById('toggle-focus-btn')?.addEventListener('click', toggleFocusMode);
   document.getElementById('toggle-sidebar-btn')?.addEventListener('click', toggleSidebarPane);
+  document.getElementById('nav-back-btn')?.addEventListener('click', () => {
+    if (!canGoBack()) return;
+    void navigateNoteHistory(-1);
+  });
+  document.getElementById('nav-forward-btn')?.addEventListener('click', () => {
+    if (!canGoForward()) return;
+    void navigateNoteHistory(1);
+  });
+  document.getElementById('editor-refresh-btn')?.addEventListener('click', () => {
+    refreshWorkspaceNotes();
+  });
   document.getElementById('find-in-note-btn')?.addEventListener('click', () => {
     if (inNoteFind.open) {
       inNoteFind.closeFind(true);
     } else {
       inNoteFind.openFind();
     }
+  });
+  document.getElementById('toggle-ai-btn')?.addEventListener('click', () => {
+    toggleAiPane();
   });
 
   for (const modeBtn of appRoot.querySelectorAll<HTMLButtonElement>('[data-editor-mode]')) {
@@ -3798,99 +4558,262 @@ function wireEditorPane(activeNote: Note | null): void {
   if (!activeIsCanvas) {
     inNoteFind.bindDomAndRefresh();
   }
+  if (state.showAiPane) {
+    aiPanel.renderPane();
+  }
+}
+
+function wireCalendarDayTasksSection(sectionEl: HTMLElement, dateIso: string): void {
+  const addBtn = sectionEl.querySelector<HTMLButtonElement>('#cal-day-add-task-btn');
+  const form = sectionEl.querySelector<HTMLFormElement>('#cal-day-add-task-form');
+  const input = sectionEl.querySelector<HTMLInputElement>('#cal-day-new-task-input');
+  const cancelBtn = sectionEl.querySelector<HTMLButtonElement>('#cal-day-add-task-cancel');
+  const emptyRow = sectionEl.querySelector<HTMLElement>('#cal-day-tasks-empty-row');
+  const footerWrap = sectionEl.querySelector<HTMLElement>('.cal-day-tasks-footer');
+
+  const closeForm = (restoreFocus = false) => {
+    if (!form) return;
+    form.hidden = true;
+    if (input) input.value = '';
+    if (emptyRow) emptyRow.hidden = false;
+    if (footerWrap) footerWrap.hidden = false;
+    if (restoreFocus) addBtn?.focus();
+  };
+
+  addBtn?.addEventListener('click', () => {
+    if (!form) return;
+    if (emptyRow) emptyRow.hidden = true;
+    if (footerWrap) footerWrap.hidden = true;
+    form.hidden = false;
+    input?.focus();
+  });
+
+  cancelBtn?.addEventListener('click', () => closeForm(true));
+
+  input?.addEventListener('keydown', (e) => {
+    if (e.isComposing) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeForm(true);
+    }
+  });
+
+  form?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const text = input?.value.trim() ?? '';
+    if (!text) {
+      input?.focus();
+      return;
+    }
+    if (input) input.value = '';
+    void addTaskForDate(dateIso, text);
+  });
 }
 
 function wireCalendarMainPane(pane: HTMLElement): void {
-  document.getElementById('mobile-to-list')?.addEventListener('click', () => {
-    state.mobilePane = 'list';
-    const ws = appRoot.querySelector<HTMLElement>('.workspace');
-    if (ws) ws.dataset.mobilePane = 'list';
-  });
+  calendarPaneAbortController?.abort();
+  calendarPaneAbortController = new AbortController();
+  const { signal } = calendarPaneAbortController;
+
+  document.getElementById('mobile-to-list')?.addEventListener(
+    'click',
+    () => {
+      state.mobilePane = 'list';
+      const ws = appRoot.querySelector<HTMLElement>('.workspace');
+      if (ws) ws.dataset.mobilePane = 'list';
+    },
+    { signal },
+  );
 
   for (const btn of pane.querySelectorAll<HTMLButtonElement>('[data-cal-view]')) {
-    btn.addEventListener('click', () => {
-      state.calendarViewMode = btn.dataset.calView as 'month' | 'day';
-      renderEditorPaneOnly();
-    });
+    btn.addEventListener(
+      'click',
+      () => {
+        const nextView = btn.dataset.calView as 'month' | 'day';
+        if (nextView === state.calendarViewMode) return;
+        void flushDailyInlineSave(activeDailySession).then(() => {
+          state.calendarViewMode = nextView;
+          renderEditorPaneOnly();
+        });
+      },
+      { signal },
+    );
   }
 
   for (const chk of pane.querySelectorAll<HTMLInputElement>('[data-cal-filter]')) {
-    chk.addEventListener('change', () => {
-      const key = chk.dataset.calFilter as keyof CalendarFilters;
-      state.calendarFilters[key] = chk.checked;
-      renderNoteListOnly();
-      renderEditorPaneOnly();
-    });
+    chk.addEventListener(
+      'change',
+      () => {
+        const key = chk.dataset.calFilter as keyof CalendarFilters;
+        state.calendarFilters[key] = chk.checked;
+        renderNoteListOnly();
+        if (state.calendarViewMode === 'day') {
+          refreshCalendarDayDynamicSections(state.calendarSelectedDate);
+        } else {
+          renderEditorPaneOnly();
+        }
+      },
+      { signal },
+    );
   }
 
-  document.getElementById('cal-prev-day')?.addEventListener('click', () => {
-    state.calendarSelectedDate = addDays(state.calendarSelectedDate, -1);
-    const p = parsePlainDate(state.calendarSelectedDate);
-    if (p) {
-      state.calendarYear = p.year;
-      state.calendarMonth = p.month;
-    }
-    renderNoteListOnly();
-    renderEditorPaneOnly();
-  });
-
-  document.getElementById('cal-next-day')?.addEventListener('click', () => {
-    state.calendarSelectedDate = addDays(state.calendarSelectedDate, 1);
-    const p = parsePlainDate(state.calendarSelectedDate);
-    if (p) {
-      state.calendarYear = p.year;
-      state.calendarMonth = p.month;
-    }
-    renderNoteListOnly();
-    renderEditorPaneOnly();
-  });
-
-  document.getElementById('cal-day-today')?.addEventListener('click', () => {
-    const t = todayPlainDate();
-    const ym = parseInitialCalendarYM(t);
-    state.calendarSelectedDate = t;
-    state.calendarYear = ym.year;
-    state.calendarMonth = ym.month;
-    renderNoteListOnly();
-    renderEditorPaneOnly();
-  });
-
-  wireTaskCheckboxDelegation(pane);
-
-  pane.addEventListener('click', (e) => {
-    const target = e.target as HTMLElement | null;
-    if (!target) return;
-
-    const createDailyBtn = target.closest<HTMLElement>('[data-create-daily-date]');
-    if (createDailyBtn) {
-      void createOrOpenDailyNote(createDailyBtn.dataset.createDailyDate!);
-      return;
-    }
-
-    const openDayBtn = target.closest<HTMLElement>('[data-cal-open-day]');
-    if (openDayBtn) {
-      const iso = openDayBtn.dataset.calOpenDay!;
-      const p = parsePlainDate(iso);
+  const navigateDay = (nextIso: string) => {
+    void flushDailyInlineSave(activeDailySession).then(() => {
+      state.calendarSelectedDate = nextIso;
+      const p = parsePlainDate(nextIso);
       if (p) {
         state.calendarYear = p.year;
         state.calendarMonth = p.month;
       }
-      state.calendarSelectedDate = iso;
-      state.calendarViewMode = 'day';
       renderNoteListOnly();
       renderEditorPaneOnly();
-      return;
+    });
+  };
+
+  document.getElementById('cal-prev-day')?.addEventListener(
+    'click',
+    () => navigateDay(addDays(state.calendarSelectedDate, -1)),
+    { signal },
+  );
+
+  document.getElementById('cal-next-day')?.addEventListener(
+    'click',
+    () => navigateDay(addDays(state.calendarSelectedDate, 1)),
+    { signal },
+  );
+
+  document.getElementById('cal-day-today')?.addEventListener(
+    'click',
+    () => navigateDay(todayPlainDate()),
+    { signal },
+  );
+
+  const dayContentEl = pane.querySelector<HTMLElement>('.cal-day-scroll');
+  const monthContentEl = pane.querySelector<HTMLElement>('.cal-month-wrap');
+  const activeContentEl = dayContentEl ?? monthContentEl;
+  if (activeContentEl) {
+    wireTaskCheckboxDelegation(activeContentEl);
+  }
+
+  if (state.calendarViewMode === 'day') {
+    const dateIso = state.calendarSelectedDate;
+    const tasksSection = document.getElementById('cal-day-tasks-section');
+    if (tasksSection) {
+      wireCalendarDayTasksSection(tasksSection, dateIso);
     }
 
-    const cellHead = target.closest<HTMLElement>('[data-cal-select-day]');
-    if (cellHead && !target.closest('button')) {
-      const iso = cellHead.dataset.calSelectDay!;
-      state.calendarSelectedDate = iso;
-      state.calendarViewMode = 'day';
-      renderNoteListOnly();
-      renderEditorPaneOnly();
+    const editorHost = document.getElementById('cal-day-editor-host');
+    if (editorHost) {
+      const dailyNotes = noteIndex.getDailyNotesByDate(dateIso);
+      const primaryDaily = dailyNotes[0] ?? null;
+      const isToday = dateIso === todayPlainDate();
+      const placeholderText = isToday
+        ? 'Write a note for today...'
+        : `Write a note for ${formatShortDate(dateIso)}...`;
+
+      const session: ActiveDailyInlineSession = {
+        dateIso,
+        notePathLower: primaryDaily?.pathLower ?? null,
+        latestContent: primaryDaily?.content ?? '',
+        creatingPromise: null,
+        saveTimer: null,
+        uiTimer: null,
+        statusClearTimer: null,
+      };
+      activeDailySession = session;
+
+      const defaultRoot =
+        state.mode === 'gdrive'
+          ? normalizePath(state.gdriveFolderName)
+          : normalizeFolderPath(state.folderPath);
+      const fallbackDisplayPath = defaultRoot ? `${defaultRoot}/${dateIso}.md` : `/${dateIso}.md`;
+      const resolveImg =
+        state.mode === 'dropbox'
+          ? (src: string) =>
+              resolveDropboxImageUrl(
+                src,
+                noteIndex.getByPath(session.notePathLower)?.pathDisplay ?? fallbackDisplayPath,
+              )
+          : state.mode === 'gdrive'
+            ? (src: string) =>
+                resolveDriveImageUrl(
+                  src,
+                  noteIndex.getByPath(session.notePathLower)?.pathDisplay ?? fallbackDisplayPath,
+                )
+            : state.mode === 'local'
+              ? (src: string) =>
+                  resolveLocalImageUrl(
+                    src,
+                    noteIndex.getByPath(session.notePathLower)?.pathDisplay ?? fallbackDisplayPath,
+                  )
+              : undefined;
+
+      bearEditor = new BearEditor({
+        parent: editorHost,
+        doc: primaryDaily?.content ?? '',
+        liveMode: true,
+        placeholder: placeholderText,
+        onChange: (val) => handleDailyInlineChange(session, val),
+        onTagClick: (tag) => {
+          const parts = tag.toLowerCase().split('/');
+          let acc = '';
+          for (let i = 0; i < parts.length - 1; i++) {
+            acc = acc ? `${acc}/${parts[i]}` : parts[i];
+            state.expandedTags.add(acc);
+          }
+          saveExpandedTags(state.expandedTags);
+          applyFilter({ kind: 'tag', tag });
+        },
+        onWikilinkClick: (target) => {
+          void openOrCreateWikilink(target);
+        },
+        resolveImageUrl: resolveImg,
+      });
     }
-  });
+  }
+
+  pane.addEventListener(
+    'click',
+    (e) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+
+      const createDailyBtn = target.closest<HTMLElement>('[data-create-daily-date]');
+      if (createDailyBtn) {
+        void createOrOpenDailyNote(createDailyBtn.dataset.createDailyDate!);
+        return;
+      }
+
+      const openDayBtn = target.closest<HTMLElement>('[data-cal-open-day]');
+      if (openDayBtn) {
+        const iso = openDayBtn.dataset.calOpenDay!;
+        void flushDailyInlineSave(activeDailySession).then(() => {
+          const p = parsePlainDate(iso);
+          if (p) {
+            state.calendarYear = p.year;
+            state.calendarMonth = p.month;
+          }
+          state.calendarSelectedDate = iso;
+          state.calendarViewMode = 'day';
+          renderNoteListOnly();
+          renderEditorPaneOnly();
+        });
+        return;
+      }
+
+      const cellHead = target.closest<HTMLElement>('[data-cal-select-day]');
+      if (cellHead && !target.closest('button')) {
+        const iso = cellHead.dataset.calSelectDay!;
+        void flushDailyInlineSave(activeDailySession).then(() => {
+          state.calendarSelectedDate = iso;
+          state.calendarViewMode = 'day';
+          renderNoteListOnly();
+          renderEditorPaneOnly();
+        });
+      }
+    },
+    { signal },
+  );
 }
 
 function advanceFlashcard(delta: 1 | -1): void {
@@ -4013,6 +4936,10 @@ function renderEditorPaneOnly(): void {
     renderWorkspace();
     return;
   }
+  calendarPaneAbortController?.abort();
+  calendarPaneAbortController = null;
+  clearDailySessionTimers(activeDailySession);
+  activeDailySession = null;
   if (bearEditor) {
     bearEditor.destroy();
     bearEditor = null;
@@ -4042,6 +4969,10 @@ function renderEditorPaneOnly(): void {
 }
 
 function renderWorkspace(): void {
+  calendarPaneAbortController?.abort();
+  calendarPaneAbortController = null;
+  clearDailySessionTimers(activeDailySession);
+  activeDailySession = null;
   if (bearEditor) {
     bearEditor.destroy();
     bearEditor = null;
@@ -4059,7 +4990,7 @@ function renderWorkspace(): void {
   const counts = noteIndex.getCounts(state.starredNotes);
 
   appRoot.innerHTML = `
-    <div class="workspace" data-mobile-pane="${state.mobilePane}" data-hide-sidebar="${state.hideSidebar}" data-hide-list="${state.hideList}">
+    <div class="workspace" data-mobile-pane="${state.mobilePane}" data-hide-sidebar="${state.hideSidebar}" data-hide-list="${state.hideList}" data-show-ai="${state.showAiPane}">
       <!-- Pane 1: Navigation, Tags Sidebar & Mini Calendar -->
       <aside class="pane sidebar-pane" aria-label="Navigation and tags">
         <div class="sidebar-header">
@@ -4075,9 +5006,21 @@ function renderWorkspace(): void {
                     : ''
             }
           </div>
-          <button type="button" id="open-settings-btn" class="icon-btn" title="Settings" aria-label="Open settings">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-          </button>
+          <div style="display: inline-flex; align-items: center; gap: 2px;">
+            <button
+              type="button"
+              id="sidebar-ai-btn"
+              class="icon-btn ${state.showAiPane ? 'active' : ''}"
+              title="Local AI Assistant (Cmd/Ctrl+Shift+A)"
+              aria-label="Toggle Local AI assistant"
+              aria-pressed="${state.showAiPane}"
+            >
+              <span style="font-size: 14px; line-height: 1;" aria-hidden="true">✦</span>
+            </button>
+            <button type="button" id="open-settings-btn" class="icon-btn" title="Settings" aria-label="Open settings">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            </button>
+          </div>
         </div>
 
         <nav class="sidebar-scroll">
@@ -4143,13 +5086,9 @@ function renderWorkspace(): void {
             state.mode === 'dropbox' ||
             state.mode === 'gdrive' ||
             (state.mode === 'local' && (getLocalSession()?.rootHandle || getLocalSession()?.tauriRootPath))
-              ? `<button type="button" id="sync-now-btn" class="icon-btn" title="${
-                  state.mode === 'dropbox'
-                    ? 'Sync with Dropbox'
-                    : state.mode === 'gdrive'
-                      ? 'Sync with Google Drive'
-                      : 'Rescan local folder'
-                }" aria-label="Refresh notes">${state.syncing ? '…' : '↻'}</button>`
+              ? `<button type="button" id="sync-now-btn" class="icon-btn ${state.syncing ? 'is-syncing' : ''}" title="${escapeHtml(
+                  state.syncing ? 'Refreshing…' : getRefreshTooltip(),
+                )}" aria-label="${escapeHtml(getRefreshTooltip())}" aria-busy="${state.syncing}">${renderRefreshIconSvg(14)}</button>`
               : ''
           }
         </div>
@@ -4160,21 +5099,25 @@ function renderWorkspace(): void {
 
       <!-- Pane 3: Editor / Calendar / Flashcard Study Stage -->
       <main id="editor-pane" class="pane editor-pane" aria-label="Workspace main view"></main>
+
+      <!-- Pane 4 (Optional): Local AI Assistant -->
+      <aside id="ai-pane" class="pane ai-pane" aria-label="Local AI assistant" ${state.showAiPane ? '' : 'hidden'}></aside>
     </div>
   `;
 
   // Wire Sidebar controls
   document.getElementById('open-settings-btn')?.addEventListener('click', openSettingsDialog);
+  document.getElementById('sidebar-ai-btn')?.addEventListener('click', () => {
+    toggleAiPane();
+  });
   document.getElementById('sync-now-btn')?.addEventListener('click', () => {
-    if (state.mode === 'dropbox') void syncWithDropbox(false);
-    else if (state.mode === 'gdrive') void syncWithGoogleDrive(false);
-    else if (state.mode === 'local') void refreshLocalFolder();
+    refreshWorkspaceNotes();
   });
   document.getElementById('filter-all-btn')?.addEventListener('click', () => {
     applyFilter({ kind: 'all' });
   });
   document.getElementById('filter-projects-btn')?.addEventListener('click', () => {
-    applyFilter({ kind: 'projects' }, true);
+    applyFilter({ kind: 'projects' });
   });
   document.getElementById('filter-tasks-btn')?.addEventListener('click', () => {
     applyFilter({ kind: 'tasks' });
@@ -4186,7 +5129,7 @@ function renderWorkspace(): void {
     applyFilter({ kind: 'flashcards' });
   });
   document.getElementById('filter-starred-btn')?.addEventListener('click', () => {
-    applyFilter({ kind: 'starred' }, true);
+    applyFilter({ kind: 'starred' });
   });
   document.getElementById('filter-untagged-btn')?.addEventListener('click', () => {
     applyFilter({ kind: 'untagged' });
@@ -4209,10 +5152,18 @@ function renderWorkspace(): void {
   // Render Pane 2 and Pane 3 via dispatchers
   renderNoteListOnly();
   renderEditorPaneOnly();
+  if (state.showAiPane) {
+    aiPanel.renderPane();
+    void aiPanel.ensureDetected();
+  }
 }
 
 function renderApp(): void {
   if (state.mode === 'auth') {
+    calendarPaneAbortController?.abort();
+    calendarPaneAbortController = null;
+    clearDailySessionTimers(activeDailySession);
+    activeDailySession = null;
     if (virtualNoteList) {
       virtualNoteList.destroy();
       virtualNoteList = null;
@@ -4277,7 +5228,11 @@ window.addEventListener(
 
     if (mod && lowerKey === 's') {
       e.preventDefault();
-      void saveCurrentNote(false);
+      if (state.filter.kind === 'calendar' && activeDailySession) {
+        void flushDailyInlineSave(activeDailySession);
+      } else {
+        void saveCurrentNote(false);
+      }
     } else if (mod && lowerKey === 'n') {
       e.preventDefault();
       openNewNoteDialog();
@@ -4290,12 +5245,30 @@ window.addEventListener(
     } else if (mod && e.key === '0') {
       e.preventDefault();
       syncFontSizeControls(applyFontSize(DEFAULT_FONT_SIZE));
+    } else if (mod && e.shiftKey && lowerKey === 'a') {
+      e.preventDefault();
+      toggleAiPane();
     } else if (mod && e.key === '\\') {
       e.preventDefault();
       if (e.shiftKey) {
         toggleSidebarPane();
       } else {
         toggleFocusMode();
+      }
+    } else if (
+      state.filter.kind !== 'calendar' &&
+      state.filter.kind !== 'flashcards' &&
+      !document.querySelector('dialog[open]') &&
+      ((isApplePlatform() && e.metaKey && !e.ctrlKey && !e.altKey && (e.key === '[' || e.key === ']')) ||
+        (!isApplePlatform() && e.altKey && !mod && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')))
+    ) {
+      const goBackKey = e.key === '[' || e.key === 'ArrowLeft';
+      if (goBackKey && canGoBack()) {
+        e.preventDefault();
+        void navigateNoteHistory(-1);
+      } else if (!goBackKey && canGoForward()) {
+        e.preventDefault();
+        void navigateNoteHistory(1);
       }
     } else if (!mod && !e.altKey && state.filter.kind === 'flashcards') {
       const activeEl = document.activeElement as HTMLElement | null;
@@ -4332,6 +5305,24 @@ window.addEventListener(
 );
 
 if (isTauri()) {
+  // Open external links (target="_blank" or external http/https) in the system browser
+  // since WKWebView blocks popup windows.
+  document.addEventListener(
+    'click',
+    (e) => {
+      const target = e.target as HTMLElement | null;
+      const anchor = target?.closest<HTMLAnchorElement>('a[href]');
+      if (!anchor) return;
+      const href = anchor.getAttribute('href') || '';
+      if (!/^https?:\/\//i.test(href)) return;
+      if (anchor.target === '_blank' || !anchor.href.startsWith(window.location.origin)) {
+        e.preventDefault();
+        void openExternalUrl(anchor.href);
+      }
+    },
+    { capture: true },
+  );
+
   void listen('in-note-find', () => {
     triggerInNoteFind();
   });
@@ -4383,7 +5374,42 @@ async function hydrateDriveFromCache(): Promise<void> {
   state.notes = normalizeCachedNotes(cachedNotes);
   state.folders = cachedFolders;
   syncNoteIndex();
-  state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
+  state.selectedNotePath = null;
+}
+
+async function enterDropboxSession(): Promise<void> {
+  state.mode = 'dropbox';
+  // Hydrate from IndexedDB cache immediately; only recompute derived fields if missing
+  const cached = await loadCachedNotes();
+  state.notes = normalizeCachedNotes(cached);
+  syncNoteIndex();
+  state.selectedNotePath = null;
+  renderApp();
+
+  // Fetch account info & run live Dropbox sync in parallel
+  getCurrentAccount()
+    .then((acc) => {
+      state.account = acc;
+    })
+    .catch(() => {
+      // Ignore non-fatal account display fetch errors
+    });
+  await syncWithDropbox(false);
+}
+
+async function enterGoogleDriveSession(): Promise<void> {
+  state.mode = 'gdrive';
+  // Hydrate cached Google Drive notes from IndexedDB immediately, then refresh from Drive
+  await hydrateDriveFromCache();
+  renderApp();
+  getGoogleDriveAccount()
+    .then((acc) => {
+      state.account = acc;
+    })
+    .catch(() => {
+      // Ignore non-fatal account display fetch errors
+    });
+  await syncWithGoogleDrive(false);
 }
 
 // ---------- Bootstrap ----------
@@ -4401,36 +5427,9 @@ async function init(): Promise<void> {
   const tokens = getStoredTokens();
   const googleToken = getStoredGoogleToken();
   if (tokens) {
-    state.mode = 'dropbox';
-    // Hydrate from IndexedDB cache immediately; only recompute derived fields if missing
-    const cached = await loadCachedNotes();
-    state.notes = normalizeCachedNotes(cached);
-    syncNoteIndex();
-    state.selectedNotePath = getFilteredNotes()[0]?.pathLower ?? null;
-    renderApp();
-
-    // Fetch account info & run live Dropbox sync in parallel
-    getCurrentAccount()
-      .then((acc) => {
-        state.account = acc;
-      })
-      .catch(() => {
-        // Ignore non-fatal account display fetch errors
-      });
-    await syncWithDropbox(false);
-  } else if (googleToken && Date.now() < googleToken.expiresAt) {
-    state.mode = 'gdrive';
-    // Hydrate cached Google Drive notes from IndexedDB immediately, then refresh from Drive
-    await hydrateDriveFromCache();
-    renderApp();
-    getGoogleDriveAccount()
-      .then((acc) => {
-        state.account = acc;
-      })
-      .catch(() => {
-        // Ignore non-fatal account display fetch errors
-      });
-    await syncWithGoogleDrive(false);
+    await enterDropboxSession();
+  } else if (googleToken && (Date.now() < googleToken.expiresAt || Boolean(googleToken.refreshToken))) {
+    await enterGoogleDriveSession();
   } else {
     state.mode = 'auth';
     renderApp();

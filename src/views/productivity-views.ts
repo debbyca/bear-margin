@@ -774,10 +774,14 @@ function packWeekSpans(
 
 export function buildCalendarMainHtml(ctx: CalendarRenderContext): string {
   const todayIso = todayPlainDate();
+  const selectedParts = parsePlainDate(ctx.selectedDate);
+  const todayParts = parsePlainDate(todayIso);
+  const dayBreadcrumb =
+    selectedParts && todayParts && selectedParts.year !== todayParts.year
+      ? `${formatShortDate(ctx.selectedDate)}, ${selectedParts.year}`
+      : formatShortDate(ctx.selectedDate);
   const breadcrumbTitle =
-    ctx.viewMode === 'month'
-      ? formatMonthYear(ctx.year, ctx.month)
-      : formatWeekdayShortDate(ctx.selectedDate, todayIso);
+    ctx.viewMode === 'month' ? formatMonthYear(ctx.year, ctx.month) : dayBreadcrumb;
 
   const headerHtml = `
     <div class="cal-main-header">
@@ -995,133 +999,205 @@ function buildCalendarMonthGridHtml(ctx: CalendarRenderContext, todayIso: string
   `;
 }
 
-function buildCalendarDayViewHtml(ctx: CalendarRenderContext, todayIso: string): string {
-  const dateIso = ctx.selectedDate;
-  const daySpans = ctx.spans.filter(
-    (s) => comparePlainDates(s.startDate, dateIso) <= 0 && comparePlainDates(s.endDate, dateIso) >= 0,
-  );
-  const dayTasks = ctx.tasks.filter(
-    (t) => t.dueDate === dateIso && (ctx.filters.showCompleted || t.status !== 'done'),
-  );
-  const dayTargets = ctx.targetMarkers.filter((m) => m.date === dateIso);
-  const dailyNotes = ctx.dailyNotesMap.get(dateIso) ?? [];
+export function buildCalendarDayPillsHtml(ctx: CalendarRenderContext, dateIso: string): string {
+  const daySpans = ctx.filters.showSpans
+    ? ctx.spans.filter(
+        (s) => comparePlainDates(s.startDate, dateIso) <= 0 && comparePlainDates(s.endDate, dateIso) >= 0,
+      )
+    : [];
+  const dayTargets = ctx.filters.showTargetDates
+    ? ctx.targetMarkers.filter((m) => m.date === dateIso)
+    : [];
 
-  const dailyNoteBtnHtml =
-    dailyNotes.length > 0
-      ? `<button type="button" class="btn-primary cal-day-daily-btn" data-open-note-path="${escapeHtml(dailyNotes[0].pathLower)}">Open Daily Note</button>`
-      : `<button type="button" class="btn-primary cal-day-daily-btn" id="cal-create-daily-btn" data-create-daily-date="${dateIso}">+ Create Daily Note</button>`;
+  if (daySpans.length === 0 && dayTargets.length === 0) return '';
+
+  const spanPills = daySpans
+    .map((s) => {
+      const colorIdx = getSpanColorIndex(s, ctx.spans);
+      return `
+        <button
+          type="button"
+          class="cal-day-span-pill cal-span-tone-${colorIdx}"
+          data-open-note-path="${escapeHtml(s.notePathLower)}"
+          data-open-note-line="${s.lineNumber}"
+          title="${escapeHtml(`${s.label} · ${s.noteTitle}`)}"
+        >
+          <span class="cal-day-span-dot" aria-hidden="true"></span>
+          <span class="cal-day-span-name">${escapeHtml(s.label)}</span>
+          <span class="cal-day-span-sep" aria-hidden="true">&middot;</span>
+          <span class="cal-day-span-range">${escapeHtml(formatRangeShort(s.startDate, s.endDate))}</span>
+        </button>
+      `;
+    })
+    .join('');
+
+  const targetPills = dayTargets
+    .map(
+      (m) => `
+        <button
+          type="button"
+          class="cal-day-target-pill"
+          data-open-note-path="${escapeHtml(m.notePathLower)}"
+          data-open-note-line="${m.lineNumber}"
+          title="${escapeHtml(`${m.label} · ${m.noteTitle}`)}"
+        >
+          <span class="cal-target-diamond" aria-hidden="true">&#9670;</span>
+          <span class="cal-day-target-name">${escapeHtml(m.label)}</span>
+        </button>
+      `,
+    )
+    .join('');
+
+  return `<div class="cal-day-pills">${spanPills}${targetPills}</div>`;
+}
+
+export function buildCalendarDayTasksHtml(ctx: CalendarRenderContext, dateIso: string): string {
+  const dayTasks = ctx.filters.showTasks
+    ? ctx.tasks.filter(
+        (t) => t.dueDate === dateIso && (ctx.filters.showCompleted || t.status !== 'done'),
+      )
+    : [];
+  const shortDate = formatShortDate(dateIso);
+
+  const listOrEmptyHtml =
+    dayTasks.length === 0
+      ? `
+        <div class="cal-day-tasks-empty-row" id="cal-day-tasks-empty-row">
+          <span class="cal-day-tasks-empty-text">No tasks due</span>
+          <span class="cal-day-dot-sep" aria-hidden="true">&middot;</span>
+          <button type="button" class="cal-day-add-task-trigger" id="cal-day-add-task-btn">+ Add task</button>
+        </div>
+      `
+      : `
+        <div class="cal-day-tasks-list">
+          ${dayTasks
+            .map(
+              (t) => `
+                <div class="cal-day-task-row ${t.status === 'done' ? 'is-done' : ''}">
+                  ${renderTaskStatusButtonHtml(t)}
+                  <button
+                    type="button"
+                    class="cal-day-task-body"
+                    data-open-note-path="${escapeHtml(t.notePathLower)}"
+                    data-open-note-line="${t.lineNumber}"
+                  >
+                    <span class="cal-day-task-text">${escapeHtml(t.cleanText)}</span>
+                    <span class="cal-day-task-meta">
+                      ${t.tags.slice(0, 2).map((tg) => `<span class="task-tag-pill">#${escapeHtml(tg)}</span>`).join('')}
+                      <span class="cal-day-task-source">${escapeHtml(t.noteTitle)}</span>
+                    </span>
+                  </button>
+                </div>
+              `,
+            )
+            .join('')}
+        </div>
+        <div class="cal-day-tasks-footer">
+          <button type="button" class="cal-day-add-task-trigger" id="cal-day-add-task-btn">+ Add task</button>
+        </div>
+      `;
 
   return `
-    <div class="cal-day-view">
-      <div class="cal-day-view-top">
-        <div>
-          <h1 class="cal-day-view-heading">${escapeHtml(formatFullDate(dateIso))}</h1>
-          <div class="cal-day-view-sub">${dateIso === todayIso ? 'Today' : dateIso}</div>
+    ${listOrEmptyHtml}
+    <form class="cal-day-add-task-form" id="cal-day-add-task-form" hidden>
+      <span class="cal-day-add-task-circle" aria-hidden="true"></span>
+      <label class="visually-hidden" for="cal-day-new-task-input">New task due ${escapeHtml(shortDate)}</label>
+      <input
+        id="cal-day-new-task-input"
+        name="taskText"
+        type="text"
+        class="cal-day-add-task-input"
+        placeholder="Add a task for ${escapeHtml(shortDate)}..."
+        autocomplete="off"
+        enterkeyhint="done"
+      />
+      <button type="submit" class="cal-day-add-task-submit">Add</button>
+      <button type="button" class="cal-day-add-task-cancel" id="cal-day-add-task-cancel">Cancel</button>
+    </form>
+  `;
+}
+
+export function buildCalendarDayNoteFooterHtml(dailyNotes: Note[], saveStateText = ''): string {
+  if (dailyNotes.length === 0 && !saveStateText) return '';
+  const primary = dailyNotes[0];
+  const extras = dailyNotes.slice(1);
+  return `
+    ${
+      primary
+        ? `<button type="button" class="cal-day-note-link" data-open-note-path="${escapeHtml(primary.pathLower)}" title="Open ${escapeHtml(primary.pathDisplay)} in full editor">
+             <span>${escapeHtml(primary.name)}</span>
+             <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17L17 7"/><path d="M7 7h10v10"/></svg>
+           </button>`
+        : ''
+    }
+    ${extras
+      .map(
+        (n) => `
+          <button type="button" class="cal-day-note-link" data-open-note-path="${escapeHtml(n.pathLower)}" title="Open linked note ${escapeHtml(n.pathDisplay)}">
+            <span>${escapeHtml(n.title)}</span>
+          </button>
+        `,
+      )
+      .join('')}
+    ${saveStateText ? `<span class="cal-day-save-status" id="cal-day-save-status" role="status">${escapeHtml(saveStateText)}</span>` : '<span class="cal-day-save-status" id="cal-day-save-status" role="status"></span>'}
+  `;
+}
+
+function buildCalendarDayViewHtml(ctx: CalendarRenderContext, todayIso: string): string {
+  const dateIso = ctx.selectedDate;
+  const isToday = dateIso === todayIso;
+  const dailyNotes = ctx.dailyNotesMap.get(dateIso) ?? [];
+  const primaryDaily = dailyNotes[0] ?? null;
+  const pillsHtml = buildCalendarDayPillsHtml(ctx, dateIso);
+  const tasksHtml = buildCalendarDayTasksHtml(ctx, dateIso);
+  const footerHtml = buildCalendarDayNoteFooterHtml(dailyNotes);
+
+  return `
+    <div class="cal-day-scroll">
+      <div class="cal-day-view">
+        <header class="cal-day-header">
+          <h1 class="cal-day-heading">
+            <span>${escapeHtml(formatFullDate(dateIso))}</span>${
+              isToday
+                ? '<span class="cal-day-today-dot" aria-hidden="true"></span><span class="visually-hidden"> (Today)</span>'
+                : ''
+            }
+          </h1>
+          <div class="cal-day-nav">
+            ${!isToday ? '<button type="button" class="cal-day-today-link" id="cal-day-today">Today</button>' : ''}
+            <button type="button" class="cal-day-nav-btn" id="cal-prev-day" aria-label="Previous day" title="Previous day">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
+            </button>
+            <button type="button" class="cal-day-nav-btn" id="cal-next-day" aria-label="Next day" title="Next day">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+            </button>
+          </div>
+        </header>
+
+        <div id="cal-day-pills-slot" ${pillsHtml ? '' : 'hidden'}>
+          ${pillsHtml}
         </div>
-        <div class="cal-day-view-controls">
-          <button type="button" class="btn-secondary" id="cal-prev-day">&lsaquo; Prev</button>
-          <button type="button" class="btn-secondary" id="cal-day-today">Today</button>
-          <button type="button" class="btn-secondary" id="cal-next-day">Next &rsaquo;</button>
-          ${dailyNoteBtnHtml}
-        </div>
+
+        <hr class="cal-day-divider" />
+
+        <section class="cal-day-tasks-section" id="cal-day-tasks-section" aria-label="Tasks due">
+          ${tasksHtml}
+        </section>
+
+        <hr class="cal-day-divider" />
+
+        <section class="cal-day-note-section" aria-label="Daily note">
+          <div
+            id="cal-day-editor-host"
+            class="bear-editor-host cal-day-editor-host"
+            data-daily-date="${escapeHtml(dateIso)}"
+            data-daily-note-path="${primaryDaily ? escapeHtml(primaryDaily.pathLower) : ''}"
+          ></div>
+          <div class="cal-day-note-footer" id="cal-day-note-footer" ${footerHtml ? '' : 'hidden'}>
+            ${footerHtml}
+          </div>
+        </section>
       </div>
-
-      ${
-        daySpans.length > 0
-          ? `<section class="cal-day-section">
-               <h3>Active Spans</h3>
-               <div class="cal-day-spans-list">
-                 ${daySpans
-                   .map((s) => {
-                     const colorIdx = getSpanColorIndex(s, ctx.spans);
-                     return `
-                       <button type="button" class="cal-span-card cal-span-tone-${colorIdx}" data-open-note-path="${escapeHtml(s.notePathLower)}" data-open-note-line="${s.lineNumber}">
-                         <div class="cal-span-card-title">${escapeHtml(s.label)}</div>
-                         <div class="cal-span-card-meta">${escapeHtml(formatRangeShort(s.startDate, s.endDate))} · ${escapeHtml(s.noteTitle)}</div>
-                       </button>
-                     `;
-                   })
-                   .join('')}
-               </div>
-             </section>`
-          : ''
-      }
-
-      ${
-        dayTargets.length > 0
-          ? `<section class="cal-day-section">
-               <h3>Target Dates</h3>
-               <div class="cal-day-targets-list">
-                 ${dayTargets
-                   .map(
-                     (m) => `
-                       <button type="button" class="cal-day-target-row" data-open-note-path="${escapeHtml(m.notePathLower)}" data-open-note-line="${m.lineNumber}">
-                         <span class="cal-target-diamond" aria-hidden="true">&#9670;</span>
-                         <span class="cal-day-target-label">${escapeHtml(m.label)}</span>
-                         <span class="cal-day-target-note">${escapeHtml(m.noteTitle)}</span>
-                       </button>
-                     `,
-                   )
-                   .join('')}
-               </div>
-             </section>`
-          : ''
-      }
-
-      <section class="cal-day-section">
-        <h3>Tasks Due (${dayTasks.length})</h3>
-        ${
-          dayTasks.length === 0
-            ? '<p class="cal-day-empty">No tasks scheduled for this date. Add <code>@' +
-              dateIso +
-              '</code> to any task in your notes.</p>'
-            : `<div class="cal-day-tasks-list">
-                 ${dayTasks
-                   .map(
-                     (t) => `
-                       <div class="task-row ${t.status === 'done' ? 'is-done' : ''}">
-                         ${renderTaskStatusButtonHtml(t)}
-                         <button type="button" class="task-row-body" data-open-note-path="${escapeHtml(t.notePathLower)}" data-open-note-line="${t.lineNumber}">
-                           <span class="task-row-text">${escapeHtml(t.cleanText)}</span>
-                           <span class="task-row-meta">
-                             ${t.tags.map((tg) => `<span class="task-tag-pill">#${escapeHtml(tg)}</span>`).join('')}
-                             <span class="task-source-label">${escapeHtml(t.noteTitle)}</span>
-                           </span>
-                         </button>
-                       </div>
-                     `,
-                   )
-                   .join('')}
-               </div>`
-        }
-      </section>
-
-      <section class="cal-day-section">
-        <h3>Daily Note</h3>
-        ${
-          dailyNotes.length === 0
-            ? `<div class="cal-daily-empty-card">
-                 <p>No daily note linked to <code>${dateIso}</code> yet (create <code>${dateIso}.md</code> or tag any note with <code>#daily/${dateIso}</code>).</p>
-                 <button type="button" class="btn-secondary" data-create-daily-date="${dateIso}">+ Create ${dateIso}.md</button>
-               </div>`
-            : dailyNotes
-                .map(
-                  (n) => `
-                    <div class="cal-daily-note-card">
-                      <div class="cal-daily-note-head">
-                        <div>
-                          <div class="cal-daily-note-title">${escapeHtml(n.title)}</div>
-                          <div class="cal-daily-note-path">${escapeHtml(n.pathDisplay)}</div>
-                        </div>
-                        <button type="button" class="btn-secondary" data-open-note-path="${escapeHtml(n.pathLower)}">Open Note</button>
-                      </div>
-                      ${n.snippet ? `<p class="cal-daily-note-snippet">${escapeHtml(n.snippet)}</p>` : ''}
-                    </div>
-                  `,
-                )
-                .join('')
-        }
-      </section>
     </div>
   `;
 }

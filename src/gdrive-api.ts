@@ -1,4 +1,9 @@
-import { clearGoogleToken, getValidGoogleAccessToken } from './gdrive-auth';
+import {
+  clearGoogleToken,
+  getValidGoogleAccessToken,
+  hasGoogleRefreshToken,
+  refreshGoogleAccessToken,
+} from './gdrive-auth';
 import {
   extractNoteSnippet,
   extractNoteTitle,
@@ -52,12 +57,20 @@ export function clearDriveRuntimeCaches(): void {
   discoveredDriveFolders.clear();
 }
 
-async function driveFetch(url: string, init: RequestInit = {}): Promise<Response> {
+async function driveFetch(
+  url: string,
+  init: RequestInit = {},
+  retryAuth = true,
+): Promise<Response> {
   const token = await getValidGoogleAccessToken();
   const headers = new Headers(init.headers);
   headers.set('Authorization', `Bearer ${token}`);
   const resp = await fetch(url, { ...init, headers });
   if (resp.status === 401) {
+    if (retryAuth && hasGoogleRefreshToken()) {
+      await refreshGoogleAccessToken();
+      return driveFetch(url, init, false);
+    }
     clearGoogleToken();
     throw new Error('Google Drive session expired. Please sign in again.');
   }
