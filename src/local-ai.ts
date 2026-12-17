@@ -19,6 +19,7 @@ export interface LocalAiSettings {
   customPaths: Partial<Record<LocalAiProviderId, string>>;
   models: Partial<Record<LocalAiProviderId, string>>;
   webAccess: boolean;
+  fileTools: boolean;
   claudeEffort: ClaudeEffortLevel;
   timeoutSecs: number;
 }
@@ -135,6 +136,7 @@ export function loadLocalAiSettings(): LocalAiSettings {
         customPaths: parsed.customPaths ?? {},
         models: parsed.models ?? {},
         webAccess: typeof parsed.webAccess === 'boolean' ? parsed.webAccess : true,
+        fileTools: typeof parsed.fileTools === 'boolean' ? parsed.fileTools : true,
         claudeEffort: normalizeClaudeEffort(parsed.claudeEffort),
         timeoutSecs: normalizeTimeoutSecs(parsed.timeoutSecs),
       };
@@ -147,6 +149,7 @@ export function loadLocalAiSettings(): LocalAiSettings {
     customPaths: {},
     models: {},
     webAccess: true,
+    fileTools: true,
     claudeEffort: '',
     timeoutSecs: DEFAULT_AI_TIMEOUT_SECS,
   };
@@ -322,6 +325,7 @@ export async function runLocalAiPrompt(options: {
   stdinPayload: string;
   cwd?: string | null;
   webAccess?: boolean;
+  fileTools?: boolean;
   effort?: ClaudeEffortLevel;
   timeoutSecs?: number;
   onChunk?: (chunk: string) => void;
@@ -352,6 +356,7 @@ export async function runLocalAiPrompt(options: {
         stdinPayload: options.stdinPayload,
         cwd: options.cwd?.trim() || null,
         webAccess: Boolean(options.webAccess),
+        fileTools: Boolean(options.fileTools),
         effort: options.effort?.trim() || null,
         timeoutSecs: options.timeoutSecs ?? DEFAULT_AI_TIMEOUT_SECS,
       },

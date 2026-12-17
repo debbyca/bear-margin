@@ -295,7 +295,10 @@ export class LocalAiPanelController {
               </div>
               ${
                 this.settings.provider === 'claude'
-                  ? `<button type="button" id="ai-web-toggle" class="ai-web-toggle ${this.settings.webAccess ? 'active' : ''}" aria-pressed="${this.settings.webAccess}" title="${this.settings.webAccess ? 'Web access on (WebSearch & WebFetch)' : 'Web access off — click to enable WebSearch & WebFetch'}" ${isRunning ? 'disabled' : ''}>Web</button>`
+                  ? `<div class="ai-tool-toggles" role="group" aria-label="Claude Code tools">
+                       <button type="button" id="ai-web-toggle" class="ai-tool-toggle ${this.settings.webAccess ? 'active' : ''}" aria-pressed="${this.settings.webAccess}" title="${this.settings.webAccess ? 'Web access on (WebSearch & WebFetch)' : 'Web access off — click to enable WebSearch & WebFetch'}" ${isRunning ? 'disabled' : ''}>Web</button>
+                       <button type="button" id="ai-files-toggle" class="ai-tool-toggle ${this.settings.fileTools ? 'active' : ''}" aria-pressed="${this.settings.fileTools}" title="${this.settings.fileTools ? 'File tools on (Read, Edit, Write, Glob, Grep)' : 'File tools off — click to enable Read, Edit, Write, Glob & Grep'}" ${isRunning ? 'disabled' : ''}>Files</button>
+                     </div>`
                   : ''
               }
             </div>
@@ -430,6 +433,13 @@ export class LocalAiPanelController {
 
     host.querySelector('#ai-web-toggle')?.addEventListener('click', () => {
       this.settings.webAccess = !this.settings.webAccess;
+      saveLocalAiSettings(this.settings);
+      this.renderPane();
+      this.renderSettingsSection();
+    });
+
+    host.querySelector('#ai-files-toggle')?.addEventListener('click', () => {
+      this.settings.fileTools = !this.settings.fileTools;
       saveLocalAiSettings(this.settings);
       this.renderPane();
       this.renderSettingsSection();
@@ -607,6 +617,7 @@ export class LocalAiPanelController {
         stdinPayload,
         cwd: this.callbacks.getLocalRootPath(),
         webAccess: this.settings.provider === 'claude' ? this.settings.webAccess : false,
+        fileTools: this.settings.provider === 'claude' ? this.settings.fileTools : false,
         effort: this.settings.provider === 'claude' ? this.settings.claudeEffort : '',
         timeoutSecs: this.settings.timeoutSecs,
         onChunk: (chunk) => {
@@ -733,6 +744,13 @@ export class LocalAiPanelController {
             </span>
             <input type="checkbox" id="ai-settings-web-access" ${this.settings.webAccess ? 'checked' : ''} />
           </label>
+          <label class="ai-settings-option-row ai-settings-toggle">
+            <span class="ai-settings-option-label">
+              <span>Allow file tools</span>
+              <span class="ai-settings-option-hint">Enable <code>Read</code>, <code>Edit</code>, <code>Write</code>, <code>Glob</code> &amp; <code>Grep</code></span>
+            </span>
+            <input type="checkbox" id="ai-settings-file-tools" ${this.settings.fileTools ? 'checked' : ''} />
+          </label>
           <label class="ai-settings-option-row" for="ai-settings-effort">
             <span class="ai-settings-option-label">
               <span>Reasoning effort</span>
@@ -795,6 +813,13 @@ export class LocalAiPanelController {
     const webAccessCheckbox = listEl.querySelector<HTMLInputElement>('#ai-settings-web-access');
     webAccessCheckbox?.addEventListener('change', () => {
       this.settings.webAccess = webAccessCheckbox.checked;
+      saveLocalAiSettings(this.settings);
+      this.renderPane();
+    });
+
+    const fileToolsCheckbox = listEl.querySelector<HTMLInputElement>('#ai-settings-file-tools');
+    fileToolsCheckbox?.addEventListener('change', () => {
+      this.settings.fileTools = fileToolsCheckbox.checked;
       saveLocalAiSettings(this.settings);
       this.renderPane();
     });

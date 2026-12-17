@@ -5795,8 +5795,16 @@ body.canvas-resizing * {
   gap: 2px;
 }
 
+.ai-tool-toggles {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-left: 6px;
+  border-left: 1px solid var(--border);
+}
+
 .ai-scope-tabs button,
-.ai-web-toggle {
+.ai-tool-toggle {
   padding: 2px 7px;
   border: none;
   border-radius: 5px;
@@ -5809,33 +5817,21 @@ body.canvas-resizing * {
   transition: background 0.12s ease, color 0.12s ease;
 }
 
-.ai-web-toggle {
-  border-left: 1px solid var(--border);
-  border-radius: 0 5px 5px 0;
-  padding-left: 8px;
-}
-
-.ai-web-toggle.active {
-  border-left-color: transparent;
-  border-radius: 5px;
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-
 .ai-scope-tabs button:hover:not(:disabled),
-.ai-web-toggle:hover:not(:disabled) {
+.ai-tool-toggle:hover:not(:disabled) {
   background: var(--bg-hover);
   color: var(--text-primary);
 }
 
 .ai-scope-tabs button.active,
-.ai-web-toggle.active:hover:not(:disabled) {
+.ai-tool-toggle.active,
+.ai-tool-toggle.active:hover:not(:disabled) {
   background: var(--accent-soft);
   color: var(--accent);
 }
 
 .ai-scope-tabs button:disabled,
-.ai-web-toggle:disabled {
+.ai-tool-toggle:disabled {
   opacity: 0.35;
   cursor: default;
 }
