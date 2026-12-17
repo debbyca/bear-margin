@@ -337,8 +337,6 @@ fn build_provider_args(
     "antigravity" => {
       // Antigravity CLI (`agy`) ignores stdin in text print mode when -p is provided, so pass full prompt via -p.
       use_stdin = false;
-      args.push("-p".to_string());
-      args.push(combine_prompt(instruction, stdin_payload));
       args.push("--output-format".to_string());
       args.push("text".to_string());
 
@@ -373,9 +371,12 @@ fn build_provider_args(
         args.push(m.to_string());
       }
       if let Some(e) = clean_effort {
+        let agy_effort = if e == "max" { "xhigh" } else { e };
         args.push("--effort".to_string());
-        args.push(e.to_string());
+        args.push(agy_effort.to_string());
       }
+      args.push("-p".to_string());
+      args.push(combine_prompt(instruction, stdin_payload));
     }
     "copilot" => {
       // GitHub Copilot CLI ignores stdin when -p is provided, so pass full prompt via -p with -s (silent).
@@ -900,8 +901,6 @@ mod tests {
     assert_eq!(
       agy,
       vec![
-        "-p",
-        "Summarize\n\nctx",
         "--output-format",
         "text",
         "--mode",
@@ -910,6 +909,8 @@ mod tests {
         r#"{"permissions":{"allow":["read_url(*)"]}}"#,
         "--effort",
         "high",
+        "-p",
+        "Summarize\n\nctx",
       ]
     );
 
@@ -920,14 +921,12 @@ mod tests {
       Some("gemini-4-neon"),
       false,
       false,
-      Some("xhigh"),
+      Some("max"),
     );
     assert!(!agy_no_tools_stdin);
     assert_eq!(
       agy_no_tools,
       vec![
-        "-p",
-        "Summarize",
         "--output-format",
         "text",
         "--settings",
@@ -936,6 +935,8 @@ mod tests {
         "gemini-4-neon",
         "--effort",
         "xhigh",
+        "-p",
+        "Summarize",
       ]
     );
 

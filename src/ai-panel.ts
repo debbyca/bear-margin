@@ -644,12 +644,12 @@ export class LocalAiPanelController {
 
     try {
       const supportsControls = providerSupportsToolControls(this.settings.provider);
-      const effectiveEffort: ClaudeEffortLevel =
-        supportsControls
-          ? this.settings.claudeEffort === 'xhigh' && !providerSupportsXhighEffort(this.settings.provider)
-            ? 'high'
-            : this.settings.claudeEffort
-          : '';
+      let effectiveEffort: ClaudeEffortLevel = supportsControls ? this.settings.claudeEffort : '';
+      if (effectiveEffort === 'xhigh' && !providerSupportsXhighEffort(this.settings.provider)) {
+        effectiveEffort = 'high';
+      } else if (effectiveEffort === 'max' && this.settings.provider === 'antigravity') {
+        effectiveEffort = 'xhigh';
+      }
       const response = await runLocalAiPrompt({
         runId,
         provider: this.settings.provider,
@@ -676,7 +676,16 @@ export class LocalAiPanelController {
       }
 
       assistantMsg.streaming = false;
-      assistantMsg.content = response.output.trim() || '(Empty response from CLI)';
+      const trimmedOutput = response.output.trim();
+      const trimmedStderr = response.stderr.trim();
+      if (trimmedOutput) {
+        assistantMsg.content = trimmedOutput;
+      } else if (trimmedStderr) {
+        assistantMsg.error = true;
+        assistantMsg.content = trimmedStderr;
+      } else {
+        assistantMsg.content = '(Empty response from CLI)';
+      }
     } catch (err) {
       if (renderTimer !== null) {
         window.clearTimeout(renderTimer);
@@ -758,16 +767,21 @@ export class LocalAiPanelController {
       .join('');
 
     const supportsXhigh = providerSupportsXhighEffort(selectedMeta.id);
+    const supportsMax = selectedMeta.id !== 'antigravity';
     const effortChoices: Array<{ value: ClaudeEffortLevel; label: string }> = [
       { value: '', label: 'CLI default' },
       { value: 'low', label: 'Low' },
       { value: 'medium', label: 'Medium' },
       { value: 'high', label: 'High' },
       ...(supportsXhigh ? [{ value: 'xhigh' as ClaudeEffortLevel, label: 'Extra high' }] : []),
-      { value: 'max', label: 'Max' },
+      ...(supportsMax ? [{ value: 'max' as ClaudeEffortLevel, label: 'Max' }] : []),
     ];
-    const selectedEffortValue: ClaudeEffortLevel =
-      this.settings.claudeEffort === 'xhigh' && !supportsXhigh ? 'high' : this.settings.claudeEffort;
+    let selectedEffortValue: ClaudeEffortLevel = this.settings.claudeEffort;
+    if (selectedEffortValue === 'xhigh' && !supportsXhigh) {
+      selectedEffortValue = 'high';
+    } else if (selectedEffortValue === 'max' && !supportsMax) {
+      selectedEffortValue = 'xhigh';
+    }
     const effortOptionsHtml = effortChoices
       .map(
         (opt) =>
