@@ -48,6 +48,8 @@ pub struct LocalAiPromptRequest {
   #[serde(default)]
   pub web_access: bool,
   #[serde(default)]
+  pub file_tools: bool,
+  #[serde(default)]
   pub effort: Option<String>,
   #[serde(default)]
   pub timeout_secs: Option<u64>,
@@ -284,6 +286,7 @@ fn build_provider_args(
   stdin_payload: &str,
   model: Option<&str>,
   web_access: bool,
+  file_tools: bool,
   effort: Option<&str>,
 ) -> (Vec<String>, bool) {
   let mut args: Vec<String> = Vec::new();
@@ -298,14 +301,22 @@ fn build_provider_args(
       args.push("--output-format".to_string());
       args.push("text".to_string());
       args.push("--no-session-persistence".to_string());
+      let mut enabled_tools: Vec<&str> = Vec::new();
+      if file_tools {
+        enabled_tools.extend(["Read", "Edit", "Write", "Glob", "Grep"]);
+      }
       if web_access {
-        args.push("--tools".to_string());
-        args.push("WebSearch,WebFetch".to_string());
-        args.push("--allowedTools".to_string());
-        args.push("WebSearch,WebFetch".to_string());
-      } else {
+        enabled_tools.extend(["WebSearch", "WebFetch"]);
+      }
+      if enabled_tools.is_empty() {
         args.push("--tools".to_string());
         args.push(String::new());
+      } else {
+        let joined = enabled_tools.join(",");
+        args.push("--tools".to_string());
+        args.push(joined.clone());
+        args.push("--allowedTools".to_string());
+        args.push(joined);
       }
       if let Some(m) = clean_model {
         args.push("--model".to_string());
@@ -531,6 +542,7 @@ pub async fn run_local_ai_prompt(
       &request.stdin_payload,
       request.model.as_deref(),
       request.web_access,
+      request.file_tools,
       request.effort.as_deref(),
     );
     let ai_timeout = resolve_timeout(request.timeout_secs);
@@ -733,8 +745,15 @@ mod tests {
 
   #[test]
   fn builds_expected_provider_args() {
-    let (claude, claude_stdin) =
-      build_provider_args("claude", "Summarize", "ctx", Some("sonnet"), false, None);
+    let (claude, claude_stdin) = build_provider_args(
+      "claude",
+      "Summarize",
+      "ctx",
+      Some("sonnet"),
+      false,
+      false,
+      None,
+    );
     assert!(claude_stdin);
     assert_eq!(
       claude,
@@ -757,6 +776,7 @@ mod tests {
       "ctx",
       Some("opus"),
       true,
+      false,
       Some("high"),
     );
     assert!(claude_web_stdin);
@@ -779,8 +799,63 @@ mod tests {
       ]
     );
 
-    let (agy, agy_stdin) =
-      build_provider_args("antigravity", "Summarize", "ctx", None, true, Some("high"));
+    let (claude_all, _) = build_provider_args(
+      "claude",
+      "Edit notes",
+      "ctx",
+      None,
+      true,
+      true,
+      None,
+    );
+    assert_eq!(
+      claude_all,
+      vec![
+        "-p",
+        "Edit notes",
+        "--output-format",
+        "text",
+        "--no-session-persistence",
+        "--tools",
+        "Read,Edit,Write,Glob,Grep,WebSearch,WebFetch",
+        "--allowedTools",
+        "Read,Edit,Write,Glob,Grep,WebSearch,WebFetch",
+      ]
+    );
+
+    let (claude_files, _) = build_provider_args(
+      "claude",
+      "Read vault",
+      "ctx",
+      None,
+      false,
+      true,
+      None,
+    );
+    assert_eq!(
+      claude_files,
+      vec![
+        "-p",
+        "Read vault",
+        "--output-format",
+        "text",
+        "--no-session-persistence",
+        "--tools",
+        "Read,Edit,Write,Glob,Grep",
+        "--allowedTools",
+        "Read,Edit,Write,Glob,Grep",
+      ]
+    );
+
+    let (agy, agy_stdin) = build_provider_args(
+      "antigravity",
+      "Summarize",
+      "ctx",
+      None,
+      true,
+      true,
+      Some("high"),
+    );
     assert!(agy_stdin);
     assert_eq!(agy, vec!["-p", "Summarize", "--output-format", "text"]);
 
@@ -790,6 +865,7 @@ mod tests {
       "Note body",
       Some("gpt-5"),
       false,
+      false,
       None,
     );
     assert!(!copilot_stdin);
@@ -798,8 +874,15 @@ mod tests {
       vec!["-s", "--model", "gpt-5", "-p", "Summarize\n\nNote body"]
     );
 
-    let (codex, codex_stdin) =
-      build_provider_args("codex", "Ignored", "ctx", Some("o4-mini"), false, None);
+    let (codex, codex_stdin) = build_provider_args(
+      "codex",
+      "Ignored",
+      "ctx",
+      Some("o4-mini"),
+      false,
+      false,
+      None,
+    );
     assert!(codex_stdin);
     assert_eq!(codex, vec!["exec", "-m", "o4-mini", "-"]);
   }
