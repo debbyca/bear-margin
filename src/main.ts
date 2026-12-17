@@ -2248,6 +2248,10 @@ function wireDialogs(): void {
     }
   });
 
+  if (!isTauri()) {
+    document.getElementById('settings-local-ai-section')?.remove();
+  }
+
   document.getElementById('rescan-local-ai-btn')?.addEventListener('click', () => {
     void aiPanel.ensureDetected(true);
   });
@@ -4159,6 +4163,7 @@ function toggleSidebarPane(): void {
 }
 
 function toggleAiPane(): void {
+  if (!isTauri()) return;
   state.showAiPane = !state.showAiPane;
   try {
     localStorage.setItem(SHOW_AI_PANE_KEY, String(state.showAiPane));
@@ -4311,7 +4316,9 @@ function buildEditorPaneHtml(activeNote: Note | null): string {
         >
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
         </button>
-        <button
+        ${
+          isTauri()
+            ? `<button
           type="button"
           id="toggle-ai-btn"
           class="icon-btn ${state.showAiPane ? 'active' : ''}"
@@ -4320,7 +4327,9 @@ function buildEditorPaneHtml(activeNote: Note | null): string {
           aria-pressed="${state.showAiPane}"
         >
           <span style="font-size: 14px; line-height: 1;" aria-hidden="true">✦</span>
-        </button>
+        </button>`
+            : ''
+        }
         <button type="button" id="save-now-btn" class="icon-btn save-action-btn" title="${
           state.mode === 'local' && !state.localWritable
             ? `Download edited ${activeIsCanvas ? '.canvas' : isTextFile(activeNote.name) ? '.txt' : '.md'} file`
@@ -5007,7 +5016,9 @@ function renderWorkspace(): void {
             }
           </div>
           <div style="display: inline-flex; align-items: center; gap: 2px;">
-            <button
+            ${
+              isTauri()
+                ? `<button
               type="button"
               id="sidebar-ai-btn"
               class="icon-btn ${state.showAiPane ? 'active' : ''}"
@@ -5016,7 +5027,9 @@ function renderWorkspace(): void {
               aria-pressed="${state.showAiPane}"
             >
               <span style="font-size: 14px; line-height: 1;" aria-hidden="true">✦</span>
-            </button>
+            </button>`
+                : ''
+            }
             <button type="button" id="open-settings-btn" class="icon-btn" title="Settings" aria-label="Open settings">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
             </button>
@@ -5100,8 +5113,12 @@ function renderWorkspace(): void {
       <!-- Pane 3: Editor / Calendar / Flashcard Study Stage -->
       <main id="editor-pane" class="pane editor-pane" aria-label="Workspace main view"></main>
 
-      <!-- Pane 4 (Optional): Local AI Assistant -->
-      <aside id="ai-pane" class="pane ai-pane" aria-label="Local AI assistant" ${state.showAiPane ? '' : 'hidden'}></aside>
+      ${
+        isTauri()
+          ? `<!-- Pane 4 (Optional): Local AI Assistant -->
+      <aside id="ai-pane" class="pane ai-pane" aria-label="Local AI assistant" ${state.showAiPane ? '' : 'hidden'}></aside>`
+          : ''
+      }
     </div>
   `;
 
@@ -5245,7 +5262,7 @@ window.addEventListener(
     } else if (mod && e.key === '0') {
       e.preventDefault();
       syncFontSizeControls(applyFontSize(DEFAULT_FONT_SIZE));
-    } else if (mod && e.shiftKey && lowerKey === 'a') {
+    } else if (isTauri() && mod && e.shiftKey && lowerKey === 'a') {
       e.preventDefault();
       toggleAiPane();
     } else if (mod && e.key === '\\') {
