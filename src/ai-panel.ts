@@ -7,6 +7,8 @@ import {
   getProviderDisplayName,
   loadLocalAiSettings,
   LOCAL_AI_PROVIDERS,
+  providerSupportsToolControls,
+  providerSupportsXhighEffort,
   runLocalAiPrompt,
   saveLocalAiSettings,
   type AiChatMessage,
@@ -78,6 +80,36 @@ const QUICK_PROMPTS: Array<{
     scope: 'relevant',
   },
 ];
+
+function getToolControlHints(provider: LocalAiProviderId): {
+  webDesc: string;
+  webHintHtml: string;
+  filesDesc: string;
+  filesHintHtml: string;
+} {
+  if (provider === 'antigravity') {
+    return {
+      webDesc: 'URL fetching (read_url)',
+      webHintHtml: 'Allow <code>read_url(*)</code> web access',
+      filesDesc: 'workspace file read & edit (--mode accept-edits)',
+      filesHintHtml: 'Allow workspace file reads &amp; edits (<code>accept-edits</code>)',
+    };
+  }
+  if (provider === 'copilot') {
+    return {
+      webDesc: 'URL access (--allow-all-urls)',
+      webHintHtml: 'Enable URL fetching (<code>--allow-all-urls</code>)',
+      filesDesc: 'file read & write tools (--allow-tool read/write)',
+      filesHintHtml: 'Enable <code>read</code> &amp; <code>write</code> file tools',
+    };
+  }
+  return {
+    webDesc: 'WebSearch & WebFetch',
+    webHintHtml: 'Enable <code>WebSearch</code> &amp; <code>WebFetch</code>',
+    filesDesc: 'Read, Edit, Write, Glob & Grep',
+    filesHintHtml: 'Enable <code>Read</code>, <code>Edit</code>, <code>Write</code>, <code>Glob</code> &amp; <code>Grep</code>',
+  };
+}
 
 function escapeHtml(text: string): string {
   return text
@@ -294,11 +326,14 @@ export class LocalAiPanelController {
                 <button type="button" data-ai-scope="none" class="${effectiveScope === 'none' ? 'active' : ''}">None</button>
               </div>
               ${
-                this.settings.provider === 'claude'
-                  ? `<div class="ai-tool-toggles" role="group" aria-label="Claude Code tools">
-                       <button type="button" id="ai-web-toggle" class="ai-tool-toggle ${this.settings.webAccess ? 'active' : ''}" aria-pressed="${this.settings.webAccess}" title="${this.settings.webAccess ? 'Web access on (WebSearch & WebFetch)' : 'Web access off — click to enable WebSearch & WebFetch'}" ${isRunning ? 'disabled' : ''}>Web</button>
-                       <button type="button" id="ai-files-toggle" class="ai-tool-toggle ${this.settings.fileTools ? 'active' : ''}" aria-pressed="${this.settings.fileTools}" title="${this.settings.fileTools ? 'File tools on (Read, Edit, Write, Glob, Grep)' : 'File tools off — click to enable Read, Edit, Write, Glob & Grep'}" ${isRunning ? 'disabled' : ''}>Files</button>
-                     </div>`
+                providerSupportsToolControls(this.settings.provider)
+                  ? (() => {
+                      const hints = getToolControlHints(this.settings.provider);
+                      return `<div class="ai-tool-toggles" role="group" aria-label="${escapeHtml(providerName)} tools">
+                       <button type="button" id="ai-web-toggle" class="ai-tool-toggle ${this.settings.webAccess ? 'active' : ''}" aria-pressed="${this.settings.webAccess}" title="${escapeHtml(this.settings.webAccess ? `Web access on (${hints.webDesc})` : `Web access off — click to enable ${hints.webDesc}`)}" ${isRunning ? 'disabled' : ''}>Web</button>
+                       <button type="button" id="ai-files-toggle" class="ai-tool-toggle ${this.settings.fileTools ? 'active' : ''}" aria-pressed="${this.settings.fileTools}" title="${escapeHtml(this.settings.fileTools ? `File tools on (${hints.filesDesc})` : `File tools off — click to enable ${hints.filesDesc}`)}" ${isRunning ? 'disabled' : ''}>Files</button>
+                     </div>`;
+                    })()
                   : ''
               }
             </div>
@@ -608,6 +643,13 @@ export class LocalAiPanelController {
     };
 
     try {
+      const supportsControls = providerSupportsToolControls(this.settings.provider);
+      const effectiveEffort: ClaudeEffortLevel =
+        supportsControls
+          ? this.settings.claudeEffort === 'xhigh' && !providerSupportsXhighEffort(this.settings.provider)
+            ? 'high'
+            : this.settings.claudeEffort
+          : '';
       const response = await runLocalAiPrompt({
         runId,
         provider: this.settings.provider,
@@ -616,9 +658,9 @@ export class LocalAiPanelController {
         instruction,
         stdinPayload,
         cwd: this.callbacks.getLocalRootPath(),
-        webAccess: this.settings.provider === 'claude' ? this.settings.webAccess : false,
-        fileTools: this.settings.provider === 'claude' ? this.settings.fileTools : false,
-        effort: this.settings.provider === 'claude' ? this.settings.claudeEffort : '',
+        webAccess: supportsControls ? this.settings.webAccess : false,
+        fileTools: supportsControls ? this.settings.fileTools : false,
+        effort: effectiveEffort,
         timeoutSecs: this.settings.timeoutSecs,
         onChunk: (chunk) => {
           assistantMsg.content += chunk;
@@ -715,19 +757,24 @@ export class LocalAiPanelController {
       )
       .join('');
 
+    const supportsXhigh = providerSupportsXhighEffort(selectedMeta.id);
     const effortChoices: Array<{ value: ClaudeEffortLevel; label: string }> = [
       { value: '', label: 'CLI default' },
       { value: 'low', label: 'Low' },
       { value: 'medium', label: 'Medium' },
       { value: 'high', label: 'High' },
+      ...(supportsXhigh ? [{ value: 'xhigh' as ClaudeEffortLevel, label: 'Extra high' }] : []),
       { value: 'max', label: 'Max' },
     ];
+    const selectedEffortValue: ClaudeEffortLevel =
+      this.settings.claudeEffort === 'xhigh' && !supportsXhigh ? 'high' : this.settings.claudeEffort;
     const effortOptionsHtml = effortChoices
       .map(
         (opt) =>
-          `<option value="${opt.value}" ${this.settings.claudeEffort === opt.value ? 'selected' : ''}>${opt.label}</option>`,
+          `<option value="${opt.value}" ${selectedEffortValue === opt.value ? 'selected' : ''}>${opt.label}</option>`,
       )
       .join('');
+    const toolHints = getToolControlHints(selectedMeta.id);
 
     listEl.innerHTML = `
       <div class="ai-settings-rows">
@@ -735,19 +782,19 @@ export class LocalAiPanelController {
       </div>
       <div class="ai-settings-options">
         ${
-          selectedMeta.id === 'claude'
+          providerSupportsToolControls(selectedMeta.id)
             ? `
           <label class="ai-settings-option-row ai-settings-toggle">
             <span class="ai-settings-option-label">
               <span>Allow web access</span>
-              <span class="ai-settings-option-hint">Enable <code>WebSearch</code> &amp; <code>WebFetch</code></span>
+              <span class="ai-settings-option-hint">${toolHints.webHintHtml}</span>
             </span>
             <input type="checkbox" id="ai-settings-web-access" ${this.settings.webAccess ? 'checked' : ''} />
           </label>
           <label class="ai-settings-option-row ai-settings-toggle">
             <span class="ai-settings-option-label">
               <span>Allow file tools</span>
-              <span class="ai-settings-option-hint">Enable <code>Read</code>, <code>Edit</code>, <code>Write</code>, <code>Glob</code> &amp; <code>Grep</code></span>
+              <span class="ai-settings-option-hint">${toolHints.filesHintHtml}</span>
             </span>
             <input type="checkbox" id="ai-settings-file-tools" ${this.settings.fileTools ? 'checked' : ''} />
           </label>

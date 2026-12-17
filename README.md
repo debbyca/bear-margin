@@ -15,7 +15,7 @@ A private Markdown, plain text, and JSON Canvas workspace for the web and deskto
   - **Local Folder** — Direct read/write access via Tauri filesystem plugins on desktop (or browser File System Access API on web).
   - **Demo Mode** — Try the workspace immediately with built-in sample notes.
 - **15 Curated Themes & Typography** — System, Red Graphite, Dark Graphite, Sepia Paper, Solarized Light/Dark, Nord, Dracula, Tokyo Night, Gruvbox Dark, Rosé Pine / Dawn, Catppuccin Mocha / Latte, and Panic Mode, plus selectable editor fonts and font sizes (`12px–24px`).
-- **Local AI Assistant (Desktop)** — Built-in AI panel (`Cmd/Ctrl + Shift + A`) that runs your locally installed **Claude Code (`claude`)**, **Antigravity (`agy`)**, **GitHub Copilot CLI (`copilot`)**, **Gemini CLI (`gemini`)**, **Codex (`codex`)**, or a custom CLI directly against your open note or workspace — with zero API keys required.
+- **Local AI Assistant (Desktop)** — Built-in AI panel (`Cmd/Ctrl + Shift + A`) that runs your locally installed **Claude Code (`claude`)**, **Antigravity (`agy`)**, **GitHub Copilot CLI (`copilot`)**, or a custom CLI directly against your open note or workspace — with zero API keys required.
 - **REST API & Remote MCP Server** — Optional Netlify Functions exposing `/api/notes`, `/api/tags`, `/openapi.json`, and a Streamable HTTP MCP endpoint at `/mcp` so AI agents and scripts can search, read, create, and update your Dropbox notes.
 
 ---
@@ -245,8 +245,6 @@ In the desktop app, press `Cmd/Ctrl + Shift + A` (or click the **✦** icon in t
 - **Claude Code** (`claude`) — runs `claude -p ... --output-format text --no-session-persistence --tools ""`
 - **Antigravity** (`agy`) — runs `agy -p ... --output-format text`
 - **GitHub Copilot CLI** (`copilot`) — runs `copilot -s -p ...`
-- **Gemini CLI** (`gemini`) — runs `gemini -p ...`
-- **Codex CLI** (`codex`) — runs `codex exec -`
 - **Custom CLI** — configure any custom binary path and optional model override in **Settings → Local AI CLIs (Desktop)**
 
 ### Regenerating App Icons

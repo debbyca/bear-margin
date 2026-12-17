@@ -2,9 +2,17 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type { Note } from './types';
 
-export type LocalAiProviderId = 'claude' | 'antigravity' | 'copilot' | 'gemini' | 'codex' | 'custom';
+export type LocalAiProviderId = 'claude' | 'antigravity' | 'copilot' | 'custom';
 export type AiContextScope = 'current' | 'relevant' | 'none';
-export type ClaudeEffortLevel = '' | 'low' | 'medium' | 'high' | 'max';
+export type ClaudeEffortLevel = '' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+export function providerSupportsToolControls(provider: LocalAiProviderId): boolean {
+  return provider === 'claude' || provider === 'antigravity' || provider === 'copilot';
+}
+
+export function providerSupportsXhighEffort(provider: LocalAiProviderId): boolean {
+  return provider === 'antigravity' || provider === 'copilot';
+}
 
 export interface DetectedLocalAiCli {
   id: LocalAiProviderId;
@@ -85,20 +93,6 @@ export const LOCAL_AI_PROVIDERS: Array<{
     modelPlaceholder: 'Default (e.g. claude-sonnet-4.5, gpt-5)',
   },
   {
-    id: 'gemini',
-    name: 'Gemini CLI',
-    binary: 'gemini',
-    installHint: 'Install Gemini CLI (`gemini`) and sign in.',
-    modelPlaceholder: 'Default (e.g. gemini-2.5-pro)',
-  },
-  {
-    id: 'codex',
-    name: 'Codex CLI',
-    binary: 'codex',
-    installHint: 'Install OpenAI Codex CLI (`codex`) and sign in.',
-    modelPlaceholder: 'Default (optional model override)',
-  },
-  {
     id: 'custom',
     name: 'Custom CLI',
     binary: 'custom',
@@ -111,8 +105,15 @@ export function getProviderDisplayName(id: LocalAiProviderId): string {
   return LOCAL_AI_PROVIDERS.find((p) => p.id === id)?.name ?? id;
 }
 
+function normalizeProvider(raw: unknown): LocalAiProviderId {
+  if (raw === 'claude' || raw === 'antigravity' || raw === 'copilot' || raw === 'custom') {
+    return raw;
+  }
+  return 'claude';
+}
+
 function normalizeClaudeEffort(raw: unknown): ClaudeEffortLevel {
-  if (raw === 'low' || raw === 'medium' || raw === 'high' || raw === 'max') {
+  if (raw === 'low' || raw === 'medium' || raw === 'high' || raw === 'xhigh' || raw === 'max') {
     return raw;
   }
   return '';
@@ -130,7 +131,7 @@ export function loadLocalAiSettings(): LocalAiSettings {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<LocalAiSettings>;
-      const provider = parsed.provider ?? 'claude';
+      const provider = normalizeProvider(parsed.provider);
       return {
         provider,
         customPaths: parsed.customPaths ?? {},

@@ -256,8 +256,6 @@ fn provider_default_binary(provider: &str) -> Option<(&'static str, &'static str
     "claude" => Some(("Claude Code", "claude")),
     "antigravity" => Some(("Antigravity", "agy")),
     "copilot" => Some(("GitHub Copilot CLI", "copilot")),
-    "gemini" => Some(("Gemini CLI", "gemini")),
-    "codex" => Some(("Codex CLI", "codex")),
     _ => None,
   }
 }
@@ -278,6 +276,14 @@ fn resolve_timeout(timeout_secs: Option<u64>) -> Duration {
     .unwrap_or(DEFAULT_AI_TIMEOUT_SECS)
     .clamp(MIN_AI_TIMEOUT_SECS, MAX_AI_TIMEOUT_SECS);
   Duration::from_secs(secs)
+}
+
+fn combine_prompt(instruction: &str, stdin_payload: &str) -> String {
+  if stdin_payload.trim().is_empty() {
+    instruction.to_string()
+  } else {
+    format!("{instruction}\n\n{stdin_payload}")
+  }
 }
 
 fn build_provider_args(
@@ -323,51 +329,85 @@ fn build_provider_args(
         args.push(m.to_string());
       }
       if let Some(e) = clean_effort {
+        let claude_effort = if e == "xhigh" { "high" } else { e };
         args.push("--effort".to_string());
-        args.push(e.to_string());
+        args.push(claude_effort.to_string());
       }
     }
     "antigravity" => {
+      // Antigravity CLI (`agy`) ignores stdin in text print mode when -p is provided, so pass full prompt via -p.
+      use_stdin = false;
       args.push("-p".to_string());
-      args.push(instruction.to_string());
+      args.push(combine_prompt(instruction, stdin_payload));
       args.push("--output-format".to_string());
       args.push("text".to_string());
+
+      let mut allow_rules: Vec<&str> = Vec::new();
+      let mut deny_rules: Vec<&str> = Vec::new();
+      if file_tools {
+        args.push("--mode".to_string());
+        args.push("accept-edits".to_string());
+      } else {
+        deny_rules.extend(["read_file(*)", "write_file(*)"]);
+      }
+      if web_access {
+        allow_rules.push("read_url(*)");
+      } else {
+        deny_rules.extend(["read_url(*)", "execute_url(*)"]);
+      }
+      if !allow_rules.is_empty() || !deny_rules.is_empty() {
+        let mut perms = serde_json::Map::new();
+        if !allow_rules.is_empty() {
+          perms.insert("allow".to_string(), serde_json::json!(allow_rules));
+        }
+        if !deny_rules.is_empty() {
+          perms.insert("deny".to_string(), serde_json::json!(deny_rules));
+        }
+        let settings = serde_json::json!({ "permissions": perms });
+        args.push("--settings".to_string());
+        args.push(settings.to_string());
+      }
+
       if let Some(m) = clean_model {
         args.push("--model".to_string());
         args.push(m.to_string());
+      }
+      if let Some(e) = clean_effort {
+        args.push("--effort".to_string());
+        args.push(e.to_string());
       }
     }
     "copilot" => {
       // GitHub Copilot CLI ignores stdin when -p is provided, so pass full prompt via -p with -s (silent).
       use_stdin = false;
       args.push("-s".to_string());
+      if file_tools {
+        args.push("--allow-tool".to_string());
+        args.push("read".to_string());
+        args.push("--allow-tool".to_string());
+        args.push("write".to_string());
+      } else {
+        args.push("--deny-tool".to_string());
+        args.push("read".to_string());
+        args.push("--deny-tool".to_string());
+        args.push("write".to_string());
+      }
+      if web_access {
+        args.push("--allow-all-urls".to_string());
+      } else {
+        args.push("--deny-tool".to_string());
+        args.push("url".to_string());
+      }
       if let Some(m) = clean_model {
         args.push("--model".to_string());
         args.push(m.to_string());
       }
-      args.push("-p".to_string());
-      let combined = if stdin_payload.trim().is_empty() {
-        instruction.to_string()
-      } else {
-        format!("{instruction}\n\n{stdin_payload}")
-      };
-      args.push(combined);
-    }
-    "gemini" => {
-      args.push("-p".to_string());
-      args.push(instruction.to_string());
-      if let Some(m) = clean_model {
-        args.push("-m".to_string());
-        args.push(m.to_string());
+      if let Some(e) = clean_effort {
+        args.push("--effort".to_string());
+        args.push(e.to_string());
       }
-    }
-    "codex" => {
-      args.push("exec".to_string());
-      if let Some(m) = clean_model {
-        args.push("-m".to_string());
-        args.push(m.to_string());
-      }
-      args.push("-".to_string());
+      args.push("-p".to_string());
+      args.push(combine_prompt(instruction, stdin_payload));
     }
     _ => {
       // Custom CLI: pass -p <instruction> and pipe context via stdin.
@@ -458,7 +498,7 @@ pub async fn detect_local_ai_clis(
 ) -> Result<Vec<DetectedLocalAiCli>, String> {
   tauri::async_runtime::spawn_blocking(move || {
     let overrides = custom_paths.unwrap_or_default();
-    let providers = ["claude", "antigravity", "copilot", "gemini", "codex"];
+    let providers = ["claude", "antigravity", "copilot"];
     let mut results = Vec::with_capacity(providers.len() + 1);
 
     for id in providers {
@@ -856,10 +896,50 @@ mod tests {
       true,
       Some("high"),
     );
-    assert!(agy_stdin);
-    assert_eq!(agy, vec!["-p", "Summarize", "--output-format", "text"]);
+    assert!(!agy_stdin);
+    assert_eq!(
+      agy,
+      vec![
+        "-p",
+        "Summarize\n\nctx",
+        "--output-format",
+        "text",
+        "--mode",
+        "accept-edits",
+        "--settings",
+        r#"{"permissions":{"allow":["read_url(*)"]}}"#,
+        "--effort",
+        "high",
+      ]
+    );
 
-    let (copilot, copilot_stdin) = build_provider_args(
+    let (agy_no_tools, agy_no_tools_stdin) = build_provider_args(
+      "antigravity",
+      "Summarize",
+      "   ",
+      Some("gemini-4-neon"),
+      false,
+      false,
+      Some("xhigh"),
+    );
+    assert!(!agy_no_tools_stdin);
+    assert_eq!(
+      agy_no_tools,
+      vec![
+        "-p",
+        "Summarize",
+        "--output-format",
+        "text",
+        "--settings",
+        r#"{"permissions":{"deny":["read_file(*)","write_file(*)","read_url(*)","execute_url(*)"]}}"#,
+        "--model",
+        "gemini-4-neon",
+        "--effort",
+        "xhigh",
+      ]
+    );
+
+    let (copilot_denied, copilot_denied_stdin) = build_provider_args(
       "copilot",
       "Summarize",
       "Note body",
@@ -868,23 +948,51 @@ mod tests {
       false,
       None,
     );
-    assert!(!copilot_stdin);
+    assert!(!copilot_denied_stdin);
     assert_eq!(
-      copilot,
-      vec!["-s", "--model", "gpt-5", "-p", "Summarize\n\nNote body"]
+      copilot_denied,
+      vec![
+        "-s",
+        "--deny-tool",
+        "read",
+        "--deny-tool",
+        "write",
+        "--deny-tool",
+        "url",
+        "--model",
+        "gpt-5",
+        "-p",
+        "Summarize\n\nNote body",
+      ]
     );
 
-    let (codex, codex_stdin) = build_provider_args(
-      "codex",
-      "Ignored",
-      "ctx",
-      Some("o4-mini"),
-      false,
-      false,
-      None,
+    let (copilot_allowed, copilot_allowed_stdin) = build_provider_args(
+      "copilot",
+      "Research",
+      "Note body",
+      Some("claude-sonnet-4.5"),
+      true,
+      true,
+      Some("xhigh"),
     );
-    assert!(codex_stdin);
-    assert_eq!(codex, vec!["exec", "-m", "o4-mini", "-"]);
+    assert!(!copilot_allowed_stdin);
+    assert_eq!(
+      copilot_allowed,
+      vec![
+        "-s",
+        "--allow-tool",
+        "read",
+        "--allow-tool",
+        "write",
+        "--allow-all-urls",
+        "--model",
+        "claude-sonnet-4.5",
+        "--effort",
+        "xhigh",
+        "-p",
+        "Research\n\nNote body",
+      ]
+    );
   }
 
   #[test]
