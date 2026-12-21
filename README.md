@@ -227,7 +227,7 @@ npx tauri build
 
 `tauri build` automatically runs `npm run build` first, compiles the Rust binary in release mode, and generates native bundles under `src-tauri/target/release/bundle/`:
 - **macOS App Bundle:** `src-tauri/target/release/bundle/macos/Antler.app`
-- **macOS Disk Image:** `src-tauri/target/release/bundle/dmg/Antler_1.2.0_aarch64.dmg` (or `x64` on Intel Macs)
+- **macOS Disk Image:** `src-tauri/target/release/bundle/dmg/Antler_1.3.0_aarch64.dmg` (or `x64` on Intel Macs)
 
 ### Desktop OAuth Setup (Dropbox & Google Drive)
 
