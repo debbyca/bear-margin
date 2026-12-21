@@ -6127,3 +6127,152 @@ body.canvas-resizing * {
     box-shadow: none;
   }
 }
+
+/* ---------- Note List Context Menu ---------- */
+
+.note-card.context-target {
+  background: var(--bg-hover);
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+}
+
+.context-menu-anchor {
+  position: fixed;
+  inline-size: 0;
+  block-size: 0;
+  pointer-events: none;
+}
+
+.context-menu-popover {
+  margin: 0;
+  padding: 5px;
+  min-inline-size: 196px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.2), 0 2px 6px rgba(0, 0, 0, 0.08);
+  overflow: visible;
+}
+
+@supports (position-area: block-end) {
+  .context-menu-popover:not([data-positioning="fallback"]) {
+    inset: auto;
+    position-area: block-end span-inline-end;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+  }
+}
+
+.context-menu-popover[data-positioning="fallback"] {
+  position: fixed;
+  inset: auto;
+}
+
+@supports not (position-area: block-end) {
+  .context-menu-popover {
+    position: fixed;
+    inset: auto;
+  }
+}
+
+@supports not selector(:popover-open) {
+  .context-menu-popover:not(.\:popover-open) {
+    display: none;
+  }
+}
+
+.context-menu-popover:is(:popover-open, .\:popover-open) {
+  display: block;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @supports selector(:popover-open) {
+    .context-menu-popover {
+      opacity: 0;
+      translate: 0 -0.2rem;
+      transition: opacity, translate, display, overlay;
+      transition-duration: 0.12s;
+      transition-behavior: allow-discrete;
+    }
+
+    .context-menu-popover:popover-open {
+      opacity: 1;
+      translate: 0 0;
+      transition-duration: 0.09s;
+      @starting-style {
+        opacity: 0;
+        translate: 0 -0.2rem;
+      }
+    }
+  }
+}
+
+.context-menu-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.context-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 7px 10px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.25;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.context-menu-item[hidden] {
+  display: none;
+}
+
+.context-menu-item:hover {
+  background: var(--bg-hover);
+}
+
+.context-menu-item:focus {
+  outline: none;
+}
+
+.context-menu-item:focus-visible {
+  background: var(--bg-hover);
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+}
+
+.context-menu-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.context-menu-icon {
+  flex: none;
+  color: var(--text-secondary);
+}
+
+.context-menu-separator {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 4px 6px;
+}
+
+.context-menu-item-danger {
+  color: var(--accent);
+}
+
+.context-menu-item-danger .context-menu-icon {
+  color: var(--accent);
+}
+
+.context-menu-item-danger:hover,
+.context-menu-item-danger:focus-visible {
+  background: var(--accent-soft);
+}

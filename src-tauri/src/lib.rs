@@ -1,4 +1,5 @@
 mod local_ai;
+mod local_folder;
 mod oauth;
 
 use tauri::menu::{Menu, MenuItemBuilder, MenuItemKind, PredefinedMenuItem};
@@ -70,6 +71,10 @@ pub fn run() {
       local_ai::detect_local_ai_clis,
       local_ai::run_local_ai_prompt,
       local_ai::cancel_local_ai_run,
+      local_folder::remember_local_folder,
+      local_folder::restore_remembered_local_folder,
+      local_folder::clear_remembered_local_folder,
+      local_folder::reveal_in_file_explorer,
       read_clipboard_plain_text,
     ])
     .setup(|app| {

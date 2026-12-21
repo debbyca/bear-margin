@@ -66,15 +66,22 @@ import {
 } from './gdrive-auth';
 import { buildInNoteFindBarHtml, InNoteFindController } from './in-note-find';
 import {
+  clearRememberedLocalFolder,
   closeLocalSession,
   createLocalFolder,
   createLocalNote,
   deleteLocalNote,
+  getLocalNoteAbsolutePath,
   getLocalSession,
+  getRememberedWebLocalFolderName,
+  type LocalFolderSession,
   openLocalFolderFromFileList,
   openLocalFolderPicker,
+  reopenRememberedWebLocalFolder,
   rescanLocalFolder,
   resolveLocalImageUrl,
+  restoreRememberedLocalFolder,
+  revealLocalNoteInExplorer,
   saveLocalNote,
   supportsDirectoryPicker,
 } from './local-fs';
@@ -183,6 +190,7 @@ interface AppState {
   authTab: 'dropbox' | 'gdrive';
   authError: string | null;
   authPendingProvider: 'dropbox' | 'gdrive' | null;
+  pendingLocalFolderName: string | null;
   account: DropboxAccount | null;
   folderPath: string;
   gdriveFolderId: string;
@@ -293,6 +301,7 @@ const state: AppState = {
   authTab: 'dropbox',
   authError: null,
   authPendingProvider: null,
+  pendingLocalFolderName: null,
   account: null,
   folderPath: getDefaultFolder(),
   gdriveFolderId: localStorage.getItem(GDRIVE_FOLDER_ID_KEY) || 'root',
@@ -1022,24 +1031,29 @@ async function refreshLocalFolder(): Promise<void> {
   }
 }
 
+function enterLocalSession(session: LocalFolderSession, notes: Note[]): void {
+  dirtyNotePaths.clear();
+  state.mode = 'local';
+  state.pendingLocalFolderName = null;
+  state.folderPath = `/${session.folderName}`;
+  state.localWritable = session.writable;
+  state.notes = notes;
+  state.folders = session.folders;
+  syncNoteIndex();
+  state.filter = { kind: 'all' };
+  state.searchQuery = '';
+  state.selectedNotePath = null;
+  clearNoteNavHistory();
+  state.saveState = 'saved';
+  state.syncMessage = null;
+  renderApp();
+}
+
 async function openLocalFolder(): Promise<void> {
   try {
     state.authError = null;
     const { session, notes } = await openLocalFolderPicker();
-    dirtyNotePaths.clear();
-    state.mode = 'local';
-    state.folderPath = `/${session.folderName}`;
-    state.localWritable = session.writable;
-    state.notes = notes;
-    state.folders = session.folders;
-    syncNoteIndex();
-    state.filter = { kind: 'all' };
-    state.searchQuery = '';
-    state.selectedNotePath = null;
-    clearNoteNavHistory();
-    state.saveState = 'saved';
-    state.syncMessage = null;
-    renderApp();
+    enterLocalSession(session, notes);
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') return;
     const msg = err instanceof Error ? err.message : String(err);
@@ -1053,23 +1067,27 @@ async function openLocalFolder(): Promise<void> {
   }
 }
 
+async function reopenWebLocalFolder(): Promise<void> {
+  try {
+    state.authError = null;
+    const restored = await reopenRememberedWebLocalFolder();
+    if (restored) {
+      enterLocalSession(restored.session, restored.notes);
+    } else {
+      state.authError = 'Permission to reopen the previous folder was denied.';
+      renderAuthScreen();
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') return;
+    state.authError = err instanceof Error ? err.message : String(err);
+    renderAuthScreen();
+  }
+}
+
 async function openLocalFolderFallback(files: FileList): Promise<void> {
   if (!files || files.length === 0) return;
   const { session, notes } = await openLocalFolderFromFileList(files);
-  dirtyNotePaths.clear();
-  state.mode = 'local';
-  state.folderPath = `/${session.folderName}`;
-  state.localWritable = false;
-  state.notes = notes;
-  state.folders = session.folders;
-  syncNoteIndex();
-  state.filter = { kind: 'all' };
-  state.searchQuery = '';
-  state.selectedNotePath = null;
-  clearNoteNavHistory();
-  state.saveState = 'saved';
-  state.syncMessage = null;
-  renderApp();
+  enterLocalSession(session, notes);
 }
 
 function applySavedMetadata(
@@ -1986,8 +2004,147 @@ async function createFolderInside(parentFolderDisplay: string, rawFolderName: st
   }
 }
 
-async function deleteSelectedNote(): Promise<void> {
-  const note = getSelectedNote();
+async function duplicateNoteByPath(pathLower: string): Promise<Note | null> {
+  const source = noteIndex.getByPath(pathLower);
+  if (!source) return null;
+
+  const lastSlash = source.pathDisplay.lastIndexOf('/');
+  const parentFolder = lastSlash > 0 ? source.pathDisplay.slice(0, lastSlash) : '';
+  const extMatch = source.name.match(/(\.(?:md|markdown|txt|canvas))$/i);
+  const ext = extMatch ? extMatch[1] : '.md';
+  const stem = extMatch ? source.name.slice(0, -ext.length) : source.name;
+
+  let copyNum = 1;
+  let copySuffix = ' Copy';
+  let dupFilename = `${stem}${copySuffix}${ext}`;
+  while (noteIndex.getByPath(`${parentFolder}/${dupFilename}`.toLowerCase())) {
+    copyNum += 1;
+    copySuffix = ` Copy ${copyNum}`;
+    dupFilename = `${stem}${copySuffix}${ext}`;
+  }
+
+  let dupContent = source.content;
+  if (!isCanvasFile(source.name)) {
+    const fmMatch = dupContent.match(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/);
+    const fmPrefix = fmMatch ? fmMatch[0] : '';
+    const body = fmMatch ? dupContent.slice(fmPrefix.length) : dupContent;
+    const headingReplaced = body.replace(
+      /^([ \t]*(?:\r?\n)*)(#{1,6}[ \t]+)([^\r\n]+?)([ \t]*#*[ \t]*)(\r?\n|$)/,
+      `$1$2$3${copySuffix}$4$5`,
+    );
+    if (headingReplaced !== body) {
+      dupContent = `${fmPrefix}${headingReplaced}`;
+    }
+  }
+
+  const targetPath = parentFolder ? `${parentFolder}/${dupFilename}` : `/${dupFilename}`;
+
+  const commitDuplicatedNote = (created: Note) => {
+    const normFolder = normalizePath(parentFolder);
+    if (
+      normFolder &&
+      !state.folders.some((existing) => existing.toLowerCase() === normFolder.toLowerCase())
+    ) {
+      state.folders.push(normFolder);
+    }
+    if (normFolder) noteIndex.addFolder(normFolder);
+    state.notes.unshift(created);
+    noteIndex.updateNote(created);
+    state.selectedNotePath = created.pathLower;
+    pushNoteHistory(created.pathLower);
+    state.saveState = 'saved';
+    state.mobilePane = 'editor';
+    if (appRoot.querySelector('.workspace')) {
+      renderSidebarOnly();
+      renderNoteListOnly();
+      virtualNoteList?.scrollToNote(created.pathLower);
+      renderEditorPaneOnly();
+      const ws = appRoot.querySelector<HTMLElement>('.workspace');
+      if (ws) ws.dataset.mobilePane = 'editor';
+    } else {
+      renderApp();
+    }
+  };
+
+  if (state.mode === 'demo' || (state.mode === 'local' && !state.localWritable)) {
+    const id = `mem-${Date.now()}`;
+    const title = extractNoteTitle(dupContent, dupFilename);
+    const note: Note = {
+      id,
+      pathLower: targetPath.toLowerCase(),
+      pathDisplay: targetPath,
+      name: dupFilename,
+      rev: id,
+      serverModified: new Date().toISOString(),
+      content: dupContent,
+      title,
+      snippet: extractNoteSnippet(dupContent, title, dupFilename),
+      tags: extractTags(dupContent, dupFilename),
+    };
+    commitDuplicatedNote(note);
+    return note;
+  }
+
+  if (state.mode === 'local') {
+    state.saveState = 'saving';
+    try {
+      const created = await createLocalNote(dupFilename, dupContent, parentFolder || undefined);
+      commitDuplicatedNote(created);
+      return created;
+    } catch (err) {
+      state.syncMessage = err instanceof Error ? err.message : String(err);
+      renderSyncBanner();
+      return null;
+    }
+  }
+
+  if (state.mode === 'gdrive') {
+    state.saveState = 'saving';
+    try {
+      const normParent = normalizePath(parentFolder);
+      const normRoot = normalizePath(state.gdriveFolderName);
+      const isRoot = !normParent || normParent.toLowerCase() === normRoot.toLowerCase();
+      const parentId = isRoot
+        ? state.gdriveFolderId
+        : await ensureDriveFolder(state.gdriveFolderId, state.gdriveFolderName, normParent);
+      const folderLabel = isRoot ? state.gdriveFolderName : normParent;
+      const created = await createDriveNote(parentId, folderLabel, dupFilename, dupContent);
+      await saveCachedDriveNote(created);
+      commitDuplicatedNote(created);
+      return created;
+    } catch (err) {
+      state.syncMessage = err instanceof Error ? err.message : String(err);
+      renderSyncBanner();
+      return null;
+    }
+  }
+
+  state.saveState = 'saving';
+  try {
+    const created = await uploadNote(targetPath, dupContent);
+    await saveCachedNote(created);
+    commitDuplicatedNote(created);
+    return created;
+  } catch (err) {
+    state.syncMessage = err instanceof Error ? err.message : String(err);
+    renderSyncBanner();
+    return null;
+  }
+}
+
+async function revealNoteInFileExplorer(pathLower: string): Promise<void> {
+  try {
+    await revealLocalNoteInExplorer(pathLower);
+  } catch (err) {
+    state.syncMessage = err instanceof Error ? err.message : String(err);
+    renderSyncBanner();
+  }
+}
+
+let pendingDeleteNotePath: string | null = null;
+
+async function deleteNoteByPath(targetPathLower?: string): Promise<void> {
+  const note = targetPathLower ? noteIndex.getByPath(targetPathLower) : getSelectedNote();
   if (!note) return;
 
   if (state.mode === 'dropbox') {
@@ -2018,15 +2175,20 @@ async function deleteSelectedNote(): Promise<void> {
     }
   }
 
+  const deletedSelected = state.selectedNotePath === note.pathLower;
   dirtyNotePaths.delete(note.pathLower);
   state.notes = state.notes.filter((n) => n.pathLower !== note.pathLower);
   noteIndex.removeNote(note.pathLower);
-  state.selectedNotePath = null;
-  state.saveState = 'saved';
+  if (deletedSelected) {
+    state.selectedNotePath = null;
+    state.saveState = 'saved';
+  }
   if (appRoot.querySelector('.workspace')) {
     renderSidebarOnly();
     renderNoteListOnly();
-    renderEditorPaneOnly();
+    if (deletedSelected) {
+      renderEditorPaneOnly();
+    }
   } else {
     renderApp();
   }
@@ -2157,9 +2319,10 @@ function openNewNoteDialog(): void {
   dialog.showModal();
 }
 
-function openDeleteDialog(): void {
-  const note = getSelectedNote();
+function openDeleteDialog(targetPathLower?: string): void {
+  const note = targetPathLower ? noteIndex.getByPath(targetPathLower) : getSelectedNote();
   if (!note) return;
+  pendingDeleteNotePath = note.pathLower;
   const dialog = document.getElementById('delete-dialog') as HTMLDialogElement;
   const msg = document.getElementById('delete-message') as HTMLParagraphElement;
   msg.textContent =
@@ -2173,6 +2336,240 @@ function openDeleteDialog(): void {
           : `Remove "${note.name}" from this view (read-only mode won't delete the file on disk)?`
         : `Delete "${note.name}" from Demo Mode?`;
   dialog.showModal();
+}
+
+let contextMenuNotePath: string | null = null;
+let contextMenuCardEl: HTMLElement | null = null;
+let contextMenuAnchorPoint = { x: 0, y: 0 };
+let contextMenuRestoreFocus = true;
+let contextMenuOpenScrollTop: number | null = null;
+
+function getNoteContextMenuElements(): {
+  anchor: HTMLElement;
+  popover: HTMLElement;
+  group: HTMLElement;
+} | null {
+  const anchor = document.getElementById('note-context-menu-anchor');
+  const popover = document.getElementById('note-context-menu');
+  const group = popover?.querySelector<HTMLElement>('.context-menu-group') ?? null;
+  if (!anchor || !popover || !group) return null;
+  return { anchor, popover, group };
+}
+
+function usesNativeContextAnchorPositioning(): boolean {
+  return (
+    typeof CSS !== 'undefined' &&
+    CSS.supports('position-area', 'block-end') &&
+    typeof ToggleEvent !== 'undefined' &&
+    'source' in ToggleEvent.prototype
+  );
+}
+
+function getVisibleEnabledMenuItems(group: HTMLElement): HTMLButtonElement[] {
+  return Array.from(group.querySelectorAll<HTMLButtonElement>('.context-menu-item')).filter(
+    (btn) => !btn.hidden && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true',
+  );
+}
+
+function positionFallbackContextMenu(popover: HTMLElement, x: number, y: number): void {
+  const pad = 8;
+  popover.style.left = `${x}px`;
+  popover.style.top = `${y}px`;
+  const rect = popover.getBoundingClientRect();
+  let left = x;
+  let top = y;
+  if (left + rect.width > window.innerWidth - pad) {
+    left = Math.max(pad, x - rect.width);
+  }
+  if (top + rect.height > window.innerHeight - pad) {
+    top = Math.max(pad, y - rect.height);
+  }
+  popover.style.left = `${Math.max(pad, left)}px`;
+  popover.style.top = `${Math.max(pad, top)}px`;
+}
+
+function hideNoteContextMenu(restoreFocus = false): void {
+  const els = getNoteContextMenuElements();
+  if (!els) return;
+  contextMenuRestoreFocus = restoreFocus;
+  const pop = els.popover;
+  if (typeof pop.hidePopover === 'function') {
+    if (pop.matches(':popover-open')) {
+      pop.hidePopover();
+    }
+  } else if (pop.classList.contains(':popover-open')) {
+    pop.classList.remove(':popover-open');
+    contextMenuCardEl?.classList.remove('context-target');
+    contextMenuCardEl = null;
+    contextMenuNotePath = null;
+  }
+}
+
+function openNoteContextMenu(
+  pathLower: string,
+  point: { clientX: number; clientY: number },
+  cardEl: HTMLElement,
+): void {
+  const els = getNoteContextMenuElements();
+  if (!els) return;
+  const note = noteIndex.getByPath(pathLower);
+  if (!note) return;
+
+  const { anchor, popover, group } = els;
+  if ('hidePopover' in popover && popover.matches(':popover-open')) {
+    contextMenuRestoreFocus = false;
+    popover.hidePopover();
+  }
+
+  contextMenuNotePath = pathLower;
+  contextMenuCardEl?.classList.remove('context-target');
+  contextMenuCardEl = cardEl;
+  contextMenuCardEl.classList.add('context-target');
+  contextMenuRestoreFocus = true;
+  contextMenuOpenScrollTop = document.getElementById('note-list')?.scrollTop ?? null;
+
+  const revealBtn = group.querySelector<HTMLButtonElement>('[data-note-action="reveal"]');
+  if (revealBtn) {
+    const canReveal =
+      isTauri() && state.mode === 'local' && Boolean(getLocalNoteAbsolutePath(pathLower));
+    revealBtn.hidden = !canReveal;
+    if (canReveal) {
+      revealBtn.removeAttribute('focusgroup');
+    } else {
+      revealBtn.setAttribute('focusgroup', 'none');
+    }
+  }
+
+  let x = point.clientX;
+  let y = point.clientY;
+  if (x === 0 && y === 0) {
+    const rect = cardEl.getBoundingClientRect();
+    x = Math.round(rect.left + Math.min(rect.width / 2, 48));
+    y = Math.round(rect.top + rect.height / 2);
+  }
+  contextMenuAnchorPoint = { x, y };
+
+  if (usesNativeContextAnchorPositioning()) {
+    popover.removeAttribute('data-positioning');
+    popover.style.removeProperty('left');
+    popover.style.removeProperty('top');
+    anchor.style.left = `${x}px`;
+    anchor.style.top = `${y}px`;
+    if (typeof popover.showPopover === 'function') {
+      (popover as HTMLElement & { showPopover: (opts?: { source?: HTMLElement }) => void }).showPopover({
+        source: anchor,
+      });
+    }
+  } else {
+    popover.setAttribute('data-positioning', 'fallback');
+    if (typeof popover.showPopover === 'function') {
+      popover.showPopover();
+    } else {
+      (popover as HTMLElement).classList.add(':popover-open');
+    }
+    positionFallbackContextMenu(popover, x, y);
+  }
+}
+
+function wireNoteContextMenu(): void {
+  const els = getNoteContextMenuElements();
+  if (!els) return;
+  const { popover, group } = els;
+
+  // Fallback focusgroup behavior when native `focusgroup` is unavailable (Safari/WKWebView, Firefox)
+  if (!('focusGroup' in HTMLElement.prototype)) {
+    group.setAttribute('role', 'menu');
+    for (const item of group.querySelectorAll<HTMLButtonElement>('.context-menu-item')) {
+      if (!item.hasAttribute('role')) {
+        item.setAttribute('role', 'menuitem');
+      }
+    }
+    group.addEventListener(
+      'keydown',
+      (e) => {
+        if (e.key === 'Tab') {
+          hideNoteContextMenu(false);
+          return;
+        }
+        if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+        const items = getVisibleEnabledMenuItems(group);
+        if (items.length === 0) return;
+        const current = items.indexOf(document.activeElement as HTMLButtonElement);
+        let next = 0;
+        if (e.key === 'Home') {
+          next = 0;
+        } else if (e.key === 'End') {
+          next = items.length - 1;
+        } else if (current < 0) {
+          next = e.key === 'ArrowUp' ? items.length - 1 : 0;
+        } else {
+          next = (current + (e.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length;
+        }
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        items[next].focus({ preventScroll: true });
+      },
+      true,
+    );
+  } else {
+    group.addEventListener('keydown', (e) => {
+      if (e.key === 'Tab') {
+        hideNoteContextMenu(false);
+      }
+    });
+  }
+
+  // Keep pointer hover and focus synchronized without triggering keyboard focus rings
+  group.addEventListener('pointermove', (e) => {
+    const item = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('.context-menu-item');
+    if (item && !item.hidden && !item.disabled && document.activeElement !== item) {
+      item.focus({ preventScroll: true });
+    }
+  });
+
+  group.addEventListener('click', (e) => {
+    const item = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-note-action]');
+    if (!item || item.disabled || item.hidden) return;
+    const action = item.dataset.noteAction;
+    const targetPath = contextMenuNotePath;
+    hideNoteContextMenu(false);
+    if (!targetPath) return;
+
+    if (action === 'duplicate') {
+      void duplicateNoteByPath(targetPath);
+    } else if (action === 'delete') {
+      openDeleteDialog(targetPath);
+    } else if (action === 'reveal') {
+      void revealNoteInFileExplorer(targetPath);
+    }
+  });
+
+  popover.addEventListener('toggle', (event) => {
+    const toggleEvent = event as ToggleEvent;
+    if (toggleEvent.newState === 'open') {
+      if (!usesNativeContextAnchorPositioning()) {
+        positionFallbackContextMenu(
+          popover,
+          contextMenuAnchorPoint.x,
+          contextMenuAnchorPoint.y,
+        );
+      }
+      const items = getVisibleEnabledMenuItems(group);
+      items[0]?.focus({ preventScroll: true });
+    } else {
+      // Ignore stale closed toggle events if the menu was immediately reopened on another card
+      if (popover.matches(':popover-open')) return;
+      const cardToFocus = contextMenuRestoreFocus ? contextMenuCardEl : null;
+      contextMenuCardEl?.classList.remove('context-target');
+      contextMenuCardEl = null;
+      contextMenuNotePath = null;
+      contextMenuOpenScrollTop = null;
+      contextMenuRestoreFocus = true;
+      if (cardToFocus && cardToFocus.isConnected) {
+        cardToFocus.focus({ preventScroll: true });
+      }
+    }
+  });
 }
 
 function openConflictDialog(): void {
@@ -2463,6 +2860,8 @@ function wireDialogs(): void {
     dirtyNotePaths.clear();
     if (state.mode === 'local') {
       closeLocalSession();
+      await clearRememberedLocalFolder();
+      state.pendingLocalFolderName = null;
     } else if (state.mode === 'gdrive') {
       clearGoogleToken();
       clearDriveRuntimeCaches();
@@ -2507,10 +2906,14 @@ function wireDialogs(): void {
   deleteDialog.addEventListener('close', () => {
     const val = deleteDialog.returnValue;
     deleteDialog.returnValue = '';
-    if (val === 'delete') {
-      void deleteSelectedNote();
+    const targetPath = pendingDeleteNotePath ?? state.selectedNotePath;
+    pendingDeleteNotePath = null;
+    if (val === 'delete' && targetPath) {
+      void deleteNoteByPath(targetPath);
     }
   });
+
+  wireNoteContextMenu();
 
   // Conflict dialog
   const conflictDialog = document.getElementById('conflict-dialog') as HTMLDialogElement;
@@ -2675,6 +3078,13 @@ function renderAuthScreen(): void {
         <div class="auth-divider">or</div>
 
         <div style="display: flex; flex-direction: column; gap: 8px;">
+          ${
+            !desktopApp && state.pendingLocalFolderName
+              ? `<button type="button" id="reopen-local-folder-btn" class="btn-primary" style="width: 100%;">
+            Reopen “${escapeHtml(state.pendingLocalFolderName)}”
+          </button>`
+              : ''
+          }
           <button type="button" id="open-local-folder-btn" class="btn-secondary" style="width: 100%;">
             Open Local Folder
           </button>
@@ -2811,6 +3221,11 @@ function renderAuthScreen(): void {
       }
       renderAuthScreen();
     }
+  });
+
+  const reopenLocalBtn = document.getElementById('reopen-local-folder-btn') as HTMLButtonElement | null;
+  reopenLocalBtn?.addEventListener('click', () => {
+    void reopenWebLocalFolder();
   });
 
   const localBtn = document.getElementById('open-local-folder-btn') as HTMLButtonElement;
@@ -3634,6 +4049,18 @@ function renderStandardNoteListPane(pane: HTMLElement, preFiltered?: Note[]): vo
 
   const listEl = document.getElementById('note-list');
   if (listEl) {
+    listEl.addEventListener(
+      'scroll',
+      () => {
+        if (
+          contextMenuOpenScrollTop !== null &&
+          Math.abs(listEl.scrollTop - contextMenuOpenScrollTop) > 12
+        ) {
+          hideNoteContextMenu(false);
+        }
+      },
+      { passive: true },
+    );
     virtualNoteList = new VirtualNoteList(listEl, {
       onSelectNote: (pathLower) => {
         void navigateToNote(pathLower);
@@ -3646,6 +4073,9 @@ function renderStandardNoteListPane(pane: HTMLElement, preFiltered?: Note[]): vo
         }
         saveStringSet(EXPANDED_THREADS_KEY, state.expandedThreads);
         renderNoteListOnly();
+      },
+      onContextMenuNote: (pathLower, point, cardEl) => {
+        openNoteContextMenu(pathLower, point, cardEl);
       },
     });
     virtualNoteList.setData(filtered, getVirtualListState());
@@ -4827,7 +5257,9 @@ function wireEditorPane(activeNote: Note | null): void {
     renderSidebarOnly();
     renderNoteListOnly();
   });
-  document.getElementById('delete-note-btn')?.addEventListener('click', openDeleteDialog);
+  document.getElementById('delete-note-btn')?.addEventListener('click', () => {
+    openDeleteDialog();
+  });
 
   const getActivePathDisplay = () => getSelectedNote()?.pathDisplay ?? activeNote.pathDisplay;
   const resolveImg =
@@ -5839,6 +6271,8 @@ async function hydrateDriveFromCache(): Promise<void> {
 
 async function enterDropboxSession(): Promise<void> {
   state.mode = 'dropbox';
+  state.pendingLocalFolderName = null;
+  void clearRememberedLocalFolder();
   // Hydrate from IndexedDB cache immediately; only recompute derived fields if missing
   const cached = await loadCachedNotes();
   state.notes = normalizeCachedNotes(cached);
@@ -5859,6 +6293,8 @@ async function enterDropboxSession(): Promise<void> {
 
 async function enterGoogleDriveSession(): Promise<void> {
   state.mode = 'gdrive';
+  state.pendingLocalFolderName = null;
+  void clearRememberedLocalFolder();
   // Hydrate cached Google Drive notes from IndexedDB immediately, then refresh from Drive
   await hydrateDriveFromCache();
   renderApp();
@@ -5892,8 +6328,21 @@ async function init(): Promise<void> {
   } else if (googleToken && (Date.now() < googleToken.expiresAt || Boolean(googleToken.refreshToken))) {
     await enterGoogleDriveSession();
   } else {
-    state.mode = 'auth';
-    renderApp();
+    let restoredLocal = false;
+    try {
+      const restored = await restoreRememberedLocalFolder();
+      if (restored) {
+        enterLocalSession(restored.session, restored.notes);
+        restoredLocal = true;
+      }
+    } catch {
+      // Fall back to the sign-in screen if the remembered folder cannot be read
+    }
+    if (!restoredLocal) {
+      state.pendingLocalFolderName = await getRememberedWebLocalFolderName();
+      state.mode = 'auth';
+      renderApp();
+    }
   }
 }
 
