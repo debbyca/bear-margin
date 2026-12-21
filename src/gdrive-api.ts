@@ -233,7 +233,12 @@ export async function syncDriveFolder(
     noteParentFolderMap.set(item.pathDisplay.toLowerCase(), item.parentId);
     const cached = existingById.get(item.meta.id);
     const rev = item.meta.md5Checksum || item.meta.modifiedTime || '';
-    if (cached && cached.rev === rev && cached.pathDisplay === item.pathDisplay) {
+    if (
+      cached &&
+      cached.rev === rev &&
+      cached.pathDisplay === item.pathDisplay &&
+      cached.name === item.meta.name
+    ) {
       notes.push(cached);
     } else {
       toDownload.push(item);

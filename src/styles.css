@@ -500,7 +500,10 @@ body {
 .workspace[data-hide-sidebar="true"][data-hide-list="true"] #note-inside-container,
 .workspace[data-hide-sidebar="true"][data-hide-list="true"] #backlinks-container,
 .workspace[data-hide-sidebar="true"][data-hide-list="true"] .nav-history-group,
-.workspace[data-hide-sidebar="true"][data-hide-list="true"] .editor-refresh-btn {
+.workspace[data-hide-sidebar="true"][data-hide-list="true"] .editor-refresh-btn,
+.workspace[data-hide-sidebar="true"][data-hide-list="true"] #pin-note-btn,
+.workspace[data-hide-sidebar="true"][data-hide-list="true"] #star-note-btn,
+.workspace[data-hide-sidebar="true"][data-hide-list="true"] #delete-note-btn {
   display: none;
 }
 
@@ -2360,6 +2363,55 @@ dialog::backdrop {
 .settings-section {
   display: flex;
   flex-direction: column;
+}
+
+.feature-toggles-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+
+.feature-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  font-size: 13px;
+  color: var(--text-primary);
+  cursor: pointer;
+  transition: background 120ms ease;
+}
+
+.feature-toggle-row + .feature-toggle-row {
+  border-top: 1px solid var(--border);
+}
+
+.feature-toggle-row:hover {
+  background: var(--bg-hover);
+}
+
+.feature-toggle-label {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.feature-toggle-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.feature-toggle-row input[type="checkbox"] {
+  margin: 0;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
 }
 
 .account-box {

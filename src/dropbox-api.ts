@@ -248,32 +248,93 @@ export async function syncFolder(
     folderMap.clear();
   }
 
-  const toDownload: ListFolderEntry[] = [];
-  const deletedPaths: string[] = [];
+  const pendingDownloads = new Map<string, ListFolderEntry>();
+  const changedByPath = new Map<string, Note>();
+  const deletedSet = new Set<string>();
 
   for (const entry of entries) {
     if (entry['.tag'] === 'deleted') {
-      if (noteMap.delete(entry.path_lower)) {
-        deletedPaths.push(entry.path_lower);
+      const deletedFromNotes = noteMap.delete(entry.path_lower);
+      const deletedFromPending = pendingDownloads.delete(entry.path_lower);
+      if (deletedFromNotes || deletedFromPending) {
+        changedByPath.delete(entry.path_lower);
+        if (deletedFromNotes) {
+          deletedSet.add(entry.path_lower);
+        }
+        continue;
       }
-      folderMap.delete(entry.path_lower);
+
+      // Deleted entry was not a direct tracked note file — it may be a deleted/moved folder.
+      const deletedPrefix = `${entry.path_lower}/`;
+      for (const key of Array.from(noteMap.keys())) {
+        if (key.startsWith(deletedPrefix)) {
+          noteMap.delete(key);
+          changedByPath.delete(key);
+          deletedSet.add(key);
+        }
+      }
+      for (const key of Array.from(pendingDownloads.keys())) {
+        if (key.startsWith(deletedPrefix)) {
+          pendingDownloads.delete(key);
+        }
+      }
+      for (const key of Array.from(folderMap.keys())) {
+        if (key === entry.path_lower || key.startsWith(deletedPrefix)) {
+          folderMap.delete(key);
+        }
+      }
       continue;
     }
     if (entry['.tag'] === 'folder') {
       folderMap.set(entry.path_lower, entry.path_display ?? entry.path_lower);
+      if (noteMap.delete(entry.path_lower)) {
+        changedByPath.delete(entry.path_lower);
+        deletedSet.add(entry.path_lower);
+      }
+      pendingDownloads.delete(entry.path_lower);
       continue;
     }
-    if (entry['.tag'] !== 'file' || !isSupportedNoteFile(entry.name)) {
+    if (entry['.tag'] !== 'file') {
       continue;
     }
+    folderMap.delete(entry.path_lower);
+    if (!isSupportedNoteFile(entry.name)) {
+      if (noteMap.delete(entry.path_lower)) {
+        changedByPath.delete(entry.path_lower);
+        deletedSet.add(entry.path_lower);
+      }
+      pendingDownloads.delete(entry.path_lower);
+      continue;
+    }
+    deletedSet.delete(entry.path_lower);
     const cached = noteMap.get(entry.path_lower);
+    const pathDisplay = entry.path_display ?? entry.path_lower;
     if (!cached || cached.rev !== entry.rev) {
-      toDownload.push(entry);
+      pendingDownloads.set(entry.path_lower, entry);
+    } else if (
+      cached.name !== entry.name ||
+      cached.pathDisplay !== pathDisplay ||
+      (entry.id && cached.id !== entry.id)
+    ) {
+      const updated = buildNote(
+        {
+          id: entry.id ?? cached.id,
+          pathLower: entry.path_lower,
+          pathDisplay,
+          name: entry.name,
+          rev: entry.rev ?? cached.rev,
+          serverModified: entry.server_modified ?? cached.serverModified,
+        },
+        cached.content,
+      );
+      noteMap.set(updated.pathLower, updated);
+      changedByPath.set(updated.pathLower, updated);
+      pendingDownloads.delete(entry.path_lower);
     }
   }
 
+  const toDownload = Array.from(pendingDownloads.values());
   let completed = 0;
-  const changedNotes: Note[] = [];
   if (toDownload.length > 0) {
     onProgress?.(0, toDownload.length);
     await runWithConcurrency(toDownload, 6, async (entry) => {
@@ -290,7 +351,7 @@ export async function syncFolder(
         content,
       );
       noteMap.set(note.pathLower, note);
-      changedNotes.push(note);
+      changedByPath.set(note.pathLower, note);
       completed++;
       onProgress?.(completed, toDownload.length);
     });
@@ -302,8 +363,8 @@ export async function syncFolder(
     cursor: cursor ?? '',
     downloadedCount: toDownload.length,
     fullResync,
-    changedNotes,
-    deletedPaths,
+    changedNotes: Array.from(changedByPath.values()),
+    deletedPaths: Array.from(deletedSet),
   };
 }
 
