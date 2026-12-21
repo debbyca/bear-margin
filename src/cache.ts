@@ -325,3 +325,49 @@ export async function clearDriveCache(): Promise<void> {
     // Ignore storage errors
   }
 }
+
+// ---------- Remembered Local Directory Handle (Web File System Access API) ----------
+
+const LOCAL_DIR_HANDLE_KEY = 'local:dirHandle';
+
+export async function saveRememberedLocalDirHandle(handle: unknown): Promise<void> {
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(META_STORE, 'readwrite');
+      tx.objectStore(META_STORE).put(handle, LOCAL_DIR_HANDLE_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Ignore storage quota / private mode failures
+  }
+}
+
+export async function loadRememberedLocalDirHandle<T>(): Promise<T | null> {
+  try {
+    const db = await openDb();
+    return await new Promise<T | null>((resolve, reject) => {
+      const tx = db.transaction(META_STORE, 'readonly');
+      const req = tx.objectStore(META_STORE).get(LOCAL_DIR_HANDLE_KEY);
+      req.onsuccess = () => resolve((req.result as T | undefined) ?? null);
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function clearRememberedLocalDirHandle(): Promise<void> {
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(META_STORE, 'readwrite');
+      tx.objectStore(META_STORE).delete(LOCAL_DIR_HANDLE_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Ignore storage errors
+  }
+}

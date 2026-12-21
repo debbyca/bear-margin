@@ -11,6 +11,11 @@ export interface FlatNoteRow {
 export interface VirtualNoteListCallbacks {
   onSelectNote: (pathLower: string) => void;
   onToggleThread: (pathLower: string) => void;
+  onContextMenuNote?: (
+    pathLower: string,
+    point: { clientX: number; clientY: number },
+    cardEl: HTMLElement,
+  ) => void;
 }
 
 export interface VirtualNoteListState {
@@ -204,6 +209,14 @@ export class VirtualNoteList {
   private renderedEnd = -1;
   private rafId: number | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private secondaryPointerDown = false;
+  private pendingContextMenu: {
+    path: string;
+    clientX: number;
+    clientY: number;
+    card: HTMLElement;
+  } | null = null;
+  private pendingOpenTimer: number | null = null;
 
   constructor(container: HTMLElement, callbacks: VirtualNoteListCallbacks) {
     this.container = container;
@@ -219,6 +232,12 @@ export class VirtualNoteList {
     this.container.addEventListener('scroll', this.handleScroll, { passive: true });
     this.container.addEventListener('click', this.handleClick);
     this.container.addEventListener('keydown', this.handleKeyDown);
+    this.container.addEventListener('pointerdown', this.handlePointerDown);
+    this.container.addEventListener('contextmenu', this.handleContextMenu);
+    window.addEventListener('pointerup', this.handleWindowPointerUp, true);
+    window.addEventListener('mouseup', this.handleWindowPointerUp, true);
+    window.addEventListener('pointercancel', this.handleWindowPointerCancel, true);
+    window.addEventListener('blur', this.handleWindowPointerCancel);
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
@@ -233,9 +252,21 @@ export class VirtualNoteList {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+    if (this.pendingOpenTimer !== null) {
+      window.clearTimeout(this.pendingOpenTimer);
+      this.pendingOpenTimer = null;
+    }
+    this.secondaryPointerDown = false;
+    this.pendingContextMenu = null;
     this.container.removeEventListener('scroll', this.handleScroll);
     this.container.removeEventListener('click', this.handleClick);
     this.container.removeEventListener('keydown', this.handleKeyDown);
+    this.container.removeEventListener('pointerdown', this.handlePointerDown);
+    this.container.removeEventListener('contextmenu', this.handleContextMenu);
+    window.removeEventListener('pointerup', this.handleWindowPointerUp, true);
+    window.removeEventListener('mouseup', this.handleWindowPointerUp, true);
+    window.removeEventListener('pointercancel', this.handleWindowPointerCancel, true);
+    window.removeEventListener('blur', this.handleWindowPointerCancel);
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
   }
@@ -452,6 +483,7 @@ export class VirtualNoteList {
   }
 
   private handleClick = (e: MouseEvent): void => {
+    if (e.button !== 0 || e.ctrlKey) return;
     const target = e.target as HTMLElement | null;
     if (!target) return;
 
@@ -467,6 +499,62 @@ export class VirtualNoteList {
     if (card && this.container.contains(card)) {
       const path = card.dataset.notePath;
       if (path) this.callbacks.onSelectNote(path);
+    }
+  };
+
+  private scheduleContextMenuOpen(
+    path: string,
+    clientX: number,
+    clientY: number,
+    card: HTMLElement,
+  ): void {
+    if (this.pendingOpenTimer !== null) {
+      window.clearTimeout(this.pendingOpenTimer);
+    }
+    // Defer to the next macrotask so any in-progress pointerup light-dismiss cycle finishes first
+    this.pendingOpenTimer = window.setTimeout(() => {
+      this.pendingOpenTimer = null;
+      if (!card.isConnected) return;
+      this.callbacks.onContextMenuNote?.(path, { clientX, clientY }, card);
+    }, 0);
+  }
+
+  private handlePointerDown = (e: PointerEvent): void => {
+    if (e.button === 2 || e.ctrlKey) {
+      this.secondaryPointerDown = true;
+    }
+  };
+
+  private handleWindowPointerUp = (): void => {
+    if (!this.secondaryPointerDown) return;
+    this.secondaryPointerDown = false;
+    const pending = this.pendingContextMenu;
+    this.pendingContextMenu = null;
+    if (pending) {
+      this.scheduleContextMenuOpen(pending.path, pending.clientX, pending.clientY, pending.card);
+    }
+  };
+
+  private handleWindowPointerCancel = (): void => {
+    this.secondaryPointerDown = false;
+    this.pendingContextMenu = null;
+  };
+
+  private handleContextMenu = (e: MouseEvent): void => {
+    if (!this.callbacks.onContextMenuNote) return;
+    const target = e.target as HTMLElement | null;
+    const card = target?.closest<HTMLElement>('[data-note-path]');
+    if (card && this.container.contains(card)) {
+      e.preventDefault();
+      const path = card.dataset.notePath;
+      if (!path) return;
+      if (this.secondaryPointerDown) {
+        // On macOS, `contextmenu` fires on mouse-down before `pointerup`.
+        // Wait for pointer release so `popover="auto"` light-dismiss doesn't immediately close it.
+        this.pendingContextMenu = { path, clientX: e.clientX, clientY: e.clientY, card };
+      } else {
+        this.scheduleContextMenuOpen(path, e.clientX, e.clientY, card);
+      }
     }
   };
 

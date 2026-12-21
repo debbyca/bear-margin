@@ -1,4 +1,4 @@
-import { isTauri } from '@tauri-apps/api/core';
+import { invoke, isTauri } from '@tauri-apps/api/core';
 import { open as tauriOpenDialog } from '@tauri-apps/plugin-dialog';
 import {
   mkdir as tauriMkdir,
@@ -9,6 +9,11 @@ import {
   stat as tauriStat,
   writeTextFile as tauriWriteTextFile,
 } from '@tauri-apps/plugin-fs';
+import {
+  clearRememberedLocalDirHandle,
+  loadRememberedLocalDirHandle,
+  saveRememberedLocalDirHandle,
+} from './cache';
 import { extractNoteSnippet, extractNoteTitle, extractTags, isSupportedNoteFile } from './tags';
 import type { Note } from './types';
 
@@ -98,6 +103,22 @@ export function supportsDirectoryPicker(): boolean {
 
 export function getLocalSession(): LocalFolderSession | null {
   return activeSession;
+}
+
+export function getLocalNoteAbsolutePath(pathLower: string): string | null {
+  if (!activeSession?.tauriRootPath) return null;
+  return activeSession.tauriFilePaths.get(pathLower) ?? null;
+}
+
+export async function revealLocalNoteInExplorer(pathLower: string): Promise<void> {
+  if (!isTauri()) {
+    throw new Error('Show in File Explorer is only available in the desktop app.');
+  }
+  const absPath = getLocalNoteAbsolutePath(pathLower);
+  if (!absPath) {
+    throw new Error('Could not find this file in the current local folder.');
+  }
+  await invoke('reveal_in_file_explorer', { path: absPath });
 }
 
 export function closeLocalSession(): void {
@@ -345,6 +366,142 @@ async function ensureTauriSubdir(
   return { absDirPath, dirPathDisplay: currentPath };
 }
 
+async function openTauriLocalFolder(dirPath: string): Promise<{
+  session: LocalFolderSession;
+  notes: Note[];
+}> {
+  const folderName = extractFolderBaseName(dirPath);
+  const tauriFilePaths = new Map<string, string>();
+  const notes: Note[] = [];
+  const folders: string[] = [];
+  await scanTauriDirectory(dirPath, `/${folderName}`, notes, tauriFilePaths, folders);
+
+  closeLocalSession();
+  activeSession = {
+    folderName,
+    writable: true,
+    rootHandle: null,
+    fileHandles: new Map(),
+    tauriRootPath: dirPath,
+    tauriFilePaths,
+    cachedNotes: new Map(notes.map((n) => [n.pathLower, n])),
+    folders,
+    fallbackFiles: new Map(),
+    blobUrls: new Map(),
+  };
+
+  return { session: activeSession, notes };
+}
+
+async function openWebDirectoryHandle(
+  rootHandle: FSDirectoryHandle,
+  requestPermissionIfNeeded: boolean,
+): Promise<{
+  session: LocalFolderSession;
+  notes: Note[];
+} | null> {
+  let writable = true;
+  if (rootHandle.queryPermission) {
+    let rwPerm = await rootHandle.queryPermission({ mode: 'readwrite' });
+    if (rwPerm !== 'granted' && requestPermissionIfNeeded && rootHandle.requestPermission) {
+      rwPerm = await rootHandle.requestPermission({ mode: 'readwrite' });
+    }
+    if (rwPerm === 'granted') {
+      writable = true;
+    } else {
+      let readPerm = await rootHandle.queryPermission({ mode: 'read' });
+      if (readPerm !== 'granted' && requestPermissionIfNeeded && rootHandle.requestPermission) {
+        readPerm = await rootHandle.requestPermission({ mode: 'read' });
+      }
+      if (readPerm !== 'granted') {
+        return null;
+      }
+      writable = false;
+    }
+  }
+
+  const fileHandles = new Map<string, { fileHandle: FSFileHandle; parentDir: FSDirectoryHandle }>();
+  const notes: Note[] = [];
+  const folders: string[] = [];
+  await scanDirectoryHandle(rootHandle, `/${rootHandle.name}`, notes, fileHandles, folders);
+
+  closeLocalSession();
+  activeSession = {
+    folderName: rootHandle.name,
+    writable,
+    rootHandle,
+    fileHandles,
+    tauriRootPath: null,
+    tauriFilePaths: new Map(),
+    cachedNotes: new Map(notes.map((n) => [n.pathLower, n])),
+    folders,
+    fallbackFiles: new Map(),
+    blobUrls: new Map(),
+  };
+
+  return { session: activeSession, notes };
+}
+
+export async function clearRememberedLocalFolder(): Promise<void> {
+  if (isTauri()) {
+    try {
+      await invoke('clear_remembered_local_folder');
+    } catch {
+      // Ignore persistence errors
+    }
+  }
+  await clearRememberedLocalDirHandle();
+}
+
+/**
+ * Restore the last opened local folder on app startup (automatic on Tauri desktop,
+ * and automatic on web browsers that persist directory permissions).
+ */
+export async function restoreRememberedLocalFolder(): Promise<{
+  session: LocalFolderSession;
+  notes: Note[];
+} | null> {
+  if (isTauri()) {
+    const savedPath = await invoke<string | null>('restore_remembered_local_folder');
+    if (!savedPath) return null;
+    return await openTauriLocalFolder(savedPath);
+  }
+
+  if (typeof window.showDirectoryPicker !== 'function') {
+    return null;
+  }
+
+  const handle = await loadRememberedLocalDirHandle<FSDirectoryHandle>();
+  if (!handle) return null;
+  return await openWebDirectoryHandle(handle, false);
+}
+
+/**
+ * Return the remembered browser directory name when permission needs a user click to reopen.
+ */
+export async function getRememberedWebLocalFolderName(): Promise<string | null> {
+  if (isTauri() || typeof window.showDirectoryPicker !== 'function') {
+    return null;
+  }
+  const handle = await loadRememberedLocalDirHandle<FSDirectoryHandle>();
+  return handle?.name ?? null;
+}
+
+/**
+ * Re-request permission for a remembered browser directory inside a user click gesture.
+ */
+export async function reopenRememberedWebLocalFolder(): Promise<{
+  session: LocalFolderSession;
+  notes: Note[];
+} | null> {
+  if (isTauri() || typeof window.showDirectoryPicker !== 'function') {
+    return null;
+  }
+  const handle = await loadRememberedLocalDirHandle<FSDirectoryHandle>();
+  if (!handle) return null;
+  return await openWebDirectoryHandle(handle, true);
+}
+
 /**
  * Open a local folder using native Tauri dialog/fs when running in Tauri,
  * or the browser File System Access API (Chrome/Edge/Arc/Brave).
@@ -363,27 +520,13 @@ export async function openLocalFolderPicker(): Promise<{
       throw new DOMException('Folder selection cancelled.', 'AbortError');
     }
 
-    const folderName = extractFolderBaseName(selected);
-    closeLocalSession();
-    const tauriFilePaths = new Map<string, string>();
-    const notes: Note[] = [];
-    const folders: string[] = [];
-    await scanTauriDirectory(selected, `/${folderName}`, notes, tauriFilePaths, folders);
-
-    activeSession = {
-      folderName,
-      writable: true,
-      rootHandle: null,
-      fileHandles: new Map(),
-      tauriRootPath: selected,
-      tauriFilePaths,
-      cachedNotes: new Map(notes.map((n) => [n.pathLower, n])),
-      folders,
-      fallbackFiles: new Map(),
-      blobUrls: new Map(),
-    };
-
-    return { session: activeSession, notes };
+    const result = await openTauriLocalFolder(selected);
+    try {
+      await invoke('remember_local_folder', { path: selected });
+    } catch {
+      // Non-fatal if persisting fails
+    }
+    return result;
   }
 
   if (!window.showDirectoryPicker) {
@@ -395,35 +538,12 @@ export async function openLocalFolderPicker(): Promise<{
     mode: 'readwrite',
   });
 
-  let writable = true;
-  if (rootHandle.queryPermission) {
-    const perm = await rootHandle.queryPermission({ mode: 'readwrite' });
-    if (perm !== 'granted' && rootHandle.requestPermission) {
-      const req = await rootHandle.requestPermission({ mode: 'readwrite' });
-      writable = req === 'granted';
-    }
+  const result = await openWebDirectoryHandle(rootHandle, true);
+  if (!result) {
+    throw new Error('Permission to access the selected folder was not granted.');
   }
-
-  closeLocalSession();
-  const fileHandles = new Map<string, { fileHandle: FSFileHandle; parentDir: FSDirectoryHandle }>();
-  const notes: Note[] = [];
-  const folders: string[] = [];
-  await scanDirectoryHandle(rootHandle, `/${rootHandle.name}`, notes, fileHandles, folders);
-
-  activeSession = {
-    folderName: rootHandle.name,
-    writable,
-    rootHandle,
-    fileHandles,
-    tauriRootPath: null,
-    tauriFilePaths: new Map(),
-    cachedNotes: new Map(notes.map((n) => [n.pathLower, n])),
-    folders,
-    fallbackFiles: new Map(),
-    blobUrls: new Map(),
-  };
-
-  return { session: activeSession, notes };
+  await saveRememberedLocalDirHandle(rootHandle);
+  return result;
 }
 
 /**

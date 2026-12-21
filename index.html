@@ -190,6 +190,37 @@
       </div>
     </dialog>
 
+    <!-- Note List Context Menu -->
+    <span id="note-context-menu-anchor" class="context-menu-anchor" aria-hidden="true"></span>
+    <div id="note-context-menu" class="context-menu-popover" popover="auto">
+      <div class="context-menu-group" focusgroup="menu nomemory" aria-label="Note actions">
+        <button type="button" class="context-menu-item" data-note-action="duplicate">
+          <svg class="context-menu-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+          </svg>
+          <span>Duplicate</span>
+        </button>
+        <button type="button" class="context-menu-item" data-note-action="reveal">
+          <svg class="context-menu-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+          </svg>
+          <span>Show in File Explorer</span>
+        </button>
+        <hr class="context-menu-separator" aria-hidden="true" />
+        <button type="button" class="context-menu-item context-menu-item-danger" data-note-action="delete">
+          <svg class="context-menu-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="3 6 5 6 21 6"></polyline>
+            <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+            <path d="M10 11v6"></path>
+            <path d="M14 11v6"></path>
+            <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>
+          </svg>
+          <span>Delete</span>
+        </button>
+      </div>
+    </div>
+
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
