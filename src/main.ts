@@ -1,5 +1,6 @@
 import { isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { marked } from 'marked';
 import './styles.css';
 import { LocalAiPanelController } from './ai-panel';
@@ -452,11 +453,22 @@ const appRoot = document.getElementById('app')!;
 // ---------- Theme & Font Size Management ----------
 function setAppTheme(themeId: ThemeId): void {
   applyTheme(themeId);
+  setNativeWindowTheme(themeId);
   bearEditor?.refreshTheme();
   const active = getSelectedNote();
   if (active && state.editorMode === 'preview') {
     void updatePreview(active.content);
   }
+}
+
+function setNativeWindowTheme(themeId: ThemeId): void {
+  if (!isTauri() || !isWindowsPlatform()) return;
+
+  const theme = THEMES.find((definition) => definition.id === themeId) ?? THEMES[0];
+  const nativeTheme = theme.scheme === 'system' ? null : theme.scheme;
+  void getCurrentWindow().setTheme(nativeTheme).catch((error: unknown) => {
+    console.error('Failed to update Windows title bar theme:', error);
+  });
 }
 
 window.addEventListener('storage', (e) => {
@@ -4226,6 +4238,12 @@ function isApplePlatform(): boolean {
   return /mac|iphone|ipad|ipod/i.test(platform);
 }
 
+function isWindowsPlatform(): boolean {
+  const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+  const platform = nav.userAgentData?.platform || navigator.platform || navigator.userAgent || '';
+  return /windows|win32|win64/i.test(platform);
+}
+
 function getNewNoteShortcutLabel(): string {
   return isApplePlatform() ? '⌘N' : 'Ctrl+N';
 }
@@ -5513,6 +5531,7 @@ async function enterGoogleDriveSession(): Promise<void> {
 // ---------- Bootstrap ----------
 async function init(): Promise<void> {
   applyFont(getStoredFont());
+  setNativeWindowTheme(getStoredTheme());
   setupDialogClosedByFallback();
   wireDialogs();
 
