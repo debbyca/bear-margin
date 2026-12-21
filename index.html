@@ -69,6 +69,41 @@
           <p class="field-hint">Tip: You can also press <code>Cmd/Ctrl +</code> / <code>-</code> / <code>0</code> while editing.</p>
         </section>
 
+        <section class="settings-section">
+          <span class="field-label">Features</span>
+          <p class="field-hint" style="margin-top: 0; margin-bottom: 8px;">Show or hide optional workspace views in the sidebar.</p>
+          <div class="feature-toggles-list" role="group" aria-label="Workspace features">
+            <label class="feature-toggle-row">
+              <span class="feature-toggle-label">
+                <span>Projects</span>
+                <span class="feature-toggle-hint">Projects view and note project progress banner</span>
+              </span>
+              <input type="checkbox" data-feature-toggle="projects" checked />
+            </label>
+            <label class="feature-toggle-row">
+              <span class="feature-toggle-label">
+                <span>Tasks</span>
+                <span class="feature-toggle-hint">Tasks list across all notes</span>
+              </span>
+              <input type="checkbox" data-feature-toggle="tasks" checked />
+            </label>
+            <label class="feature-toggle-row">
+              <span class="feature-toggle-label">
+                <span>Calendar</span>
+                <span class="feature-toggle-hint">Calendar view and sidebar mini calendar</span>
+              </span>
+              <input type="checkbox" data-feature-toggle="calendar" checked />
+            </label>
+            <label class="feature-toggle-row">
+              <span class="feature-toggle-label">
+                <span>Flashcards</span>
+                <span class="feature-toggle-hint">Flashcard decks and study mode</span>
+              </span>
+              <input type="checkbox" data-feature-toggle="flashcards" checked />
+            </label>
+          </div>
+        </section>
+
         <section class="settings-section" id="settings-local-ai-section" hidden>
           <div class="field-label-row">
             <span class="field-label" style="margin-bottom: 0;">Local AI CLIs (Desktop)</span>

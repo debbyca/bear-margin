@@ -114,13 +114,14 @@ function buildLocalNote(
   name: string,
   lastModifiedMs: number,
   content: string,
+  stableId?: string,
 ): Note {
   const pathLower = pathDisplay.toLowerCase();
   const title = extractNoteTitle(content, name);
   const snippet = extractNoteSnippet(content, title, name);
   const tags = extractTags(content, name);
   return {
-    id: `local:${pathLower}`,
+    id: stableId ?? `local:${pathLower}`,
     pathLower,
     pathDisplay,
     name,
@@ -131,6 +132,17 @@ function buildLocalNote(
     snippet,
     tags,
   };
+}
+
+function getTauriStableId(info: {
+  dev: number | null;
+  ino: number | null;
+  nlink: number | null;
+}): string | undefined {
+  if (info.dev !== null && info.ino !== null && (info.nlink === null || info.nlink <= 1)) {
+    return `local-ino:${info.dev}:${info.ino}`;
+  }
+  return undefined;
 }
 
 interface DiscoveredLocalFile {
@@ -184,7 +196,12 @@ async function scanDirectoryHandle(
     fileHandles.set(pathLower, { fileHandle: item.fh, parentDir: item.parentDir });
 
     const prev = previousNotes?.get(pathLower);
-    if (prev && prev.rev === String(file.lastModified)) {
+    if (
+      prev &&
+      prev.rev === String(file.lastModified) &&
+      prev.pathDisplay === item.pathDisplay &&
+      prev.name === item.name
+    ) {
       notes.push(prev);
       return;
     }
@@ -275,13 +292,20 @@ async function scanTauriDirectory(
     tauriFilePaths.set(pathLower, item.absPath);
 
     const prev = previousNotes?.get(pathLower);
-    if (prev && prev.rev === String(lastModifiedMs)) {
+    const stableId = getTauriStableId(info);
+    if (
+      prev &&
+      prev.rev === String(lastModifiedMs) &&
+      prev.pathDisplay === item.pathDisplay &&
+      prev.name === item.name &&
+      (!stableId || prev.id === stableId)
+    ) {
       notes.push(prev);
       return;
     }
 
     const content = await tauriReadTextFile(item.absPath);
-    const note = buildLocalNote(item.pathDisplay, item.name, lastModifiedMs, content);
+    const note = buildLocalNote(item.pathDisplay, item.name, lastModifiedMs, content, stableId);
     notes.push(note);
   });
 }
@@ -505,7 +529,13 @@ export async function saveLocalNote(note: Note): Promise<Note> {
     await tauriWriteTextFile(absPath, note.content);
     const info = await tauriStat(absPath);
     const lastModifiedMs = info.mtime ? info.mtime.getTime() : Date.now();
-    const updated = buildLocalNote(note.pathDisplay, note.name, lastModifiedMs, note.content);
+    const updated = buildLocalNote(
+      note.pathDisplay,
+      note.name,
+      lastModifiedMs,
+      note.content,
+      getTauriStableId(info),
+    );
     activeSession.cachedNotes.set(updated.pathLower, updated);
     return updated;
   }
@@ -599,7 +629,13 @@ export async function createLocalNote(
     const info = await tauriStat(absPath);
     const lastModifiedMs = info.mtime ? info.mtime.getTime() : Date.now();
     const pathDisplay = `${dirPathDisplay}/${safeFilename}`;
-    const note = buildLocalNote(pathDisplay, safeFilename, lastModifiedMs, initialContent);
+    const note = buildLocalNote(
+      pathDisplay,
+      safeFilename,
+      lastModifiedMs,
+      initialContent,
+      getTauriStableId(info),
+    );
     activeSession.tauriFilePaths.set(note.pathLower, absPath);
     activeSession.cachedNotes.set(note.pathLower, note);
     return note;

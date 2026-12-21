@@ -1,4 +1,4 @@
-import { isTauri } from '@tauri-apps/api/core';
+import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { marked } from 'marked';
@@ -163,6 +163,15 @@ const GDRIVE_FOLDER_NAME_KEY = 'dropbox_bear_gdrive_folder_name';
 const FC_REVIEWED_KEY = 'dropbox_bear_fc_reviewed';
 const TAGS_SECTION_COLLAPSED_KEY = 'dropbox_bear_tags_collapsed';
 const MINI_CAL_COLLAPSED_KEY = 'dropbox_bear_minical_collapsed';
+const HIDDEN_FEATURES_KEY = 'dropbox_bear_hidden_features';
+
+type OptionalFeatureId = 'projects' | 'tasks' | 'calendar' | 'flashcards';
+const OPTIONAL_FEATURES: ReadonlySet<OptionalFeatureId> = new Set([
+  'projects',
+  'tasks',
+  'calendar',
+  'flashcards',
+]);
 
 marked.setOptions({
   gfm: true,
@@ -209,7 +218,18 @@ interface AppState {
   miniCalMonth: number;
   tagsSectionCollapsed: boolean;
   miniCalCollapsed: boolean;
+  hiddenFeatures: Set<OptionalFeatureId>;
   flashcards: FlashcardStudyState;
+}
+
+function loadHiddenFeatures(): Set<OptionalFeatureId> {
+  const result = new Set<OptionalFeatureId>();
+  for (const item of loadStringSet(HIDDEN_FEATURES_KEY)) {
+    if (OPTIONAL_FEATURES.has(item as OptionalFeatureId)) {
+      result.add(item as OptionalFeatureId);
+    }
+  }
+  return result;
 }
 
 function loadStringSet(key: string, fallback: string[] = []): Set<string> {
@@ -315,6 +335,7 @@ const state: AppState = {
   miniCalMonth: initialYM.month,
   tagsSectionCollapsed: localStorage.getItem(TAGS_SECTION_COLLAPSED_KEY) === 'true',
   miniCalCollapsed: localStorage.getItem(MINI_CAL_COLLAPSED_KEY) === 'true',
+  hiddenFeatures: loadHiddenFeatures(),
   flashcards: {
     selectedDeckId: null,
     searchQuery: '',
@@ -653,23 +674,102 @@ async function navigateNoteHistory(delta: -1 | 1): Promise<void> {
   await navigateToNote(target.pathLower, { fromHistory: true });
 }
 
+function hasStableNoteId(note: Note): boolean {
+  return Boolean(note.id) && !note.id.startsWith('local:') && !note.id.startsWith('/');
+}
+
+function migrateNotePathRefs(oldPathLower: string, newPathLower: string): void {
+  if (oldPathLower === newPathLower) return;
+  renameNoteInHistory(oldPathLower, newPathLower);
+  if (state.pinnedNotes.delete(oldPathLower)) {
+    state.pinnedNotes.add(newPathLower);
+    saveStringSet(PINNED_NOTES_KEY, state.pinnedNotes);
+  }
+  if (state.starredNotes.delete(oldPathLower)) {
+    state.starredNotes.add(newPathLower);
+    saveStringSet(STARRED_NOTES_KEY, state.starredNotes);
+  }
+  if (state.expandedThreads.delete(oldPathLower)) {
+    state.expandedThreads.add(newPathLower);
+    saveStringSet(EXPANDED_THREADS_KEY, state.expandedThreads);
+  }
+}
+
+function updateEditorFilenameUi(note: Note): void {
+  const filenameEl = document.querySelector<HTMLElement>('.editor-filename');
+  if (filenameEl) {
+    filenameEl.textContent = note.name;
+    filenameEl.title = note.pathDisplay;
+  }
+}
+
+function refreshAiPaneAfterSync(aiContextChanged: boolean): void {
+  if (!state.showAiPane || !aiContextChanged || aiPanel.isRunning()) return;
+  const aiPaneEl = document.getElementById('ai-pane');
+  if (aiPaneEl && document.activeElement && aiPaneEl.contains(document.activeElement)) {
+    return;
+  }
+  aiPanel.renderPane();
+}
+
 function mergeSyncedNotes(incomingNotes: Note[]): {
   selectionChanged: boolean;
   selectedContentChangedRemotely: boolean;
+  aiContextChanged: boolean;
 } {
+  const prevNoteCount = state.notes.length;
   const prevSelectedPath = state.selectedNotePath;
   const prevSelectedNote = getSelectedNote();
   const prevSelectedContent = prevSelectedNote?.content ?? null;
+  const prevSelectedName = prevSelectedNote?.name ?? null;
+  const prevSelectedTitle = prevSelectedNote?.title ?? null;
+  const prevSelectedDisplay = prevSelectedNote?.pathDisplay ?? null;
 
   // Preserve any locally edited (dirty) notes so a background sync never wipes in-progress typing
   const existingByPath = new Map(state.notes.map((n) => [n.pathLower, n]));
+  const incomingByPath = new Map(incomingNotes.map((n) => [n.pathLower, n]));
+
+  // Detect notes renamed on disk / in cloud via stable provider or inode ID
+  const existingByStableId = new Map<string, Note>();
+  for (const existing of state.notes) {
+    if (hasStableNoteId(existing) && !existingByStableId.has(existing.id)) {
+      existingByStableId.set(existing.id, existing);
+    }
+  }
+  const renamedPathMap = new Map<string, string>(); // oldPathLower -> newPathLower
+  const renamedFromPathMap = new Map<string, string>(); // newPathLower -> oldPathLower
+  for (const incoming of incomingNotes) {
+    if (!hasStableNoteId(incoming)) continue;
+    const prev = existingByStableId.get(incoming.id);
+    if (prev && prev.pathLower !== incoming.pathLower && !incomingByPath.has(prev.pathLower)) {
+      renamedPathMap.set(prev.pathLower, incoming.pathLower);
+      renamedFromPathMap.set(incoming.pathLower, prev.pathLower);
+    }
+  }
+
   const seenPaths = new Set<string>();
   const merged: Note[] = [];
 
   for (const incoming of incomingNotes) {
     seenPaths.add(incoming.pathLower);
-    const local = existingByPath.get(incoming.pathLower);
-    if (local && dirtyNotePaths.has(incoming.pathLower)) {
+    const oldDirtyPath = renamedFromPathMap.get(incoming.pathLower);
+    const local =
+      existingByPath.get(incoming.pathLower) ??
+      (oldDirtyPath ? existingByPath.get(oldDirtyPath) : undefined);
+
+    if (local && dirtyNotePaths.has(local.pathLower)) {
+      if (local.pathLower !== incoming.pathLower) {
+        dirtyNotePaths.delete(local.pathLower);
+        dirtyNotePaths.add(incoming.pathLower);
+        local.pathLower = incoming.pathLower;
+      }
+      local.id = incoming.id;
+      if (local.name !== incoming.name || local.pathDisplay !== incoming.pathDisplay) {
+        local.name = incoming.name;
+        local.pathDisplay = incoming.pathDisplay;
+        local.title = extractNoteTitle(local.content, local.name);
+        local.snippet = extractNoteSnippet(local.content, local.title, local.name);
+      }
       merged.push(local);
     } else {
       merged.push(incoming);
@@ -682,11 +782,43 @@ function mergeSyncedNotes(incomingNotes: Note[]): {
     }
   }
 
+  for (const [oldPath, newPath] of renamedPathMap) {
+    migrateNotePathRefs(oldPath, newPath);
+  }
+
   state.notes = merged;
   syncNoteIndex();
 
   if (state.selectedNotePath && !noteIndex.hasPath(state.selectedNotePath)) {
-    state.selectedNotePath = null;
+    const renamedById = renamedPathMap.get(state.selectedNotePath);
+    if (renamedById && noteIndex.hasPath(renamedById)) {
+      state.selectedNotePath = renamedById;
+    } else if (prevSelectedNote) {
+      // Fallback for filesystems without inode IDs (e.g. browser File System Access API / Windows):
+      // follow a unique newly-added note with identical content.
+      const newlyAdded = merged.filter((n) => !existingByPath.has(n.pathLower));
+      const sameRevAndContent = newlyAdded.filter(
+        (n) => n.rev === prevSelectedNote.rev && n.content === prevSelectedNote.content,
+      );
+      const sameContent =
+        prevSelectedNote.content.length > 0
+          ? newlyAdded.filter((n) => n.content === prevSelectedNote.content)
+          : [];
+      const fallbackMatch =
+        sameRevAndContent.length === 1
+          ? sameRevAndContent[0]
+          : sameContent.length === 1
+            ? sameContent[0]
+            : null;
+      if (fallbackMatch) {
+        migrateNotePathRefs(state.selectedNotePath, fallbackMatch.pathLower);
+        state.selectedNotePath = fallbackMatch.pathLower;
+      } else {
+        state.selectedNotePath = null;
+      }
+    } else {
+      state.selectedNotePath = null;
+    }
   }
 
   const nextSelectedNote = getSelectedNote();
@@ -699,13 +831,21 @@ function mergeSyncedNotes(incomingNotes: Note[]): {
     prevSelectedContent !== null &&
     nextSelectedNote.content !== prevSelectedContent &&
     !dirtyNotePaths.has(nextSelectedNote.pathLower);
+  const selectedMetaChanged =
+    !selectionChanged &&
+    nextSelectedNote !== null &&
+    (nextSelectedNote.name !== prevSelectedName ||
+      nextSelectedNote.title !== prevSelectedTitle ||
+      nextSelectedNote.pathDisplay !== prevSelectedDisplay);
+  const aiContextChanged = selectedMetaChanged || state.notes.length !== prevNoteCount;
 
-  return { selectionChanged, selectedContentChangedRemotely };
+  return { selectionChanged, selectedContentChangedRemotely, aiContextChanged };
 }
 
 function refreshAfterSync(
   selectionChanged: boolean,
   selectedContentChangedRemotely: boolean,
+  aiContextChanged = false,
 ): void {
   updateSyncButtonUi();
   renderSyncBanner();
@@ -719,13 +859,35 @@ function refreshAfterSync(
   renderSidebarOnly();
   renderNoteListOnly();
 
-  const active = getSelectedNote();
-  if (!active) return;
+  if (state.filter.kind === 'calendar') {
+    if (state.calendarViewMode === 'day') {
+      refreshCalendarDayDynamicSections(state.calendarSelectedDate);
+    } else {
+      renderEditorPaneOnly();
+    }
+    refreshAiPaneAfterSync(aiContextChanged);
+    return;
+  }
 
+  if (state.filter.kind === 'flashcards') {
+    renderEditorPaneOnly();
+    refreshAiPaneAfterSync(aiContextChanged);
+    return;
+  }
+
+  const active = getSelectedNote();
+  if (!active) {
+    refreshAiPaneAfterSync(aiContextChanged);
+    return;
+  }
+
+  updateEditorFilenameUi(active);
   renderNoteBreadcrumbs(active);
+  renderProjectSummaryStrip(active);
   renderNoteInsidePanel(active);
   renderEditorFooterTags(active);
   renderBacklinksPanel(active);
+  refreshAiPaneAfterSync(aiContextChanged);
 
   if (selectedContentChangedRemotely) {
     if (isCanvasFile(active.name) && state.editorMode !== 'source') {
@@ -747,6 +909,7 @@ async function syncWithDropbox(forceFull = false): Promise<void> {
 
   let selectionChanged = false;
   let selectedContentChangedRemotely = false;
+  let aiContextChanged = false;
 
   try {
     const savedCursor = forceFull ? null : await getSavedCursor(state.folderPath);
@@ -760,7 +923,9 @@ async function syncWithDropbox(forceFull = false): Promise<void> {
       forceFull ? [] : state.folders,
     );
     state.folders = result.folders;
-    ({ selectionChanged, selectedContentChangedRemotely } = mergeSyncedNotes(result.notes));
+    ({ selectionChanged, selectedContentChangedRemotely, aiContextChanged } = mergeSyncedNotes(
+      result.notes,
+    ));
     if (result.fullResync) {
       await saveCachedNotes(result.notes);
     } else if (result.changedNotes.length > 0 || result.deletedPaths.length > 0) {
@@ -778,7 +943,7 @@ async function syncWithDropbox(forceFull = false): Promise<void> {
     }
   } finally {
     state.syncing = false;
-    refreshAfterSync(selectionChanged, selectedContentChangedRemotely);
+    refreshAfterSync(selectionChanged, selectedContentChangedRemotely, aiContextChanged);
   }
 }
 
@@ -791,6 +956,7 @@ async function syncWithGoogleDrive(forceFull = false): Promise<void> {
 
   let selectionChanged = false;
   let selectedContentChangedRemotely = false;
+  let aiContextChanged = false;
 
   try {
     const notes = await syncDriveFolder(
@@ -802,14 +968,15 @@ async function syncWithGoogleDrive(forceFull = false): Promise<void> {
       },
     );
     state.folders = getDiscoveredDriveFolders();
-    ({ selectionChanged, selectedContentChangedRemotely } = mergeSyncedNotes(notes));
+    ({ selectionChanged, selectedContentChangedRemotely, aiContextChanged } =
+      mergeSyncedNotes(notes));
     await saveCachedDriveNotes(state.notes, state.gdriveFolderId, state.folders);
     state.syncMessage = null;
   } catch (err) {
     state.syncMessage = err instanceof Error ? err.message : String(err);
   } finally {
     state.syncing = false;
-    refreshAfterSync(selectionChanged, selectedContentChangedRemotely);
+    refreshAfterSync(selectionChanged, selectedContentChangedRemotely, aiContextChanged);
   }
 }
 
@@ -839,17 +1006,19 @@ async function refreshLocalFolder(): Promise<void> {
 
   let selectionChanged = false;
   let selectedContentChangedRemotely = false;
+  let aiContextChanged = false;
 
   try {
     const notes = await rescanLocalFolder();
     state.folders = getLocalSession()?.folders ?? [];
-    ({ selectionChanged, selectedContentChangedRemotely } = mergeSyncedNotes(notes));
+    ({ selectionChanged, selectedContentChangedRemotely, aiContextChanged } =
+      mergeSyncedNotes(notes));
     state.syncMessage = null;
   } catch (err) {
     state.syncMessage = err instanceof Error ? err.message : String(err);
   } finally {
     state.syncing = false;
-    refreshAfterSync(selectionChanged, selectedContentChangedRemotely);
+    refreshAfterSync(selectionChanged, selectedContentChangedRemotely, aiContextChanged);
   }
 }
 
@@ -927,10 +1096,13 @@ function applySavedMetadata(
 
   if (updated.pathLower !== targetPath) {
     dirtyNotePaths.delete(targetPath);
-    renameNoteInHistory(targetPath, updated.pathLower);
+    migrateNotePathRefs(targetPath, updated.pathLower);
     if (state.selectedNotePath === targetPath) {
       state.selectedNotePath = updated.pathLower;
     }
+  }
+  if (state.selectedNotePath === liveNote.pathLower) {
+    updateEditorFilenameUi(liveNote);
   }
 
   if (editedDuringSave) {
@@ -1918,6 +2090,13 @@ function openSettingsDialog(): void {
       `<option value="${f.id}" ${f.id === currentFont ? 'selected' : ''}>${escapeHtml(f.label)} (${f.category})</option>`,
   ).join('');
 
+  for (const toggle of dialog.querySelectorAll<HTMLInputElement>('[data-feature-toggle]')) {
+    const feature = toggle.dataset.featureToggle as OptionalFeatureId | undefined;
+    if (feature && OPTIONAL_FEATURES.has(feature)) {
+      toggle.checked = isFeatureVisible(feature);
+    }
+  }
+
   if (state.mode === 'dropbox' && state.account) {
     accountInfo.textContent = `Dropbox: ${state.account.name} (${state.account.email})`;
     signOutBtn.textContent = 'Sign out';
@@ -2039,6 +2218,15 @@ function wireDialogs(): void {
     const px = applyFontSize(DEFAULT_FONT_SIZE);
     syncFontSizeControls(px);
   });
+
+  for (const toggle of settingsDialog.querySelectorAll<HTMLInputElement>('[data-feature-toggle]')) {
+    toggle.addEventListener('change', () => {
+      const feature = toggle.dataset.featureToggle as OptionalFeatureId | undefined;
+      if (feature && OPTIONAL_FEATURES.has(feature)) {
+        setFeatureVisible(feature, toggle.checked);
+      }
+    });
+  }
 
   async function loadFolderPicker(path: string): Promise<void> {
     const displayPath = path || '/';
@@ -3106,10 +3294,51 @@ function getVirtualListState() {
   };
 }
 
+function isFeatureVisible(feature: OptionalFeatureId): boolean {
+  return !state.hiddenFeatures.has(feature);
+}
+
+function syncOptionalFeaturesUi(): void {
+  const buttonMap: Array<[OptionalFeatureId, string]> = [
+    ['projects', 'filter-projects-btn'],
+    ['tasks', 'filter-tasks-btn'],
+    ['calendar', 'filter-calendar-btn'],
+    ['flashcards', 'filter-flashcards-btn'],
+  ];
+  for (const [feature, btnId] of buttonMap) {
+    const btn = document.getElementById(btnId);
+    if (btn) btn.hidden = !isFeatureVisible(feature);
+  }
+}
+
+function setFeatureVisible(feature: OptionalFeatureId, visible: boolean): void {
+  if (visible) {
+    state.hiddenFeatures.delete(feature);
+  } else {
+    state.hiddenFeatures.add(feature);
+  }
+  saveStringSet(HIDDEN_FEATURES_KEY, state.hiddenFeatures);
+
+  syncOptionalFeaturesUi();
+  renderMiniCalendarOnly();
+
+  if (!visible && state.filter.kind === feature) {
+    applyFilter({ kind: 'all' });
+    return;
+  }
+
+  if (feature === 'projects') {
+    const active = getSelectedNote();
+    if (active) {
+      renderProjectSummaryStrip(active);
+    }
+  }
+}
+
 function renderMiniCalendarOnly(): void {
   const host = document.getElementById('sidebar-mini-calendar');
   if (!host) return;
-  if (state.filter.kind === 'calendar') {
+  if (state.filter.kind === 'calendar' || !isFeatureVisible('calendar')) {
     host.hidden = true;
     host.innerHTML = '';
     return;
@@ -3671,6 +3900,11 @@ function renderSidebarOnly(): void {
 function renderProjectSummaryStrip(note: Note): void {
   const container = document.getElementById('project-summary-container');
   if (!container) return;
+  if (!isFeatureVisible('projects')) {
+    container.hidden = true;
+    container.innerHTML = '';
+    return;
+  }
   const summary = noteIndex.getProjectSummary(note.pathLower);
   if (!summary) {
     container.hidden = true;
@@ -4029,12 +4263,21 @@ function renderEditorFooterTags(note: Note): void {
 }
 
 function applyFilter(nextFilter: FilterSelection, ensureSelection = false): void {
+  const resolvedFilter: FilterSelection =
+    (nextFilter.kind === 'projects' ||
+      nextFilter.kind === 'tasks' ||
+      nextFilter.kind === 'calendar' ||
+      nextFilter.kind === 'flashcards') &&
+    !isFeatureVisible(nextFilter.kind)
+      ? { kind: 'all' }
+      : nextFilter;
   const prevKind = state.filter.kind;
-  if (prevKind === 'calendar' && nextFilter.kind !== 'calendar' && activeDailySession) {
+  if (prevKind === 'calendar' && resolvedFilter.kind !== 'calendar' && activeDailySession) {
     void flushDailyInlineSave(activeDailySession);
   }
-  state.filter = nextFilter;
-  state.mobilePane = nextFilter.kind === 'calendar' || nextFilter.kind === 'flashcards' ? 'editor' : 'list';
+  state.filter = resolvedFilter;
+  state.mobilePane =
+    resolvedFilter.kind === 'calendar' || resolvedFilter.kind === 'flashcards' ? 'editor' : 'list';
 
   const ws = appRoot.querySelector<HTMLElement>('.workspace');
   if (!ws) {
@@ -4045,12 +4288,12 @@ function applyFilter(nextFilter: FilterSelection, ensureSelection = false): void
   ws.dataset.mobilePane = state.mobilePane;
 
   const prevSpecialMain = prevKind === 'calendar' || prevKind === 'flashcards';
-  const nextSpecialMain = nextFilter.kind === 'calendar' || nextFilter.kind === 'flashcards';
+  const nextSpecialMain = resolvedFilter.kind === 'calendar' || resolvedFilter.kind === 'flashcards';
 
   let selectionChanged = prevSpecialMain !== nextSpecialMain || nextSpecialMain;
 
   if (!nextSpecialMain) {
-    if (nextFilter.kind === 'projects') {
+    if (resolvedFilter.kind === 'projects') {
       const projects = noteIndex.getProjects(
         state.searchQuery,
         state.sortOrder,
@@ -4061,7 +4304,7 @@ function applyFilter(nextFilter: FilterSelection, ensureSelection = false): void
         state.selectedNotePath = projects[0]?.note.pathLower ?? null;
         selectionChanged = true;
       }
-    } else if (nextFilter.kind !== 'tasks') {
+    } else if (resolvedFilter.kind !== 'tasks') {
       const filtered = getFilteredNotes();
       if (ensureSelection && !filtered.some((n) => n.pathLower === state.selectedNotePath)) {
         state.selectedNotePath = filtered[0]?.pathLower ?? null;
@@ -4540,7 +4783,7 @@ function wireEditorPane(activeNote: Note | null): void {
 
   document.getElementById('save-now-btn')?.addEventListener('click', () => {
     if (state.mode === 'local' && !state.localWritable) {
-      downloadNoteAsFile(activeNote);
+      downloadNoteAsFile(getSelectedNote() ?? activeNote);
     } else {
       void saveCurrentNote(false);
     }
@@ -4586,13 +4829,14 @@ function wireEditorPane(activeNote: Note | null): void {
   });
   document.getElementById('delete-note-btn')?.addEventListener('click', openDeleteDialog);
 
+  const getActivePathDisplay = () => getSelectedNote()?.pathDisplay ?? activeNote.pathDisplay;
   const resolveImg =
     state.mode === 'dropbox'
-      ? (src: string) => resolveDropboxImageUrl(src, activeNote.pathDisplay)
+      ? (src: string) => resolveDropboxImageUrl(src, getActivePathDisplay())
       : state.mode === 'gdrive'
-        ? (src: string) => resolveDriveImageUrl(src, activeNote.pathDisplay)
+        ? (src: string) => resolveDriveImageUrl(src, getActivePathDisplay())
         : state.mode === 'local'
-          ? (src: string) => resolveLocalImageUrl(src, activeNote.pathDisplay)
+          ? (src: string) => resolveLocalImageUrl(src, getActivePathDisplay())
           : undefined;
 
   const canvasHost = document.getElementById('canvas-editor-host');
@@ -5141,21 +5385,21 @@ function renderWorkspace(): void {
             <span class="nav-item-label">Notes</span>
             <span class="nav-item-count" id="count-all">${counts.all}</span>
           </button>
-          <button type="button" class="nav-item ${state.filter.kind === 'projects' ? 'active' : ''}" id="filter-projects-btn">
+          <button type="button" class="nav-item ${state.filter.kind === 'projects' ? 'active' : ''}" id="filter-projects-btn" ${isFeatureVisible('projects') ? '' : 'hidden'}>
             <svg class="nav-item-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
             <span class="nav-item-label">Projects</span>
             <span class="nav-item-count" id="count-projects">${counts.projects}</span>
           </button>
-          <button type="button" class="nav-item ${state.filter.kind === 'tasks' ? 'active' : ''}" id="filter-tasks-btn">
+          <button type="button" class="nav-item ${state.filter.kind === 'tasks' ? 'active' : ''}" id="filter-tasks-btn" ${isFeatureVisible('tasks') ? '' : 'hidden'}>
             <svg class="nav-item-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.2l2.3 2.3 4.7-4.8"/></svg>
             <span class="nav-item-label">Tasks</span>
             <span class="nav-item-count" id="count-tasks">${counts.tasks}</span>
           </button>
-          <button type="button" class="nav-item ${state.filter.kind === 'calendar' ? 'active' : ''}" id="filter-calendar-btn">
+          <button type="button" class="nav-item ${state.filter.kind === 'calendar' ? 'active' : ''}" id="filter-calendar-btn" ${isFeatureVisible('calendar') ? '' : 'hidden'}>
             <svg class="nav-item-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
             <span class="nav-item-label">Calendar</span>
           </button>
-          <button type="button" class="nav-item ${state.filter.kind === 'flashcards' ? 'active' : ''}" id="filter-flashcards-btn">
+          <button type="button" class="nav-item ${state.filter.kind === 'flashcards' ? 'active' : ''}" id="filter-flashcards-btn" ${isFeatureVisible('flashcards') ? '' : 'hidden'}>
             <svg class="nav-item-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="6" width="16" height="13" rx="2"/><path d="M6 6V4a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2h-2"/></svg>
             <span class="nav-item-label">Flashcards</span>
             <span class="nav-item-count" id="count-flashcards">${counts.flashcards}</span>
@@ -5319,12 +5563,107 @@ function triggerInNoteFind(): void {
   }
 }
 
+let forcePlainPasteUntil = 0;
+let lastPlainPasteAt = 0;
+
+function insertPlainTextIntoActiveElement(rawText: string): boolean {
+  const text = rawText.replace(/\r\n?/g, '\n');
+
+  if (bearEditor?.hasFocus()) {
+    bearEditor.insertPlainText(text);
+    return true;
+  }
+
+  const activeEl = document.activeElement as HTMLElement | null;
+  if (!activeEl) return false;
+
+  if (
+    activeEl instanceof HTMLTextAreaElement ||
+    (activeEl instanceof HTMLInputElement &&
+      /^(text|search|url|tel|password|email|)$/i.test(activeEl.type))
+  ) {
+    if (activeEl.readOnly || activeEl.disabled) return false;
+    const inputText = activeEl instanceof HTMLInputElement ? text.replace(/\n+/g, ' ') : text;
+    const start = activeEl.selectionStart ?? activeEl.value.length;
+    const end = activeEl.selectionEnd ?? activeEl.value.length;
+    activeEl.setRangeText(inputText, start, end, 'end');
+    activeEl.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  }
+
+  if (activeEl.isContentEditable) {
+    document.execCommand('insertText', false, text);
+    return true;
+  }
+
+  return false;
+}
+
+function pastePlainTextDeduped(text: string): void {
+  const now = Date.now();
+  if (now - lastPlainPasteAt < 150) return;
+  lastPlainPasteAt = now;
+  insertPlainTextIntoActiveElement(text);
+}
+
+document.addEventListener(
+  'paste',
+  (e) => {
+    if (Date.now() > forcePlainPasteUntil) return;
+    forcePlainPasteUntil = 0;
+    const text = e.clipboardData?.getData('text/plain');
+    if (typeof text !== 'string') return;
+    if (insertPlainTextIntoActiveElement(text)) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+  },
+  { capture: true },
+);
+
 window.addEventListener(
   'keydown',
   (e) => {
-    if (state.mode === 'auth') return;
     const mod = e.metaKey || e.ctrlKey;
     const lowerKey = e.key.toLowerCase();
+
+    // Ctrl/Cmd + Shift + V -> paste without formatting everywhere (editor, inputs, auth)
+    if (mod && e.shiftKey && !e.altKey && lowerKey === 'v') {
+      if (isTauri()) {
+        e.preventDefault();
+        void invoke<string | null>('read_clipboard_plain_text')
+          .then((text) => {
+            if (typeof text === 'string') {
+              pastePlainTextDeduped(text);
+            }
+          })
+          .catch(() => {
+            // ignore clipboard read errors
+          });
+        return;
+      }
+
+      const isChromium = /Chrome|Chromium|Edg\//i.test(navigator.userAgent);
+      const nativePasteHandlesShortcut = isChromium || (!isApplePlatform() && e.ctrlKey);
+      if (nativePasteHandlesShortcut) {
+        // Let the browser's native Shift+Paste fire a `paste` event without triggering a clipboard permission prompt
+        forcePlainPasteUntil = Date.now() + 250;
+      } else if (navigator.clipboard?.readText) {
+        // Safari and Firefox on macOS don't fire a paste event for Cmd+Shift+V
+        e.preventDefault();
+        void navigator.clipboard
+          .readText()
+          .then((text) => {
+            insertPlainTextIntoActiveElement(text);
+          })
+          .catch(() => {
+            // ignore clipboard permission denial
+          });
+      }
+      return;
+    }
+
+    if (state.mode === 'auth') return;
 
     if (mod && lowerKey === 'f') {
       e.preventDefault();
@@ -5439,6 +5778,11 @@ if (isTauri()) {
     { capture: true },
   );
 
+  void listen<string>('paste-plain-text', (event) => {
+    if (typeof event.payload === 'string') {
+      pastePlainTextDeduped(event.payload);
+    }
+  });
   void listen('in-note-find', () => {
     triggerInNoteFind();
   });

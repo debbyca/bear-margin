@@ -157,6 +157,10 @@ export class LocalAiPanelController {
     return this.detected;
   }
 
+  isRunning(): boolean {
+    return this.activeRunId !== null;
+  }
+
   async ensureDetected(force = false): Promise<void> {
     if (!isTauri()) return;
     if (this.detecting) return;

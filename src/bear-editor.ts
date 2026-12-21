@@ -1259,6 +1259,20 @@ export class BearEditor {
     return this.view.state.sliceDoc(main.from, main.to);
   }
 
+  hasFocus(): boolean {
+    return this.view.hasFocus;
+  }
+
+  insertPlainText(text: string): void {
+    const normalized = text.replace(/\r\n?/g, '\n');
+    const tr = this.view.state.update(this.view.state.replaceSelection(normalized), {
+      scrollIntoView: true,
+      userEvent: 'input.paste',
+    });
+    this.view.dispatch(tr);
+    this.view.focus();
+  }
+
   scrollToLine(lineNumber: number): void {
     const clamped = Math.min(Math.max(1, lineNumber), this.view.state.doc.lines);
     const line = this.view.state.doc.line(clamped);
