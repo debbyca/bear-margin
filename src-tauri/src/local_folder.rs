@@ -5,6 +5,11 @@ use tauri_plugin_fs::FsExt;
 
 const STATE_FILE_NAME: &str = "last-local-folder.json";
 
+#[cfg(target_os = "windows")]
+fn normalize_explorer_path(path: &Path) -> String {
+  path.to_string_lossy().replace('/', "\\")
+}
+
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct SavedLocalFolder {
   path: String,
@@ -134,8 +139,9 @@ pub fn reveal_in_file_explorer(app: tauri::AppHandle, path: String) -> Result<()
 
   #[cfg(target_os = "windows")]
   {
-    std::process::Command::new("explorer")
-      .arg(format!("/select,{}", target.display()))
+    std::process::Command::new("explorer.exe")
+      .arg("/select,")
+      .arg(normalize_explorer_path(&target))
       .spawn()
       .map_err(|e| format!("Failed to reveal file in Explorer: {e}"))?;
     return Ok(());
@@ -156,6 +162,16 @@ pub fn reveal_in_file_explorer(app: tauri::AppHandle, path: String) -> Result<()
 mod tests {
   use super::*;
   use std::time::{SystemTime, UNIX_EPOCH};
+
+  #[cfg(target_os = "windows")]
+  #[test]
+  fn explorer_path_uses_windows_separators() {
+    let path = Path::new(r"C:\Notes/Projects/Meeting.md");
+    assert_eq!(
+      normalize_explorer_path(path),
+      r"C:\Notes\Projects\Meeting.md"
+    );
+  }
 
   fn temp_state_path(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
