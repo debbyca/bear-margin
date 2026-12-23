@@ -2,6 +2,7 @@ mod local_ai;
 mod local_folder;
 mod oauth;
 
+#[cfg(not(target_os = "windows"))]
 use tauri::menu::{Menu, MenuItemBuilder, MenuItemKind, PredefinedMenuItem};
 use tauri::Emitter;
 
@@ -86,8 +87,9 @@ pub fn run() {
         )?;
       }
 
-      // Preserve default native menu (including Copy/Paste/Undo/Select All) and add
-      // Paste Without Formatting and Find items to Edit
+      // Preserve the default native menu on macOS/Linux, where it provides
+      // standard application menus. Windows uses a menu-free application window.
+      #[cfg(not(target_os = "windows"))]
       if let Ok(menu) = Menu::default(app.handle()) {
         if let Ok(items) = menu.items() {
           for item in items {
