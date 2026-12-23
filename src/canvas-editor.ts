@@ -1,6 +1,7 @@
 import { marked } from 'marked';
 import { parseEmbedUrl } from './embeds';
 import { safeSetHTML } from './sanitize';
+import { highlightCodeBlocksInContainer } from './syntax-highlight';
 import type { Note } from './types';
 
 export type CanvasSide = 'top' | 'right' | 'bottom' | 'left';
@@ -1143,6 +1144,7 @@ export class CanvasEditor {
     const html = marked.parse(preprocessCanvasMarkdown(raw), { async: false }) as string;
     void safeSetHTML(body, html).then(() => {
       if (this.destroyed) return;
+      void highlightCodeBlocksInContainer(body);
       for (const link of body.querySelectorAll<HTMLAnchorElement>('a[href]')) {
         const href = link.getAttribute('href') ?? '';
         if (href.startsWith('#wikilink:')) {

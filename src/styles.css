@@ -31,6 +31,23 @@
   --scrollbar-thumb: color-mix(in srgb, var(--text-secondary) 80%, var(--bg-editor));
   --scrollbar-track: transparent;
 
+  /* Code Syntax Highlighting Tokens */
+  --syn-comment: light-dark(#6e7781, #7f848e);
+  --syn-keyword: light-dark(#9e2a9b, #c678dd);
+  --syn-string: light-dark(#1a7f37, #98c379);
+  --syn-number: light-dark(#b45309, #d19a66);
+  --syn-function: light-dark(#1d4ed8, #61afef);
+  --syn-type: light-dark(#0f766e, #e5c07b);
+  --syn-property: light-dark(#0369a1, #56b6c2);
+  --syn-variable: light-dark(#c53030, #e06c75);
+  --syn-tag: light-dark(#be123c, #e06c75);
+  --syn-attr: light-dark(#9a5b13, #d19a66);
+  --syn-operator: light-dark(#525866, #abb2bf);
+  --syn-meta: light-dark(#6d28d9, #b48ead);
+  --syn-inserted: light-dark(#15803d, #98c379);
+  --syn-deleted: light-dark(#b91c1c, #e06c75);
+  --syn-invalid: light-dark(#dc2626, #f87171);
+
   --shadow-lg: 0 18px 50px rgba(0, 0, 0, 0.22);
   --radius-sm: 6px;
   --radius-md: 10px;
@@ -75,6 +92,18 @@
   --text-primary: #586e75;
   --text-secondary: #657b83;
   --text-muted: #93a1a1;
+  --syn-comment: #93a1a1;
+  --syn-keyword: #859900;
+  --syn-string: #2aa198;
+  --syn-number: #d33682;
+  --syn-function: #268bd2;
+  --syn-type: #b58900;
+  --syn-property: #268bd2;
+  --syn-variable: #cb4b16;
+  --syn-tag: #268bd2;
+  --syn-attr: #b58900;
+  --syn-operator: #586e75;
+  --syn-meta: #6c71c4;
 }
 
 :root[data-theme="solarized-dark"] {
@@ -92,6 +121,18 @@
   --text-primary: #93a1a1;
   --text-secondary: #839496;
   --text-muted: #586e75;
+  --syn-comment: #586e75;
+  --syn-keyword: #859900;
+  --syn-string: #2aa198;
+  --syn-number: #d33682;
+  --syn-function: #268bd2;
+  --syn-type: #b58900;
+  --syn-property: #268bd2;
+  --syn-variable: #cb4b16;
+  --syn-tag: #268bd2;
+  --syn-attr: #b58900;
+  --syn-operator: #93a1a1;
+  --syn-meta: #6c71c4;
 }
 
 :root[data-theme="nord"] {
@@ -109,6 +150,18 @@
   --text-primary: #eceff4;
   --text-secondary: #d8dee9;
   --text-muted: #8b95a7;
+  --syn-comment: #7b88a1;
+  --syn-keyword: #81a1c1;
+  --syn-string: #a3be8c;
+  --syn-number: #b48ead;
+  --syn-function: #88c0d0;
+  --syn-type: #8fbcbb;
+  --syn-property: #88c0d0;
+  --syn-variable: #d08770;
+  --syn-tag: #81a1c1;
+  --syn-attr: #8fbcbb;
+  --syn-operator: #81a1c1;
+  --syn-meta: #ebcb8b;
 }
 
 :root[data-theme="dracula"] {
@@ -126,6 +179,18 @@
   --text-primary: #f8f8f2;
   --text-secondary: #c5c8dc;
   --text-muted: #7a81a6;
+  --syn-comment: #6272a4;
+  --syn-keyword: #ff79c6;
+  --syn-string: #f1fa8c;
+  --syn-number: #bd93f9;
+  --syn-function: #50fa7b;
+  --syn-type: #8be9fd;
+  --syn-property: #66d9ef;
+  --syn-variable: #ffb86c;
+  --syn-tag: #ff79c6;
+  --syn-attr: #50fa7b;
+  --syn-operator: #ff79c6;
+  --syn-meta: #bd93f9;
 }
 
 :root[data-theme="tokyo-night"] {
@@ -143,6 +208,18 @@
   --text-primary: #c0caf5;
   --text-secondary: #9aa5ce;
   --text-muted: #565f89;
+  --syn-comment: #565f89;
+  --syn-keyword: #bb9af7;
+  --syn-string: #9ece6a;
+  --syn-number: #ff9e64;
+  --syn-function: #7aa2f7;
+  --syn-type: #2ac3de;
+  --syn-property: #73daca;
+  --syn-variable: #f7768e;
+  --syn-tag: #f7768e;
+  --syn-attr: #e0af68;
+  --syn-operator: #89ddff;
+  --syn-meta: #bb9af7;
 }
 
 :root[data-theme="gruvbox-dark"] {
@@ -160,6 +237,18 @@
   --text-primary: #ebdbb2;
   --text-secondary: #d5c4a1;
   --text-muted: #928374;
+  --syn-comment: #928374;
+  --syn-keyword: #fb4934;
+  --syn-string: #b8bb26;
+  --syn-number: #d3869b;
+  --syn-function: #fabd2f;
+  --syn-type: #8ec07c;
+  --syn-property: #83a598;
+  --syn-variable: #fe8019;
+  --syn-tag: #fb4934;
+  --syn-attr: #fabd2f;
+  --syn-operator: #fe8019;
+  --syn-meta: #8ec07c;
 }
 
 :root[data-theme="rose-pine"] {
@@ -177,6 +266,18 @@
   --text-primary: #e0def4;
   --text-secondary: #908caa;
   --text-muted: #6e6a86;
+  --syn-comment: #6e6a86;
+  --syn-keyword: #31748f;
+  --syn-string: #f6c177;
+  --syn-number: #c4a7e7;
+  --syn-function: #ebbcba;
+  --syn-type: #9ccfd8;
+  --syn-property: #9ccfd8;
+  --syn-variable: #eb6f92;
+  --syn-tag: #9ccfd8;
+  --syn-attr: #c4a7e7;
+  --syn-operator: #908caa;
+  --syn-meta: #c4a7e7;
 }
 
 :root[data-theme="rose-pine-dawn"] {
@@ -194,6 +295,18 @@
   --text-primary: #575279;
   --text-secondary: #797593;
   --text-muted: #9893a5;
+  --syn-comment: #9893a5;
+  --syn-keyword: #286983;
+  --syn-string: #ea9d34;
+  --syn-number: #907aa9;
+  --syn-function: #d7827e;
+  --syn-type: #56949f;
+  --syn-property: #56949f;
+  --syn-variable: #b4637a;
+  --syn-tag: #56949f;
+  --syn-attr: #907aa9;
+  --syn-operator: #797593;
+  --syn-meta: #907aa9;
 }
 
 :root[data-theme="catppuccin-mocha"] {
@@ -211,6 +324,18 @@
   --text-primary: #cdd6f4;
   --text-secondary: #a6adc8;
   --text-muted: #6c7086;
+  --syn-comment: #6c7086;
+  --syn-keyword: #cba6f7;
+  --syn-string: #a6e3a1;
+  --syn-number: #fab387;
+  --syn-function: #89b4fa;
+  --syn-type: #f9e2af;
+  --syn-property: #89dceb;
+  --syn-variable: #f38ba8;
+  --syn-tag: #f38ba8;
+  --syn-attr: #f9e2af;
+  --syn-operator: #89dceb;
+  --syn-meta: #f5c2e7;
 }
 
 :root[data-theme="catppuccin-latte"] {
@@ -228,6 +353,18 @@
   --text-primary: #4c4f69;
   --text-secondary: #6c6f85;
   --text-muted: #9ca0b0;
+  --syn-comment: #8c8fa1;
+  --syn-keyword: #8839ef;
+  --syn-string: #40a02b;
+  --syn-number: #fe640b;
+  --syn-function: #1e66f5;
+  --syn-type: #df8e1d;
+  --syn-property: #04a5e5;
+  --syn-variable: #d20f39;
+  --syn-tag: #d20f39;
+  --syn-attr: #df8e1d;
+  --syn-operator: #04a5e5;
+  --syn-meta: #ea76cb;
 }
 
 :root[data-theme="panic-mode"] {
@@ -2002,6 +2139,7 @@ body {
 }
 
 .markdown-body pre {
+  position: relative;
   background: var(--bg-code);
   padding: 14px 16px;
   border-radius: var(--radius-sm);
@@ -2009,10 +2147,46 @@ body {
   border: 1px solid var(--border);
 }
 
+.markdown-body pre[data-lang] {
+  padding-top: 24px;
+}
+
+.markdown-body pre[data-lang]::before {
+  content: attr(data-lang);
+  position: absolute;
+  top: 7px;
+  right: 12px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1;
+  color: var(--text-muted);
+  text-transform: lowercase;
+  pointer-events: none;
+  user-select: none;
+  opacity: 0.78;
+}
+
 .markdown-body pre code {
   background: transparent;
   padding: 0;
 }
+
+/* Syntax Highlighting Token Classes (Read / AI / Canvas code blocks) */
+.syn-comment { color: var(--syn-comment); font-style: italic; }
+.syn-keyword { color: var(--syn-keyword); }
+.syn-string { color: var(--syn-string); }
+.syn-number { color: var(--syn-number); }
+.syn-function { color: var(--syn-function); }
+.syn-type { color: var(--syn-type); }
+.syn-property { color: var(--syn-property); }
+.syn-variable { color: var(--syn-variable); }
+.syn-tag { color: var(--syn-tag); }
+.syn-attr { color: var(--syn-attr); }
+.syn-operator { color: var(--syn-operator); }
+.syn-meta { color: var(--syn-meta); }
+.syn-inserted { color: var(--syn-inserted); }
+.syn-deleted { color: var(--syn-deleted); }
+.syn-invalid { color: var(--syn-invalid); }
 
 .markdown-body blockquote {
   margin: 1em 0;

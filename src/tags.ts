@@ -1,17 +1,215 @@
 import type { Note, TagNode } from './types';
 
 const HEX_COLOR_RE = /^[0-9a-fA-F]{3}([0-9a-fA-F]{3})?([0-9a-fA-F]{2})?$/;
-const FRONTMATTER_RE = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/;
-const FENCE_BACKTICK_RE = /```[\s\S]*?```/g;
-const FENCE_TILDE_RE = /~~~[\s\S]*?~~~/g;
-const INLINE_CODE_RE = /`[^`\n]+`/g;
-const MD_LINK_RE = /\[([^\]]*)\]\([^)]*\)/g;
+const FRONTMATTER_RE = /^\uFEFF?---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/;
+const FENCE_OPEN_RE = /^[ \t]*(`{3,}|~{3,})(.*)$/;
+const FENCE_CLOSE_RE = /^[ \t]*(`{3,}|~{3,})[ \t]*$/;
+const HTML_PRE_RE = /<pre\b[^>]*>[\s\S]*?<\/pre>/gi;
+const HTML_CODE_RE = /<code\b[^>]*>[\s\S]*?<\/code>/gi;
+const MD_LINK_RE = /\[([^\]]*)\]\((?:[^()\n]|\([^()\n]*\))*\)/g;
 const BARE_URL_RE = /https?:\/\/\S+/g;
 const HEADING_LINE_RE = /^\s*#{1,6}\s+.*$/;
+const BLOCK_SINGLE_LINE_RE =
+  /^[ \t>]*$|^[ \t>]*#{1,6}(?:[ \t]|$)|^[ \t>]*(?:---+|\*\*\*+|___+)[ \t]*$|^[ \t>]*\|/;
+const LIST_ITEM_START_RE = /^[ \t>]*(?:[-*+]|\d+[.)])[ \t]+/;
 const MULTI_WORD_TAG_RE = /(?:^|[\s([{"'])#([\p{L}\p{N}_][\p{L}\p{N}_\-\s/]*[\p{L}\p{N}_])#(?=$|[\s.,;:!?)\]}"'])/gu;
 const SINGLE_TAG_RE = /(?:^|[\s([{"'])#([\p{L}\p{N}_][\p{L}\p{N}_\-/]*)/gu;
 const PURE_NUM_RE = /^\d+$/;
 const OPEN_TODO_RE = /^[ \t]*(?:[-*+]|\d+\.)[ \t]+\[ \](?:[ \t]|$)/m;
+// Non-whitespace, non-tag-char placeholder so stripping inline code never glues
+// surrounding whitespace onto a following `#` or bridges a multi-word tag across code.
+const CODE_PLACEHOLDER = '\uFFFC';
+
+function parseBlockquotePrefix(line: string): { quoteDepth: number; rest: string } {
+  let pos = 0;
+  let quoteDepth = 0;
+  while (pos < line.length) {
+    let sp = 0;
+    while (pos + sp < line.length && line[pos + sp] === ' ' && sp < 3) sp++;
+    if (pos + sp < line.length && line[pos + sp] === '>') {
+      quoteDepth++;
+      pos += sp + 1;
+      if (pos < line.length && line[pos] === ' ') pos++;
+    } else {
+      break;
+    }
+  }
+  return { quoteDepth, rest: line.slice(pos) };
+}
+
+/**
+ * Strip CommonMark fenced code blocks (backtick and tilde fences, 3+ chars,
+ * including fences nested in blockquotes/lists and unclosed fences to EOF).
+ * Preserves line breaks so lines before and after a fence are never merged.
+ */
+export function stripFencedCodeBlocks(markdown: string): string {
+  if (!markdown.includes('```') && !markdown.includes('~~~')) return markdown;
+
+  const lines = markdown.split(/\r?\n/);
+  const out: string[] = new Array<string>(lines.length);
+  let activeFenceChar = '';
+  let activeFenceLen = 0;
+  let activeQuoteDepth = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const { quoteDepth, rest } = parseBlockquotePrefix(line);
+
+    if (activeFenceChar) {
+      if (activeQuoteDepth > 0 && quoteDepth < activeQuoteDepth) {
+        activeFenceChar = '';
+        activeFenceLen = 0;
+        activeQuoteDepth = 0;
+      } else {
+        out[i] = '';
+        const closeMatch = FENCE_CLOSE_RE.exec(rest);
+        if (
+          closeMatch &&
+          closeMatch[1][0] === activeFenceChar &&
+          closeMatch[1].length >= activeFenceLen
+        ) {
+          activeFenceChar = '';
+          activeFenceLen = 0;
+          activeQuoteDepth = 0;
+        }
+        continue;
+      }
+    }
+
+    const openMatch = FENCE_OPEN_RE.exec(rest);
+    if (openMatch) {
+      const fence = openMatch[1];
+      const fenceChar = fence[0];
+      const info = openMatch[2];
+      // Per CommonMark §4.5, a backtick fence info string cannot contain backticks;
+      // lines like ```#tag``` are inline code spans, not fenced code blocks.
+      if (!(fenceChar === '`' && info.includes('`'))) {
+        activeFenceChar = fenceChar;
+        activeFenceLen = fence.length;
+        activeQuoteDepth = quoteDepth;
+        out[i] = '';
+        continue;
+      }
+    }
+
+    out[i] = line;
+  }
+
+  return out.join('\n');
+}
+
+function replaceCodePreserveLines(span: string): string {
+  if (!span.includes('\n')) return CODE_PLACEHOLDER;
+  const newlineCount = span.split('\n').length - 1;
+  return CODE_PLACEHOLDER + '\n'.repeat(newlineCount) + CODE_PLACEHOLDER;
+}
+
+/**
+ * Strip CommonMark inline code spans (`...`, ``...``, etc.) within a single block/line.
+ * Honors backslash escapes outside code spans, exact delimiter lengths, and
+ * non-escaping inside code spans (CommonMark §6.1).
+ */
+export function stripInlineCode(text: string): string {
+  if (!text.includes('`')) return text;
+
+  let out = '';
+  const len = text.length;
+  let i = 0;
+
+  while (i < len) {
+    const ch = text[i];
+
+    // Backslash escapes apply outside code spans (CommonMark §2.4):
+    // \` is a literal backtick; \\` is an escaped backslash followed by a real opener.
+    if (ch === '\\' && i + 1 < len) {
+      out += ch + text[i + 1];
+      i += 2;
+      continue;
+    }
+
+    if (ch === '`') {
+      let openEnd = i + 1;
+      while (openEnd < len && text[openEnd] === '`') openEnd++;
+      const tickLen = openEnd - i;
+
+      // Find the first closing run of the exact same backtick count (no escaping inside code)
+      let search = openEnd;
+      let matchEnd = -1;
+      while (search < len) {
+        if (text[search] === '`') {
+          let runEnd = search + 1;
+          while (runEnd < len && text[runEnd] === '`') runEnd++;
+          if (runEnd - search === tickLen) {
+            matchEnd = runEnd;
+            break;
+          }
+          search = runEnd;
+        } else {
+          search++;
+        }
+      }
+
+      if (matchEnd !== -1) {
+        out += replaceCodePreserveLines(text.slice(i, matchEnd));
+        i = matchEnd;
+        continue;
+      }
+
+      // Unmatched backtick run -> literal text
+      out += text.slice(i, openEnd);
+      i = openEnd;
+      continue;
+    }
+
+    out += ch;
+    i++;
+  }
+
+  return out;
+}
+
+function stripInlineCodeAcrossBlocks(text: string): string {
+  if (!text.includes('`')) return text;
+
+  const lines = text.split(/\r?\n/);
+  const outLines: string[] = [];
+  let chunk: string[] = [];
+
+  const flushChunk = (): void => {
+    if (chunk.length === 0) return;
+    const joined = chunk.join('\n');
+    outLines.push(joined.includes('`') ? stripInlineCode(joined) : joined);
+    chunk = [];
+  };
+
+  for (const line of lines) {
+    if (BLOCK_SINGLE_LINE_RE.test(line)) {
+      flushChunk();
+      outLines.push(line.includes('`') ? stripInlineCode(line) : line);
+    } else if (LIST_ITEM_START_RE.test(line)) {
+      flushChunk();
+      chunk.push(line);
+    } else {
+      chunk.push(line);
+    }
+  }
+  flushChunk();
+
+  return outLines.join('\n');
+}
+
+function stripMarkdownCode(markdown: string): string {
+  let result = stripFencedCodeBlocks(markdown);
+  if (result.includes('`')) {
+    result = stripInlineCodeAcrossBlocks(result);
+  }
+  if (result.includes('<')) {
+    result = result
+      .replace(HTML_PRE_RE, replaceCodePreserveLines)
+      .replace(HTML_CODE_RE, replaceCodePreserveLines);
+  }
+  return result;
+}
 
 export function isCanvasFile(name: string): boolean {
   return /\.canvas$/i.test(name);
@@ -75,11 +273,9 @@ export function extractTags(content: string, filename?: string): string[] {
   // 1. Strip optional YAML frontmatter at the very top of the file
   const body = markdown.replace(FRONTMATTER_RE, '');
 
-  // 2. Strip fenced code blocks and inline code so # inside code isn't treated as a tag
-  const withoutFences = body
-    .replace(FENCE_BACKTICK_RE, '')
-    .replace(FENCE_TILDE_RE, '')
-    .replace(INLINE_CODE_RE, '');
+  // 2. Strip fenced code blocks, inline code spans, and HTML <code>/<pre> so # inside code isn't treated as a tag
+  const withoutFences = stripMarkdownCode(body);
+  if (!withoutFences.includes('#')) return [];
 
   // 3. Strip markdown links and bare URLs so URL fragments (#section) aren't treated as tags
   const withoutUrls = withoutFences
@@ -268,9 +464,6 @@ export function hasOpenTodo(content: string, filename?: string): boolean {
   const isCanvas = filename ? isCanvasFile(filename) : Boolean(tryParseCanvasJson(content));
   const markdown = isCanvas ? getCanvasPlainText(content) : content;
   if (!markdown.includes('[ ]')) return false;
-  const withoutFences =
-    markdown.includes('```') || markdown.includes('~~~')
-      ? markdown.replace(FENCE_BACKTICK_RE, '').replace(FENCE_TILDE_RE, '')
-      : markdown;
+  const withoutFences = stripFencedCodeBlocks(markdown);
   return OPEN_TODO_RE.test(withoutFences);
 }

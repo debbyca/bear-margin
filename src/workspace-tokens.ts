@@ -1,5 +1,5 @@
 import { comparePlainDates, isValidPlainDate } from './plain-date';
-import { getCanvasPlainText, isCanvasFile } from './tags';
+import { getCanvasPlainText, isCanvasFile, stripInlineCode } from './tags';
 import type { Note } from './types';
 
 export type TaskStatus = 'open' | 'in-progress' | 'blocked' | 'done';
@@ -98,7 +98,6 @@ export interface NoteTokens {
 
 const FENCE_OPEN_RE = /^[ \t]*(`{3,}|~{3,})/;
 const TASK_LINE_RE = /^([ \t]*(?:[-*+]|\d+\.)[ \t]+)\[([ /!xX])\](?:[ \t]+(.*)|$)/;
-const INLINE_CODE_RE = /`[^`\n]+`/g;
 const DUE_TOKEN_RE = /(?:^|[\s([{"'])@due:(\d{4}-\d{2}-\d{2})(?=$|[\s.,;:!?)\]}"'])/g;
 const SPAN_TOKEN_RE = /(?:^|[\s([{"'])@(\d{4}-\d{2}-\d{2})\.\.(\d{4}-\d{2}-\d{2})(?=$|[\s.,;:!?)\]}"'])/g;
 const TASK_DATE_RE = /(?:^|[\s([{"'])@(\d{4}-\d{2}-\d{2})(?!\.\.)(?=$|[\s.,;:!?)\]}"'])/g;
@@ -112,10 +111,6 @@ const DATE_EXTRACT_RE = /\b(\d{4}-\d{2}-\d{2})\b/;
 const HEADING_RE = /^[ \t]*#{1,6}[ \t]+/;
 const HR_RE = /^[ \t]*(?:---+|\*\*\*+|___+)[ \t]*$/;
 const TAG_ONLY_LINE_RE = /^[ \t]*(?:#[\p{L}\p{N}_][\p{L}\p{N}_\-/]*[ \t]*)+$/u;
-
-function stripInlineCode(line: string): string {
-  return line.includes('`') ? line.replace(INLINE_CODE_RE, (m) => ' '.repeat(m.length)) : line;
-}
 
 function statusFromBracket(ch: string): TaskStatus {
   if (ch === 'x' || ch === 'X') return 'done';
@@ -283,7 +278,7 @@ export function extractNoteTokens(note: Note): NoteTokens {
   for (let i = startIdx; i < lines.length; i++) {
     const m = FENCE_OPEN_RE.exec(lines[i]);
     if (!activeFenceChar) {
-      if (m) {
+      if (m && !(m[1][0] === '`' && lines[i].slice(m[0].length).includes('`'))) {
         activeFenceChar = m[1][0];
         activeFenceLen = m[1].length;
         inFence[i] = 1;
@@ -471,7 +466,9 @@ export function extractNoteTokens(note: Note): NoteTokens {
             .replace(SPAN_TOKEN_RE, ' ')
             .replace(DUE_TOKEN_RE, ' ')
             .replace(INLINE_TAG_RE, ' ')
+            .replace(/\uFFFC/g, '')
             .replace(/^[ \t]*(?:[-*+]|\d+\.|#{1,6})[ \t]+/, '')
+            .replace(/\s+/g, ' ')
             .trim();
           const label = stripped.length >= 2 ? stripped : note.title;
           spans.push({

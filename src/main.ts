@@ -1,11 +1,13 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { confirm as tauriConfirm } from '@tauri-apps/plugin-dialog';
 import { marked } from 'marked';
 import './styles.css';
 import { LocalAiPanelController } from './ai-panel';
 import { BearEditor, getCalloutMeta } from './bear-editor';
 import { CanvasEditor, getCanvasCounts } from './canvas-editor';
+import { highlightCodeBlocksInContainer } from './syntax-highlight';
 import {
   clearCache,
   clearDriveCache,
@@ -2142,6 +2144,8 @@ async function revealNoteInFileExplorer(pathLower: string): Promise<void> {
 }
 
 let pendingDeleteNotePath: string | null = null;
+let deleteConfirmArmed = false;
+let deletePromptInFlight = false;
 
 async function deleteNoteByPath(targetPathLower?: string): Promise<void> {
   const note = targetPathLower ? noteIndex.getByPath(targetPathLower) : getSelectedNote();
@@ -2319,23 +2323,66 @@ function openNewNoteDialog(): void {
   dialog.showModal();
 }
 
-function openDeleteDialog(targetPathLower?: string): void {
-  const note = targetPathLower ? noteIndex.getByPath(targetPathLower) : getSelectedNote();
-  if (!note) return;
-  pendingDeleteNotePath = note.pathLower;
-  const dialog = document.getElementById('delete-dialog') as HTMLDialogElement;
-  const msg = document.getElementById('delete-message') as HTMLParagraphElement;
-  msg.textContent =
-    state.mode === 'dropbox'
-      ? `Delete "${note.name}" from Dropbox (${note.pathDisplay})?`
-      : state.mode === 'gdrive'
-        ? `Move "${note.name}" to Google Drive Trash?`
-        : state.mode === 'local'
+function formatDeleteConfirmationMessage(note: Note): string {
+  return state.mode === 'dropbox'
+    ? `Delete "${note.name}" from Dropbox (${note.pathDisplay})?`
+    : state.mode === 'gdrive'
+      ? `Move "${note.name}" to Google Drive Trash?`
+      : state.mode === 'local'
         ? state.localWritable
           ? `Permanently delete "${note.name}" from your local folder?`
           : `Remove "${note.name}" from this view (read-only mode won't delete the file on disk)?`
         : `Delete "${note.name}" from Demo Mode?`;
+}
+
+function showHtmlDeleteDialog(note: Note, messageText: string): void {
+  const dialog = document.getElementById('delete-dialog') as HTMLDialogElement;
+  const msg = document.getElementById('delete-message') as HTMLParagraphElement;
+  const cancelBtn = document.getElementById('delete-cancel-btn') as HTMLButtonElement | null;
+  if (dialog.open) {
+    dialog.close();
+  }
+  pendingDeleteNotePath = note.pathLower;
+  deleteConfirmArmed = false;
+  msg.textContent = messageText;
+  dialog.returnValue = '';
   dialog.showModal();
+  cancelBtn?.focus({ preventScroll: true });
+  requestAnimationFrame(() => {
+    if (dialog.open && pendingDeleteNotePath === note.pathLower) {
+      deleteConfirmArmed = true;
+    }
+  });
+}
+
+async function openDeleteDialog(targetPathLower?: string): Promise<void> {
+  if (deletePromptInFlight) return;
+  const note = targetPathLower ? noteIndex.getByPath(targetPathLower) : getSelectedNote();
+  if (!note) return;
+
+  const messageText = formatDeleteConfirmationMessage(note);
+
+  if (isTauri()) {
+    deletePromptInFlight = true;
+    try {
+      const confirmed = await tauriConfirm(messageText, {
+        title: 'Delete note?',
+        kind: 'warning',
+        okLabel: 'Delete',
+        cancelLabel: 'Cancel',
+      });
+      if (confirmed) {
+        await deleteNoteByPath(note.pathLower);
+      }
+      return;
+    } catch {
+      // Fall back to the in-app modal dialog if the native dialog fails
+    } finally {
+      deletePromptInFlight = false;
+    }
+  }
+
+  showHtmlDeleteDialog(note, messageText);
 }
 
 let contextMenuNotePath: string | null = null;
@@ -2538,7 +2585,9 @@ function wireNoteContextMenu(): void {
     if (action === 'duplicate') {
       void duplicateNoteByPath(targetPath);
     } else if (action === 'delete') {
-      openDeleteDialog(targetPath);
+      window.setTimeout(() => {
+        void openDeleteDialog(targetPath);
+      }, 0);
     } else if (action === 'reveal') {
       void revealNoteInFileExplorer(targetPath);
     }
@@ -2901,16 +2950,29 @@ function wireDialogs(): void {
     await createNewNote(nameInput.value, tagsInput.value, chosenKind);
   });
 
-  // Delete dialog
+  // Delete dialog (web + fallback)
   const deleteDialog = document.getElementById('delete-dialog') as HTMLDialogElement;
-  deleteDialog.addEventListener('close', () => {
-    const val = deleteDialog.returnValue;
-    deleteDialog.returnValue = '';
-    const targetPath = pendingDeleteNotePath ?? state.selectedNotePath;
+  const deleteCancelBtn = document.getElementById('delete-cancel-btn') as HTMLButtonElement | null;
+  const deleteConfirmBtn = document.getElementById('delete-confirm-btn') as HTMLButtonElement | null;
+  deleteCancelBtn?.addEventListener('click', () => {
     pendingDeleteNotePath = null;
-    if (val === 'delete' && targetPath) {
+    deleteConfirmArmed = false;
+    deleteDialog.close('cancel');
+  });
+  deleteConfirmBtn?.addEventListener('click', () => {
+    if (!deleteConfirmArmed) return;
+    const targetPath = pendingDeleteNotePath;
+    pendingDeleteNotePath = null;
+    deleteConfirmArmed = false;
+    deleteDialog.close('delete');
+    if (targetPath) {
       void deleteNoteByPath(targetPath);
     }
+  });
+  deleteDialog.addEventListener('close', () => {
+    deleteDialog.returnValue = '';
+    pendingDeleteNotePath = null;
+    deleteConfirmArmed = false;
   });
 
   wireNoteContextMenu();
@@ -3532,10 +3594,13 @@ async function updatePreview(markdown: string): Promise<void> {
   // 5. Render Mermaid diagrams
   await renderMermaidBlocksInContainer(preview);
 
-  // 6. Wire collapsible headings & Table of Contents in Read view
+  // 6. Syntax-highlight fenced code blocks
+  await highlightCodeBlocksInContainer(preview);
+
+  // 7. Wire collapsible headings & Table of Contents in Read view
   setupReadHeadingsAndToc(preview);
 
-  // 7. Re-apply in-note find highlights if find bar is open
+  // 8. Re-apply in-note find highlights if find bar is open
   inNoteFind.refreshReadHighlightsIfOpen();
 }
 
@@ -5258,7 +5323,7 @@ function wireEditorPane(activeNote: Note | null): void {
     renderNoteListOnly();
   });
   document.getElementById('delete-note-btn')?.addEventListener('click', () => {
-    openDeleteDialog();
+    void openDeleteDialog();
   });
 
   const getActivePathDisplay = () => getSelectedNote()?.pathDisplay ?? activeNote.pathDisplay;
@@ -6243,19 +6308,55 @@ window.addEventListener('focus', () => {
   }
 });
 
-function normalizeCachedNotes(cached: Note[]): Note[] {
-  return cached.map((n) => {
-    if (typeof n.title === 'string' && typeof n.snippet === 'string' && Array.isArray(n.tags)) {
+const TAG_EXTRACTION_VERSION = '2';
+
+function needsCachedTagRefresh(scope: 'dropbox' | 'gdrive'): boolean {
+  try {
+    return localStorage.getItem(`dropbox_bear_tag_version:${scope}`) !== TAG_EXTRACTION_VERSION;
+  } catch {
+    return false;
+  }
+}
+
+function markCachedTagRefreshed(scope: 'dropbox' | 'gdrive'): void {
+  try {
+    localStorage.setItem(`dropbox_bear_tag_version:${scope}`, TAG_EXTRACTION_VERSION);
+  } catch {
+    // Ignore storage failures
+  }
+}
+
+function normalizeCachedNotes(
+  cached: Note[],
+  recomputeTags = false,
+): { notes: Note[]; changed: Note[] } {
+  const changed: Note[] = [];
+  const notes = cached.map((n) => {
+    const hasMeta =
+      typeof n.title === 'string' && typeof n.snippet === 'string' && Array.isArray(n.tags);
+    if (hasMeta && !recomputeTags) {
       return n;
     }
-    const title = extractNoteTitle(n.content, n.name);
-    return {
+    const title = hasMeta ? n.title : extractNoteTitle(n.content, n.name);
+    const snippet = hasMeta ? n.snippet : extractNoteSnippet(n.content, title, n.name);
+    const nextTags = extractTags(n.content, n.name);
+    const tagsDiffer =
+      !Array.isArray(n.tags) ||
+      n.tags.length !== nextTags.length ||
+      n.tags.some((t, i) => t !== nextTags[i]);
+    if (hasMeta && !tagsDiffer) {
+      return n;
+    }
+    const updated: Note = {
       ...n,
       title,
-      snippet: extractNoteSnippet(n.content, title, n.name),
-      tags: extractTags(n.content, n.name),
+      snippet,
+      tags: nextTags,
     };
+    changed.push(updated);
+    return updated;
   });
+  return { notes, changed };
 }
 
 async function hydrateDriveFromCache(): Promise<void> {
@@ -6263,22 +6364,38 @@ async function hydrateDriveFromCache(): Promise<void> {
     loadCachedDriveNotes(state.gdriveFolderId),
     loadCachedDriveFolders(state.gdriveFolderId),
   ]);
-  state.notes = normalizeCachedNotes(cachedNotes);
+  const refreshTags = needsCachedTagRefresh('gdrive');
+  const { notes, changed } = normalizeCachedNotes(cachedNotes, refreshTags);
+  state.notes = notes;
   state.folders = cachedFolders;
   syncNoteIndex();
   state.selectedNotePath = null;
+  if (refreshTags) {
+    if (changed.length > 0) {
+      void saveCachedDriveNotes(notes, state.gdriveFolderId, cachedFolders);
+    }
+    markCachedTagRefreshed('gdrive');
+  }
 }
 
 async function enterDropboxSession(): Promise<void> {
   state.mode = 'dropbox';
   state.pendingLocalFolderName = null;
   void clearRememberedLocalFolder();
-  // Hydrate from IndexedDB cache immediately; only recompute derived fields if missing
+  // Hydrate from IndexedDB cache immediately; recompute tags once when parser version changes
   const cached = await loadCachedNotes();
-  state.notes = normalizeCachedNotes(cached);
+  const refreshTags = needsCachedTagRefresh('dropbox');
+  const { notes, changed } = normalizeCachedNotes(cached, refreshTags);
+  state.notes = notes;
   syncNoteIndex();
   state.selectedNotePath = null;
   renderApp();
+  if (refreshTags) {
+    if (changed.length > 0) {
+      void syncCachedNotes(changed, []);
+    }
+    markCachedTagRefreshed('dropbox');
+  }
 
   // Fetch account info & run live Dropbox sync in parallel
   getCurrentAccount()

@@ -19,6 +19,7 @@ import {
   type LocalAiSettings,
 } from './local-ai';
 import { safeSetHTML } from './sanitize';
+import { highlightCodeBlocksInContainer } from './syntax-highlight';
 import type { Note } from './types';
 
 export interface LocalAiPanelCallbacks {
@@ -374,13 +375,17 @@ export class LocalAiPanelController {
       return;
     }
     const rawHtml = marked.parse(content, { async: false }) as string;
-    safeSetHTML(el, rawHtml);
-    if (streaming) {
-      const cursor = document.createElement('span');
-      cursor.className = 'ai-stream-cursor';
-      cursor.setAttribute('aria-hidden', 'true');
-      el.appendChild(cursor);
-    }
+    void safeSetHTML(el, rawHtml).then(() => {
+      if (!el.isConnected) return;
+      if (streaming) {
+        const cursor = document.createElement('span');
+        cursor.className = 'ai-stream-cursor';
+        cursor.setAttribute('aria-hidden', 'true');
+        el.appendChild(cursor);
+      } else {
+        void highlightCodeBlocksInContainer(el);
+      }
+    });
   }
 
   private renderMessageHtml(msg: AiChatMessage): string {

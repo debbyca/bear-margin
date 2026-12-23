@@ -20,12 +20,12 @@ import { Tag, tags as lezerTags } from '@lezer/highlight';
 import { GFM, type DelimiterType, type MarkdownConfig } from '@lezer/markdown';
 import { createEmbedElement, extractStandaloneEmbed, type EmbedInfo } from './embeds';
 import { getCachedMermaidSvg, renderMermaidSvg } from './mermaid-render';
+import { codeHighlightStyle, resolveCodeLanguage } from './syntax-highlight';
 import { openExternalUrl } from './tauri-oauth';
 import { isActiveThemeDark } from './themes';
 
 const highlightTag = Tag.define();
 const HighlightDelim: DelimiterType = { resolve: 'Highlight', mark: 'HighlightMark' };
-const PUNCTUATION_RE = /[\p{P}\p{S}]/u;
 
 const HighlightExtension: MarkdownConfig = {
   defineNodes: [
@@ -45,19 +45,13 @@ const HighlightExtension: MarkdownConfig = {
         ) {
           return -1;
         }
-        const before = cx.slice(pos - 1, pos);
-        const after = cx.slice(pos + 2, pos + 3);
+        const before = pos > cx.offset ? cx.slice(pos - 1, pos) : '';
+        const after = pos + 2 < cx.end ? cx.slice(pos + 2, pos + 3) : '';
         const sBefore = /\s|^$/.test(before);
         const sAfter = /\s|^$/.test(after);
-        const pBefore = PUNCTUATION_RE.test(before);
-        const pAfter = PUNCTUATION_RE.test(after);
-        return cx.addDelimiter(
-          HighlightDelim,
-          pos,
-          pos + 2,
-          !sAfter && (!pAfter || sBefore || pBefore),
-          !sBefore && (!pBefore || sAfter || pAfter),
-        );
+        // Only disallow whitespace immediately inside ==...== so highlights adjacent
+        // to CJK punctuation (e.g. ==出発（しゅっ‐ぱつ）==したので) parse reliably.
+        return cx.addDelimiter(HighlightDelim, pos, pos + 2, !sAfter, !sBefore);
       },
       after: 'Emphasis',
     },
@@ -1120,8 +1114,12 @@ export class BearEditor {
             ...defaultKeymap,
             ...historyKeymap,
           ]),
-          markdown({ extensions: [GFM, HighlightExtension] }),
+          markdown({
+            codeLanguages: resolveCodeLanguage,
+            extensions: [GFM, HighlightExtension],
+          }),
           syntaxHighlighting(rawHighlightStyle),
+          syntaxHighlighting(codeHighlightStyle),
           findHighlightField,
           EditorView.lineWrapping,
           ...(options.placeholder ? [placeholder(options.placeholder)] : []),

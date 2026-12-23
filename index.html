@@ -162,16 +162,16 @@
     </dialog>
 
     <!-- Delete Confirmation Dialog -->
-    <dialog id="delete-dialog" aria-labelledby="delete-title">
+    <dialog id="delete-dialog" aria-labelledby="delete-title" aria-describedby="delete-message">
       <div class="dialog-header">
         <h1 id="delete-title">Delete note?</h1>
       </div>
       <div class="dialog-body">
         <p id="delete-message">This will delete the Markdown file from your Dropbox folder.</p>
-        <form method="dialog" class="dialog-actions">
-          <button type="submit" value="cancel" class="btn-secondary" autofocus>Cancel</button>
-          <button type="submit" value="delete" class="btn-danger">Delete</button>
-        </form>
+        <div class="dialog-actions">
+          <button type="button" id="delete-cancel-btn" class="btn-secondary" autofocus>Cancel</button>
+          <button type="button" id="delete-confirm-btn" class="btn-danger">Delete</button>
+        </div>
       </div>
     </dialog>
 
