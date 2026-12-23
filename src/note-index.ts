@@ -7,6 +7,11 @@ import {
   type NoteChildrenSummary,
   normalizePath,
 } from './nested-notes';
+import {
+  matchesParsedNoteQuery,
+  parseSearchQuery,
+  type ParsedSearchQuery,
+} from './search';
 import { buildTagTree, isCanvasFile } from './tags';
 import type { FilterSelection, Note, SortOrder, TagNode } from './types';
 import {
@@ -382,13 +387,13 @@ export class NoteIndex {
     pinnedNotes: Set<string>,
     statusFilter: 'all' | 'active' | 'completed' = 'all',
   ): ProjectSummary[] {
-    const q = searchQuery.trim().toLowerCase();
+    const parsed = parseSearchQuery(searchQuery);
     const matched: Array<{ meta: IndexedMeta; summary: ProjectSummary }> = [];
 
     for (const note of this.notes) {
       const meta = this.byPath.get(note.pathLower);
       if (!meta || !meta.tokens.isProject) continue;
-      if (q && !this.matchesQuery(meta, q)) continue;
+      if (!parsed.isEmpty && !this.matchesQuery(meta, parsed)) continue;
       const summary = this.buildProjectSummary(meta);
       const isComplete = summary.totalTasks > 0 && summary.doneTasks === summary.totalTasks;
       if (statusFilter === 'active' && isComplete) continue;
@@ -522,7 +527,7 @@ export class NoteIndex {
     pinnedNotes: Set<string>,
     starredNotes: Set<string>,
   ): Note[] {
-    const q = searchQuery.trim().toLowerCase();
+    const parsed = parseSearchQuery(searchQuery);
     const tagTarget = filter.kind === 'tag' ? filter.tag.toLowerCase() : '';
     const tagPrefix = tagTarget ? `${tagTarget}/` : '';
 
@@ -533,7 +538,7 @@ export class NoteIndex {
       for (const p of starredNotes) {
         const meta = this.byPath.get(p);
         if (!meta) continue;
-        if (q && !this.matchesQuery(meta, q)) continue;
+        if (!parsed.isEmpty && !this.matchesQuery(meta, parsed)) continue;
         matched.push(meta);
       }
     } else {
@@ -556,7 +561,7 @@ export class NoteIndex {
           if (!tagOk) continue;
         }
 
-        if (q && !this.matchesQuery(meta, q)) continue;
+        if (!parsed.isEmpty && !this.matchesQuery(meta, parsed)) continue;
         matched.push(meta);
       }
     }
@@ -586,18 +591,21 @@ export class NoteIndex {
     return out;
   }
 
-  private matchesQuery(meta: IndexedMeta, q: string): boolean {
-    if (
-      meta.titleLower.includes(q) ||
-      meta.nameLower.includes(q) ||
-      meta.tagsJoinedLower.includes(q)
-    ) {
-      return true;
-    }
-    if (meta.contentLower === null) {
-      meta.contentLower = meta.note.content.toLowerCase();
-    }
-    return meta.contentLower.includes(q);
+  private matchesQuery(meta: IndexedMeta, parsed: ParsedSearchQuery): boolean {
+    return matchesParsedNoteQuery(
+      {
+        titleLower: meta.titleLower,
+        nameLower: meta.nameLower,
+        tagsLower: meta.tagsLower,
+        getContentLower: () => {
+          if (meta.contentLower === null) {
+            meta.contentLower = meta.note.content.toLowerCase();
+          }
+          return meta.contentLower;
+        },
+      },
+      parsed,
+    );
   }
 
   // ---------- O(1) Wikilink Resolution & Backlinks ----------

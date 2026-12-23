@@ -11,7 +11,7 @@ const ALLOWED_ELEMENTS = [
 
 const ALLOWED_ATTRIBUTES = [
   'id', 'href', 'title', 'alt', 'src', 'class',
-  'type', 'checked', 'disabled',
+  'type', 'checked', 'disabled', 'start',
   'target', 'rel',
 ];
 

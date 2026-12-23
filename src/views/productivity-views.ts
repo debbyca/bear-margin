@@ -13,6 +13,14 @@ import {
   todayPlainDate,
 } from '../plain-date';
 import { safeSetHTML } from '../sanitize';
+import {
+  highlightTextHtml,
+  orderTagsForSearch,
+  parseSearchQuery,
+  renderHighlightedTagHtml,
+  tagMatchesExclude,
+  tagMatchesInclude,
+} from '../search';
 import type { Note, SortOrder } from '../types';
 import type {
   CalendarSpan,
@@ -186,6 +194,7 @@ export function buildMiniCalendarHtml(
 export interface ProjectsListRenderOptions {
   projects: ProjectSummary[];
   selectedNotePath: string | null;
+  secondaryNotePath?: string | null;
   pinnedNotes: Set<string>;
   starredNotes: Set<string>;
   searchQuery: string;
@@ -194,7 +203,10 @@ export interface ProjectsListRenderOptions {
 }
 
 export function buildProjectsListHtml(opts: ProjectsListRenderOptions): string {
-  const { projects, selectedNotePath, pinnedNotes, starredNotes, searchQuery, sortOrder, statusFilter } = opts;
+  const { projects, selectedNotePath, secondaryNotePath = null, pinnedNotes, starredNotes, searchQuery, sortOrder, statusFilter } = opts;
+  const parsed = parseSearchQuery(searchQuery);
+  const activeParsed = parsed.isEmpty ? null : parsed;
+  const activeTerms = activeParsed ? activeParsed.includeTerms : [];
 
   const cardsHtml =
     projects.length === 0
@@ -211,32 +223,45 @@ export function buildProjectsListHtml(opts: ProjectsListRenderOptions): string {
       : projects
           .map((p) => {
             const isActive = p.note.pathLower === selectedNotePath;
+            const isSecondary = p.note.pathLower === secondaryNotePath;
             const isPinned = pinnedNotes.has(p.note.pathLower);
             const isStarred = starredNotes.has(p.note.pathLower);
             const openCount = p.openTasks + p.inProgressTasks + p.blockedTasks;
 
-            const parts: string[] = [];
+            const partsHtml: string[] = [];
             if (p.activeMilestone) {
-              parts.push(p.activeMilestone.label);
-              parts.push(p.activeMilestone.status);
-              parts.push(`Due ${formatShortDate(p.activeMilestone.targetDate)}`);
+              partsHtml.push(highlightTextHtml(p.activeMilestone.label, activeTerms));
+              partsHtml.push(escapeHtml(p.activeMilestone.status));
+              partsHtml.push(`Due ${escapeHtml(formatShortDate(p.activeMilestone.targetDate))}`);
             } else {
-              if (p.projectTags[0]) parts.push(`#${p.projectTags[0]}`);
+              const orderedProjTags = orderTagsForSearch(p.projectTags, activeParsed);
+              if (orderedProjTags[0]) {
+                const tagRes = renderHighlightedTagHtml(orderedProjTags[0], activeParsed);
+                partsHtml.push(
+                  tagRes.matched
+                    ? `<span class="search-tag-inline-match">${tagRes.html}</span>`
+                    : tagRes.html,
+                );
+              }
               if (p.totalTasks > 0) {
                 if (openCount === 0) {
-                  parts.push(`${p.doneTasks}/${p.totalTasks} done`);
+                  partsHtml.push(`${p.doneTasks}/${p.totalTasks} done`);
                 } else {
-                  parts.push(`${openCount} open ${openCount === 1 ? 'task' : 'tasks'}`);
+                  partsHtml.push(`${openCount} open ${openCount === 1 ? 'task' : 'tasks'}`);
                 }
               }
               if (p.targetDate) {
-                parts.push(`Due ${formatShortDate(p.targetDate)}`);
+                partsHtml.push(`Due ${escapeHtml(formatShortDate(p.targetDate))}`);
               }
             }
 
+            const sideBadgeHtml = isSecondary
+              ? `<span class="note-card-side-badge" title="Open to the side">Side</span>`
+              : '';
+
             const badges =
-              isPinned || isStarred
-                ? `<span class="note-card-badges">${
+              isPinned || isStarred || isSecondary
+                ? `<span class="note-card-badges">${sideBadgeHtml}${
                     isPinned
                       ? '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-label="Pinned"><path d="M16 3l5 5-4 4 1 6-5-5-6 6-1-1 6-6-5-5 6 1 4-4z"/></svg>'
                       : ''
@@ -247,20 +272,25 @@ export function buildProjectsListHtml(opts: ProjectsListRenderOptions): string {
                   }</span>`
                 : '';
 
+            const titleHtml =
+              activeTerms.length > 0
+                ? highlightTextHtml(p.note.title, activeTerms)
+                : escapeHtml(p.note.title);
+
             return `
               <div
                 role="button"
                 tabindex="0"
-                class="note-card project-card ${isActive ? 'active' : ''}"
+                class="note-card project-card ${isActive ? 'active' : ''} ${isSecondary ? 'is-secondary' : ''}"
                 data-project-path="${escapeHtml(p.note.pathLower)}"
               >
                 <div class="note-card-title-row">
-                  <div class="note-card-title">${escapeHtml(p.note.title)}</div>
+                  <div class="note-card-title">${titleHtml}</div>
                   ${badges}
                 </div>
                 <div class="project-card-sub">
                   ${renderPieProgressSvg(p.percent, 17)}
-                  <span class="project-card-meta-text">${escapeHtml(parts.join(' · ') || 'No tasks yet')}</span>
+                  <span class="project-card-meta-text">${partsHtml.join(' · ') || 'No tasks yet'}</span>
                 </div>
                 ${
                   p.totalTasks > 0
@@ -297,10 +327,12 @@ export function buildProjectsListHtml(opts: ProjectsListRenderOptions): string {
           id="search-input"
           class="search-input"
           type="search"
-          placeholder="Search projects..."
+          placeholder="Search projects or #tags..."
           value="${escapeHtml(searchQuery)}"
-          aria-label="Search projects"
+          aria-label="Search projects or tags"
+          autocomplete="off"
         />
+        <div id="search-tag-suggest" class="search-tag-suggest" role="listbox" aria-label="Tag suggestions" hidden></div>
       </div>
       <div class="filter-chip-row" role="group" aria-label="Project status filter">
         <button type="button" class="filter-chip ${statusFilter === 'all' ? 'active' : ''}" data-project-status="all">All</button>
@@ -364,7 +396,9 @@ export interface TasksListRenderOptions {
 export function buildTasksListHtml(opts: TasksListRenderOptions): string {
   const { tasks, selectedNotePath, searchQuery, filterMode } = opts;
   const todayIso = todayPlainDate();
-  const q = searchQuery.trim().toLowerCase();
+  const parsed = parseSearchQuery(searchQuery);
+  const activeParsed = parsed.isEmpty ? null : parsed;
+  const activeTerms = activeParsed ? activeParsed.includeTerms : [];
 
   const filtered = tasks.filter((t) => {
     if (filterMode === 'active' && t.status === 'done') return false;
@@ -373,13 +407,34 @@ export function buildTasksListHtml(opts: TasksListRenderOptions): string {
     if (filterMode === 'scheduled' && (!t.dueDate || t.status === 'done')) return false;
     if (filterMode === 'done' && t.status !== 'done') return false;
 
-    if (q) {
-      const match =
-        t.cleanText.toLowerCase().includes(q) ||
-        t.noteTitle.toLowerCase().includes(q) ||
-        t.tags.some((tg) => tg.toLowerCase().includes(q)) ||
-        (t.dueDate && t.dueDate.includes(q));
-      if (!match) return false;
+    if (activeParsed) {
+      const tagsLower = t.tags.map((tg) => tg.toLowerCase());
+      if (activeParsed.requireAnyTag && tagsLower.length === 0) return false;
+      for (const qTag of activeParsed.includeTags) {
+        if (!tagsLower.some((tg) => tagMatchesInclude(tg, qTag))) return false;
+      }
+      for (const qTag of activeParsed.excludeTags) {
+        if (tagsLower.some((tg) => tagMatchesExclude(tg, qTag))) return false;
+      }
+      const cleanLower = t.cleanText.toLowerCase();
+      const titleLower = t.noteTitle.toLowerCase();
+      const dueLower = t.dueDate ? t.dueDate.toLowerCase() : '';
+      for (const term of activeParsed.includeTerms) {
+        const hit =
+          cleanLower.includes(term) ||
+          titleLower.includes(term) ||
+          tagsLower.some((tg) => tg.includes(term)) ||
+          (dueLower && dueLower.includes(term));
+        if (!hit) return false;
+      }
+      for (const term of activeParsed.excludeTerms) {
+        const hit =
+          cleanLower.includes(term) ||
+          titleLower.includes(term) ||
+          tagsLower.some((tg) => tg.includes(term)) ||
+          (dueLower && dueLower.includes(term));
+        if (hit) return false;
+      }
     }
     return true;
   });
@@ -439,7 +494,7 @@ export function buildTasksListHtml(opts: TasksListRenderOptions): string {
            <div>
              <h2>No tasks found</h2>
              <p>${
-               q
+               activeParsed
                  ? 'Try a different search query.'
                  : 'Add <code>- [ ]</code>, <code>- [/]</code>, or <code>- [!]</code> tasks in any note.'
              }</p>
@@ -462,13 +517,25 @@ export function buildTasksListHtml(opts: TasksListRenderOptions): string {
                     : t.status === 'blocked'
                       ? '<span class="task-status-pill is-blocked" data-cycle-task="true">Blocked</span>'
                       : '';
-                const tagsHtml = t.tags
-                  .slice(0, 2)
-                  .map((tg) => `<span class="task-tag-pill">#${escapeHtml(tg)}</span>`)
+                const orderedTaskTags = orderTagsForSearch(t.tags, activeParsed);
+                const tagsHtml = orderedTaskTags
+                  .slice(0, activeParsed && activeParsed.includeTags.length > 0 ? 3 : 2)
+                  .map((tg) => {
+                    const r = renderHighlightedTagHtml(tg, activeParsed);
+                    return `<span class="task-tag-pill${r.matched ? ' is-search-match' : ''}">${r.html}</span>`;
+                  })
                   .join('');
                 const dueHtml = t.dueDate
                   ? `<span class="task-due-pill ${isOverdue ? 'is-overdue' : isToday ? 'is-today' : ''}">@${formatShortDate(t.dueDate)}</span>`
                   : '';
+                const taskTextHtml =
+                  activeTerms.length > 0
+                    ? highlightTextHtml(t.cleanText, activeTerms)
+                    : escapeHtml(t.cleanText);
+                const taskSourceHtml =
+                  activeTerms.length > 0
+                    ? highlightTextHtml(t.noteTitle, activeTerms)
+                    : escapeHtml(t.noteTitle);
 
                 return `
                   <div class="task-row ${t.status === 'done' ? 'is-done' : ''} ${isSelectedNote ? 'is-active-note' : ''}">
@@ -479,12 +546,12 @@ export function buildTasksListHtml(opts: TasksListRenderOptions): string {
                       data-open-task-path="${escapeHtml(t.notePathLower)}"
                       data-open-task-line="${t.lineNumber}"
                     >
-                      <span class="task-row-text">${escapeHtml(t.cleanText)}</span>
+                      <span class="task-row-text">${taskTextHtml}</span>
                       <span class="task-row-meta">
                         ${statusBadge}
                         ${dueHtml}
                         ${tagsHtml}
-                        <span class="task-source-label">${escapeHtml(t.noteTitle)}</span>
+                        <span class="task-source-label">${taskSourceHtml}</span>
                       </span>
                     </button>
                   </div>
@@ -513,10 +580,12 @@ export function buildTasksListHtml(opts: TasksListRenderOptions): string {
           id="search-input"
           class="search-input"
           type="search"
-          placeholder="Search tasks..."
+          placeholder="Search tasks or #tags..."
           value="${escapeHtml(searchQuery)}"
-          aria-label="Search tasks"
+          aria-label="Search tasks or tags"
+          autocomplete="off"
         />
+        <div id="search-tag-suggest" class="search-tag-suggest" role="listbox" aria-label="Tag suggestions" hidden></div>
       </div>
       <div class="filter-chip-row" role="group" aria-label="Task status filter">
         <button type="button" class="filter-chip ${filterMode === 'active' ? 'active' : ''}" data-task-filter="active">Active</button>
@@ -1220,13 +1289,27 @@ export function buildFlashcardsDecksHtml(
   decks: FlashcardDeck[],
   study: FlashcardStudyState,
 ): string {
-  const q = study.searchQuery.trim().toLowerCase();
-  const filtered = decks.filter(
-    (d) =>
-      !q ||
-      d.title.toLowerCase().includes(q) ||
-      d.deckTag.toLowerCase().includes(q),
-  );
+  const parsed = parseSearchQuery(study.searchQuery);
+  const activeParsed = parsed.isEmpty ? null : parsed;
+  const activeTerms = activeParsed ? activeParsed.includeTerms : [];
+  const filtered = decks.filter((d) => {
+    if (!activeParsed) return true;
+    const tagLower = d.deckTag.toLowerCase();
+    const titleLower = d.title.toLowerCase();
+    for (const qTag of activeParsed.includeTags) {
+      if (!tagMatchesInclude(tagLower, qTag)) return false;
+    }
+    for (const qTag of activeParsed.excludeTags) {
+      if (tagMatchesExclude(tagLower, qTag)) return false;
+    }
+    for (const term of activeParsed.includeTerms) {
+      if (!titleLower.includes(term) && !tagLower.includes(term)) return false;
+    }
+    for (const term of activeParsed.excludeTerms) {
+      if (titleLower.includes(term) || tagLower.includes(term)) return false;
+    }
+    return true;
+  });
 
   const cardsHtml =
     filtered.length === 0
@@ -1234,7 +1317,7 @@ export function buildFlashcardsDecksHtml(
            <div>
              <h2>No flashcard decks</h2>
              <p>${
-               q
+               activeParsed
                  ? 'No matching decks found.'
                  : 'Add <code>#cards/deck-name</code> and <code>Front :: Back</code> lines, <code>?</code> blocks, or 2-column tables to any note.'
              }</p>
@@ -1246,6 +1329,11 @@ export function buildFlashcardsDecksHtml(
             const total = deck.cards.length;
             const reviewed = deck.cards.filter((c) => study.reviewedIds.has(c.id)).length;
             const pct = total > 0 ? Math.round((reviewed / total) * 100) : 0;
+            const titleHtml =
+              activeTerms.length > 0
+                ? highlightTextHtml(deck.title, activeTerms)
+                : escapeHtml(deck.title);
+            const deckTagRes = renderHighlightedTagHtml(deck.deckTag, activeParsed);
 
             return `
               <div
@@ -1255,11 +1343,11 @@ export function buildFlashcardsDecksHtml(
                 data-deck-id="${escapeHtml(deck.id)}"
               >
                 <div class="note-card-title-row">
-                  <div class="note-card-title">${escapeHtml(deck.title)}</div>
+                  <div class="note-card-title">${titleHtml}</div>
                 </div>
                 <div class="deck-card-sub">
                   ${renderPieProgressSvg(pct, 16)}
-                  <span class="project-card-meta-text">#${escapeHtml(deck.deckTag)} · ${total} ${total === 1 ? 'card' : 'cards'} · ${reviewed} reviewed</span>
+                  <span class="project-card-meta-text">${deckTagRes.html} · ${total} ${total === 1 ? 'card' : 'cards'} · ${reviewed} reviewed</span>
                 </div>
               </div>
             `;
@@ -1283,10 +1371,12 @@ export function buildFlashcardsDecksHtml(
           id="search-input"
           class="search-input"
           type="search"
-          placeholder="Search decks..."
+          placeholder="Search decks or #tags..."
           value="${escapeHtml(study.searchQuery)}"
-          aria-label="Search decks"
+          aria-label="Search decks or tags"
+          autocomplete="off"
         />
+        <div id="search-tag-suggest" class="search-tag-suggest" role="listbox" aria-label="Tag suggestions" hidden></div>
       </div>
     </div>
     <div id="sync-banner" class="sync-banner" hidden>

@@ -31,7 +31,7 @@ function formatToolError(err: unknown) {
 function buildServer(): McpServer {
   const server = new McpServer({
     name: 'antler-notes',
-    version: '1.3.1',
+    version: '1.4.0',
   });
 
   server.tool(

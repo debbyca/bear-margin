@@ -21,7 +21,7 @@ export default async (req: Request, _context: Context): Promise<Response> => {
     openapi: '3.1.0',
     info: {
       title: 'Antler Notes API',
-      version: '1.3.1',
+      version: '1.4.0',
       description:
         'REST API for listing, searching, reading, creating, updating, and appending to Markdown notes stored in Dropbox.',
     },

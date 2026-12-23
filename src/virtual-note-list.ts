@@ -1,4 +1,12 @@
 import { buildThreadedNoteTree, type ThreadedNoteItem } from './nested-notes';
+import {
+  buildSearchSnippet,
+  highlightTextHtml,
+  orderTagsForSearch,
+  parseSearchQuery,
+  type ParsedSearchQuery,
+  renderHighlightedTagHtml,
+} from './search';
 import { isCanvasFile, isTextFile } from './tags';
 import type { Note } from './types';
 
@@ -20,6 +28,7 @@ export interface VirtualNoteListCallbacks {
 
 export interface VirtualNoteListState {
   selectedNotePath: string | null;
+  secondaryNotePath: string | null;
   expandedThreads: Set<string>;
   pinnedNotes: Set<string>;
   starredNotes: Set<string>;
@@ -106,21 +115,47 @@ function flattenThreadedTree(
   return rows;
 }
 
-function renderRowHtml(row: FlatNoteRow, listState: VirtualNoteListState): string {
+function renderRowHtml(
+  row: FlatNoteRow,
+  listState: VirtualNoteListState,
+  parsedQuery: ParsedSearchQuery | null,
+): string {
   const { item, depth, isExpanded } = row;
   const { note, totalDescendants } = item;
   const isActive = note.pathLower === listState.selectedNotePath;
+  const isSecondary = note.pathLower === listState.secondaryNotePath;
   const isPinned = listState.pinnedNotes.has(note.pathLower);
   const isStarred = listState.starredNotes.has(note.pathLower);
   const isCanvas = isCanvasFile(note.name);
   const isTxt = isTextFile(note.name);
   const hasChildren = totalDescendants > 0;
 
-  const tagBadges = note.tags
-    .slice(0, 2)
-    .map((t) => `<span class="note-card-tag">#${escapeHtml(t)}</span>`)
+  const activeTerms = parsedQuery && !parsedQuery.isEmpty ? parsedQuery.includeTerms : [];
+  const orderedTags = orderTagsForSearch(note.tags, parsedQuery);
+  const visibleTagLimit = parsedQuery && !parsedQuery.isEmpty && parsedQuery.includeTags.length > 0 ? 3 : 2;
+  const tagBadges = orderedTags
+    .slice(0, visibleTagLimit)
+    .map((t) => {
+      const rendered = renderHighlightedTagHtml(t, parsedQuery);
+      return `<span class="note-card-tag${rendered.matched ? ' is-search-match' : ''}">${rendered.html}</span>`;
+    })
     .join('');
-  const extraCount = note.tags.length > 2 ? `<span>+${note.tags.length - 2}</span>` : '';
+  const extraCount =
+    orderedTags.length > visibleTagLimit
+      ? `<span>+${orderedTags.length - visibleTagLimit}</span>`
+      : '';
+
+  const titleHtml =
+    activeTerms.length > 0
+      ? highlightTextHtml(note.title, activeTerms)
+      : escapeHtml(note.title);
+
+  const rawSnippet = buildSearchSnippet(note, parsedQuery);
+  const snippetHtml = rawSnippet
+    ? activeTerms.length > 0
+      ? highlightTextHtml(rawSnippet, activeTerms)
+      : escapeHtml(rawSnippet)
+    : '';
 
   const chevronHtml = hasChildren
     ? `<button
@@ -138,9 +173,13 @@ function renderRowHtml(row: FlatNoteRow, listState: VirtualNoteListState): strin
     ? `<span class="note-card-inside-count">${totalDescendants} inside</span>`
     : '';
 
+  const sideBadgeHtml = isSecondary
+    ? `<span class="note-card-side-badge" title="Open to the side">Side</span>`
+    : '';
+
   const statusIcons =
-    isPinned || isStarred || isCanvas || isTxt || hasChildren
-      ? `<span class="note-card-badges">${insideCountHtml}${
+    isPinned || isStarred || isCanvas || isTxt || hasChildren || isSecondary
+      ? `<span class="note-card-badges">${sideBadgeHtml}${insideCountHtml}${
           isCanvas
             ? '<span class="note-card-kind-badge">Canvas</span>'
             : isTxt
@@ -164,15 +203,15 @@ function renderRowHtml(row: FlatNoteRow, listState: VirtualNoteListState): strin
       <div
         role="button"
         tabindex="0"
-        class="note-card ${isActive ? 'active' : ''} ${hasChildren ? 'has-children' : ''}"
+        class="note-card ${isActive ? 'active' : ''} ${isSecondary ? 'is-secondary' : ''} ${hasChildren ? 'has-children' : ''}"
         data-note-path="${escapeHtml(note.pathLower)}"
       >
         <div class="note-card-title-row">
           ${chevronHtml}
-          <div class="note-card-title">${escapeHtml(note.title)}</div>
+          <div class="note-card-title">${titleHtml}</div>
           ${statusIcons}
         </div>
-        ${note.snippet ? `<div class="note-card-snippet">${escapeHtml(note.snippet)}</div>` : ''}
+        ${snippetHtml ? `<div class="note-card-snippet">${snippetHtml}</div>` : ''}
         <div class="note-card-meta">
           <span>${formatRelativeDate(note.serverModified)}</span>
           ${tagBadges}
@@ -197,11 +236,13 @@ export class VirtualNoteList {
   private heightCache = new Map<string, number>();
   private listState: VirtualNoteListState = {
     selectedNotePath: null,
+    secondaryNotePath: null,
     expandedThreads: new Set(),
     pinnedNotes: new Set(),
     starredNotes: new Set(),
     searchQuery: '',
   };
+  private parsedQuery: ParsedSearchQuery | null = null;
 
   private sizerEl: HTMLDivElement;
   private windowEl: HTMLDivElement;
@@ -273,6 +314,8 @@ export class VirtualNoteList {
 
   setData(notes: Note[], nextState: VirtualNoteListState): void {
     this.listState = nextState;
+    const parsed = parseSearchQuery(nextState.searchQuery);
+    this.parsedQuery = parsed.isEmpty ? null : parsed;
 
     if (notes.length === 0) {
       this.rows = [];
@@ -359,7 +402,7 @@ export class VirtualNoteList {
     if (!existing) return;
 
     const template = document.createElement('template');
-    template.innerHTML = renderRowHtml(this.rows[idx], this.listState).trim();
+    template.innerHTML = renderRowHtml(this.rows[idx], this.listState, this.parsedQuery).trim();
     const replacement = template.content.firstElementChild;
     if (replacement) {
       existing.replaceWith(replacement);
@@ -454,7 +497,7 @@ export class VirtualNoteList {
 
     const chunks = new Array<string>(end - start);
     for (let i = start; i < end; i++) {
-      chunks[i - start] = renderRowHtml(this.rows[i], this.listState);
+      chunks[i - start] = renderRowHtml(this.rows[i], this.listState, this.parsedQuery);
     }
     this.windowEl.innerHTML = chunks.join('');
 

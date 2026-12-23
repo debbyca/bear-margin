@@ -1,4 +1,5 @@
 import type { BearEditor } from './bear-editor';
+import { findDocumentSearchRanges } from './search';
 
 export interface InNoteFindControllerOptions {
   getEditor: () => BearEditor | null;
@@ -14,6 +15,7 @@ interface ReadMatchRange {
 
 const HIGHLIGHT_ALL = 'in-note-find';
 const HIGHLIGHT_ACTIVE = 'in-note-find-active';
+const HIGHLIGHT_GLOBAL_SEARCH = 'global-search';
 
 function supportsCustomHighlights(): boolean {
   return (
@@ -36,6 +38,9 @@ export class InNoteFindController {
   private activeIndex = -1;
   private readMatches: ReadMatchRange[] = [];
   private fallbackMarks: HTMLElement[] = [];
+  private globalSearchTerms: string[] = [];
+  private globalFallbackMarks: HTMLElement[] = [];
+  private pendingScrollGlobal = false;
 
   constructor(opts: InNoteFindControllerOptions) {
     this.opts = opts;
@@ -63,6 +68,7 @@ export class InNoteFindController {
 
     this.isOpen = true;
     bar.hidden = false;
+    this.clearGlobalHighlights();
 
     const input = document.getElementById('in-note-find-input') as HTMLInputElement | null;
     if (input) {
@@ -85,6 +91,23 @@ export class InNoteFindController {
     if (restoreEditorFocus && !this.opts.isReadMode()) {
       this.opts.getEditor()?.focus();
     }
+    if (this.globalSearchTerms.length > 0) {
+      this.applyGlobalSearchHighlights(false);
+    }
+  }
+
+  /**
+   * Highlight global search terms (from the note list search box) inside the
+   * currently open note in Live, Source, and Read modes.
+   */
+  setGlobalSearchTerms(terms: string[], scrollToFirst = false): void {
+    this.globalSearchTerms = terms.filter((t) => t.length > 0);
+    this.pendingScrollGlobal = scrollToFirst && this.globalSearchTerms.length > 0;
+    if (this.isOpen) {
+      // In-note Cmd+F bar owns highlights while open
+      return;
+    }
+    this.applyGlobalSearchHighlights(scrollToFirst);
   }
 
   step(delta: 1 | -1): void {
@@ -164,6 +187,15 @@ export class InNoteFindController {
     } else {
       bar.hidden = true;
       this.clearHighlights();
+      if (this.globalSearchTerms.length > 0) {
+        if (!this.opts.isReadMode()) {
+          const shouldScroll = this.pendingScrollGlobal;
+          this.pendingScrollGlobal = false;
+          this.applyGlobalSearchHighlights(shouldScroll);
+        }
+      } else {
+        this.clearGlobalHighlights();
+      }
     }
   }
 
@@ -173,12 +205,156 @@ export class InNoteFindController {
   refreshReadHighlightsIfOpen(): void {
     if (this.isOpen && this.opts.isReadMode()) {
       this.runSearch(false);
+      return;
+    }
+    if (!this.isOpen && this.opts.isReadMode()) {
+      if (this.globalSearchTerms.length > 0) {
+        const shouldScroll = this.pendingScrollGlobal;
+        this.pendingScrollGlobal = false;
+        this.applyGlobalSearchHighlights(shouldScroll);
+      } else {
+        this.clearGlobalReadHighlights();
+      }
     }
   }
 
   private clearHighlights(): void {
     this.opts.getEditor()?.clearFind();
     this.clearReadHighlights();
+  }
+
+  private clearGlobalHighlights(): void {
+    this.opts.getEditor()?.clearSearchHighlights();
+    this.clearGlobalReadHighlights();
+  }
+
+  private clearGlobalReadHighlights(): void {
+    if (supportsCustomHighlights()) {
+      CSS.highlights.delete(HIGHLIGHT_GLOBAL_SEARCH);
+    }
+    if (this.globalFallbackMarks.length > 0) {
+      for (const mark of this.globalFallbackMarks) {
+        if (!mark.isConnected) continue;
+        const text = document.createTextNode(mark.textContent ?? '');
+        mark.replaceWith(text);
+      }
+      this.globalFallbackMarks = [];
+      this.opts.getReadPreviewEl()?.normalize();
+    }
+  }
+
+  private applyGlobalSearchHighlights(scrollToFirst: boolean): void {
+    if (this.globalSearchTerms.length === 0) {
+      this.clearGlobalHighlights();
+      return;
+    }
+
+    if (this.opts.isReadMode()) {
+      this.opts.getEditor()?.clearSearchHighlights();
+      this.applyGlobalReadHighlights(scrollToFirst);
+      return;
+    }
+
+    this.clearGlobalReadHighlights();
+    const editor = this.opts.getEditor();
+    if (!editor) return;
+    editor.setSearchHighlights(this.globalSearchTerms, scrollToFirst);
+  }
+
+  private applyGlobalReadHighlights(scrollToFirst: boolean): void {
+    this.clearGlobalReadHighlights();
+    const preview = this.opts.getReadPreviewEl();
+    if (!preview || this.globalSearchTerms.length === 0) return;
+
+    const walker = document.createTreeWalker(preview, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        const parent = node.parentElement;
+        if (!parent) return NodeFilter.FILTER_REJECT;
+        const tag = parent.tagName;
+        if (tag === 'SCRIPT' || tag === 'STYLE' || parent.closest('svg')) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return node.nodeValue && node.nodeValue.length > 0
+          ? NodeFilter.FILTER_ACCEPT
+          : NodeFilter.FILTER_SKIP;
+      },
+    });
+
+    const textNodes: Text[] = [];
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      textNodes.push(n as Text);
+    }
+
+    if (supportsCustomHighlights()) {
+      const ranges: Range[] = [];
+      let firstMatchNode: Text | null = null;
+      let firstMatchRange: Range | null = null;
+      for (const textNode of textNodes) {
+        const raw = textNode.nodeValue ?? '';
+        const hits = findDocumentSearchRanges(raw, this.globalSearchTerms);
+        for (const hit of hits) {
+          const range = new Range();
+          range.setStart(textNode, hit.from);
+          range.setEnd(textNode, hit.to);
+          ranges.push(range);
+          if (!firstMatchRange) {
+            firstMatchRange = range;
+            firstMatchNode = textNode;
+          }
+        }
+      }
+      if (ranges.length > 0) {
+        const hl = new Highlight(...ranges);
+        hl.priority = 0;
+        CSS.highlights.set(HIGHLIGHT_GLOBAL_SEARCH, hl);
+
+        if (scrollToFirst && firstMatchRange) {
+          const parentEl = firstMatchNode?.parentElement;
+          if (parentEl && this.opts.onExpandReadSectionForElement) {
+            this.opts.onExpandReadSectionForElement(parentEl);
+          }
+          const scroller = preview.closest<HTMLElement>('.preview-pane');
+          const rect = firstMatchRange.getBoundingClientRect();
+          if (scroller && rect.height > 0) {
+            const sRect = scroller.getBoundingClientRect();
+            const targetTop =
+              scroller.scrollTop + (rect.top - sRect.top) - sRect.height / 2 + rect.height / 2;
+            scroller.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+          } else {
+            parentEl?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }
+        }
+      }
+      return;
+    }
+
+    // Fallback: wrap matched text in <mark> elements
+    const marks: HTMLElement[] = [];
+    for (const textNode of textNodes) {
+      const raw = textNode.nodeValue ?? '';
+      const hits = findDocumentSearchRanges(raw, this.globalSearchTerms);
+      if (hits.length === 0) continue;
+
+      const frag = document.createDocumentFragment();
+      let last = 0;
+      for (const hit of hits) {
+        if (hit.from > last) frag.append(raw.slice(last, hit.from));
+        const mark = document.createElement('mark');
+        mark.className = 'global-search-mark';
+        mark.textContent = raw.slice(hit.from, hit.to);
+        frag.append(mark);
+        marks.push(mark);
+        last = hit.to;
+      }
+      if (last < raw.length) frag.append(raw.slice(last));
+      textNode.replaceWith(frag);
+    }
+
+    this.globalFallbackMarks = marks;
+    if (scrollToFirst && marks[0]) {
+      this.opts.onExpandReadSectionForElement?.(marks[0]);
+      marks[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
   }
 
   private clearReadHighlights(): void {

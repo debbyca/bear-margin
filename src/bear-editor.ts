@@ -20,6 +20,8 @@ import { Tag, tags as lezerTags } from '@lezer/highlight';
 import { GFM, type DelimiterType, type MarkdownConfig } from '@lezer/markdown';
 import { createEmbedElement, extractStandaloneEmbed, type EmbedInfo } from './embeds';
 import { getCachedMermaidSvg, renderMermaidSvg } from './mermaid-render';
+import { orderedListExtension } from './ordered-list';
+import { findDocumentSearchRanges } from './search';
 import { codeHighlightStyle, resolveCodeLanguage } from './syntax-highlight';
 import { openExternalUrl } from './tauri-oauth';
 import { isActiveThemeDark } from './themes';
@@ -1074,6 +1076,50 @@ const findHighlightField = StateField.define<FindFieldState>({
   provide: (f) => EditorView.decorations.from(f, (v) => v.decorations),
 });
 
+const setSearchHighlightsEffect = StateEffect.define<string[]>();
+
+interface SearchHighlightFieldState {
+  terms: string[];
+  matches: Array<{ from: number; to: number }>;
+  decorations: DecorationSet;
+}
+
+function buildSearchDecorations(matches: Array<{ from: number; to: number }>): DecorationSet {
+  if (matches.length === 0) return Decoration.none;
+  const decos: Range<Decoration>[] = [];
+  for (const m of matches) {
+    decos.push(Decoration.mark({ class: 'cm-search-match' }).range(m.from, m.to));
+  }
+  return Decoration.set(decos, true);
+}
+
+const searchHighlightField = StateField.define<SearchHighlightFieldState>({
+  create() {
+    return { terms: [], matches: [], decorations: Decoration.none };
+  },
+  update(value, tr) {
+    let nextTerms = value.terms;
+    let termsChanged = false;
+    for (const eff of tr.effects) {
+      if (eff.is(setSearchHighlightsEffect)) {
+        nextTerms = eff.value;
+        termsChanged = true;
+      }
+    }
+    if (!termsChanged && !tr.docChanged) return value;
+    if (nextTerms.length === 0) {
+      return { terms: [], matches: [], decorations: Decoration.none };
+    }
+    const matches = findDocumentSearchRanges(tr.state.doc.toString(), nextTerms);
+    return {
+      terms: nextTerms,
+      matches,
+      decorations: buildSearchDecorations(matches),
+    };
+  },
+  provide: (f) => EditorView.decorations.from(f, (v) => v.decorations),
+});
+
 export interface BearEditorOptions {
   parent: HTMLElement;
   doc: string;
@@ -1107,6 +1153,7 @@ export class BearEditor {
         selection: { anchor: initialAnchor },
         extensions: [
           history(),
+          orderedListExtension(),
           keymap.of([
             { key: 'Mod-Shift-h', run: toggleInlineWrap('==') },
             { key: 'Mod-Shift-x', run: toggleInlineWrap('~~') },
@@ -1115,11 +1162,13 @@ export class BearEditor {
             ...historyKeymap,
           ]),
           markdown({
+            addKeymap: false,
             codeLanguages: resolveCodeLanguage,
             extensions: [GFM, HighlightExtension],
           }),
           syntaxHighlighting(rawHighlightStyle),
           syntaxHighlighting(codeHighlightStyle),
+          searchHighlightField,
           findHighlightField,
           EditorView.lineWrapping,
           ...(options.placeholder ? [placeholder(options.placeholder)] : []),
@@ -1248,6 +1297,28 @@ export class BearEditor {
     if (!prev.spec.query) return;
     this.view.dispatch({
       effects: setFindEffect.of({ query: '', caseSensitive: prev.spec.caseSensitive, activeIndex: -1 }),
+    });
+  }
+
+  setSearchHighlights(terms: string[], scrollToFirst = false): number {
+    this.view.dispatch({
+      effects: setSearchHighlightsEffect.of(terms),
+    });
+    const st = this.view.state.field(searchHighlightField);
+    if (scrollToFirst && st.matches.length > 0) {
+      const m = st.matches[0];
+      this.view.dispatch({
+        effects: EditorView.scrollIntoView(EditorSelection.range(m.from, m.to), { y: 'center' }),
+      });
+    }
+    return st.matches.length;
+  }
+
+  clearSearchHighlights(): void {
+    const prev = this.view.state.field(searchHighlightField);
+    if (prev.terms.length === 0) return;
+    this.view.dispatch({
+      effects: setSearchHighlightsEffect.of([]),
     });
   }
 
