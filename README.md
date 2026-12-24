@@ -193,6 +193,33 @@ See `.env.example` for the full list:
 
 ---
 
+## Installing on macOS
+
+### Option 1: Homebrew Cask (Apple Silicon)
+
+```bash
+brew tap debbyca/antler https://github.com/debbyca/bear-margin.git
+brew install --cask debbyca/antler/antler
+```
+
+*(Or, if you also mirror `Casks/antler.rb` in a `debbyca/homebrew-tap` repo, users can run `brew install --cask debbyca/tap/antler`.)*
+
+### Option 2: Direct `.dmg` Download
+
+Download `Antler_<version>_aarch64.dmg` from [GitHub Releases](https://github.com/debbyca/bear-margin/releases) and drag **Antler.app** into `/Applications`.
+
+### First Launch (Unsigned App)
+
+Antler is currently not signed with a paid Apple Developer ID certificate. If macOS Gatekeeper blocks it on first launch, clear the quarantine attribute once:
+
+```bash
+xattr -cr /Applications/Antler.app
+```
+
+*(Alternatively, open **System Settings → Privacy & Security** and click **Open Anyway**.)*
+
+---
+
 ## Compiling the Desktop App (Tauri 2)
 
 Antler uses **Tauri 2** (`src-tauri/`) with native dialog and filesystem plugins (`tauri-plugin-dialog`, `tauri-plugin-fs`) for direct local folder editing.
@@ -227,7 +254,13 @@ npx tauri build
 
 `tauri build` automatically runs `npm run build` first, compiles the Rust binary in release mode, and generates native bundles under `src-tauri/target/release/bundle/`:
 - **macOS App Bundle:** `src-tauri/target/release/bundle/macos/Antler.app`
-- **macOS Disk Image:** `src-tauri/target/release/bundle/dmg/Antler_1.3.1_aarch64.dmg` (or `x64` on Intel Macs)
+- **macOS Disk Image:** `src-tauri/target/release/bundle/dmg/Antler_1.4.0_aarch64.dmg` (or `x64` on Intel Macs)
+
+To refresh [Casks/antler.rb](Casks/antler.rb) with the latest version and `.dmg` SHA-256 after a build:
+
+```bash
+npm run cask:update
+```
 
 ### Desktop OAuth Setup (Dropbox & Google Drive)
 

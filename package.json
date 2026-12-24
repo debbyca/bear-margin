@@ -8,7 +8,8 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "build:mac": "tauri build"
+    "build:mac": "tauri build",
+    "cask:update": "node scripts/update-cask.mjs"
   },
   "dependencies": {
     "@codemirror/commands": "^6.11.2",
