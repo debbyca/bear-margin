@@ -5,7 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Antler README</title>
   <style>
-    :root { color-scheme: light dark; }
+    :root {
+      color-scheme: light dark;
+      --table-border: #d0d7de;
+      --table-divider: #e6ebf1;
+      --table-header-bg: #f6f8fa;
+      --muted-text: #57606a;
+    }
     * { box-sizing: border-box; }
     body {
       margin: 0;
@@ -27,15 +33,52 @@
     nav a:hover { text-decoration: underline; }
     h1, h2, h3, h4 { line-height: 1.25; margin-top: 1.5em; }
     h1 { margin-top: 0; border-bottom: 1px solid #ddd; padding-bottom: .3em; }
-    h2 { border-bottom: 1px solid #eee; padding-bottom .3em; }
+    h2 { border-bottom: 1px solid #eee; padding-bottom: .3em; }
     a { color: #0969da; }
     code { background: #eff1f3; border-radius: 4px; padding: .2em .35em; }
     pre { overflow: auto; background: #1f2328; color: #f0f3f6; border-radius: 8px; padding: 16px; }
     pre code { background: transparent; color: inherit; padding: 0; }
-    table { width: 100%; border-collapse: collapse; margin: 1em 0; }
-    th, td { border: 1px solid #d0d7de; padding: 8px 12px; text-align: left; }
-    th { background: #f6f8fa; }
-    blockquote { margin-left: 0; padding-left: 16px; border-left: 4px solid #d0d7de; color: #57606a; }
+    .table-wrapper {
+      overflow-x: auto;
+      max-inline-size: 100%;
+      margin: 1em 0;
+      container-type: inline-size;
+    }
+    table { width: 100%; border-collapse: collapse; margin: 0; }
+    th, td {
+      border: 1px solid var(--table-border);
+      padding: 8px 12px;
+      text-align: left;
+      vertical-align: top;
+    }
+    th { background: var(--table-header-bg); font-weight: 600; }
+    td code { overflow-wrap: anywhere; }
+    @container (width < 560px) {
+      table, tbody, tr, td { display: block; width: 100%; }
+      thead { display: none; }
+      tr {
+        margin-block-end: 12px;
+        border: 1px solid var(--table-border);
+        border-radius: 6px;
+        overflow: hidden;
+      }
+      tr:last-child { margin-block-end: 0; }
+      td {
+        border: 0;
+        border-bottom: 1px solid var(--table-divider);
+        text-align: left !important;
+      }
+      td:last-child { border-bottom: 0; }
+      td::before {
+        content: attr(data-label);
+        display: block;
+        font-size: .78em;
+        font-weight: 600;
+        color: var(--muted-text);
+        margin-bottom: 2px;
+      }
+    }
+    blockquote { margin-left: 0; padding-left: 16px; border-left: 4px solid var(--table-border); color: var(--muted-text); }
     img { max-width: 100%; }
     hr { border: 0; border-top: 1px solid #ddd; }
     #error { color: #cf222e; }
@@ -44,10 +87,14 @@
       article { padding: 20px 18px; }
     }
     @media (prefers-color-scheme: dark) {
+      :root {
+        --table-border: #444;
+        --table-divider: #333;
+        --table-header-bg: #292929;
+        --muted-text: #9ca3af;
+      }
       body { background: #151515; color: #e6e6e6; }
       article { background: #1f1f1f; border-color: #3a3a3a; }
-      th { background: #292929; }
-      th, td { border-color: #444; }
       nav a, a { color: #58a6ff; }
       code { background: #303030; }
       h1 { border-bottom-color: #444; }
@@ -69,14 +116,17 @@
       .replace(/'/g, '&#039;');
 
     function inline(text) {
-      let out = escapeHtml(text);
+      const codeSpans = [];
+      let out = escapeHtml(text).replace(/`([^`]+)`/g, (_, code) => {
+        const index = codeSpans.push(`<code>${code}</code>`) - 1;
+        return `\u0000CODE${index}\u0000`;
+      });
       out = out.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, '<img src="$2" alt="$1">');
       out = out.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>');
-      out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
       out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
       out = out.replace(/~~([^~]+)~~/g, '<s>$1</s>');
       out = out.replace(/(^|[^*])\*([^*]+)\*(?!\*)/g, '$1<em>$2</em>');
-      return out;
+      return out.replace(/\u0000CODE(\d+)\u0000/g, (_, index) => codeSpans[Number(index)]);
     }
 
     function slug(text) {
@@ -84,24 +134,74 @@
         .replace(/[^\w\- ]/g, '').replace(/\s+/g, '-');
     }
 
-    function parseTable(lines, start) {
-      const cells = (line) => line.trim().replace(/^\||\|$/g, '').split('|').map((cell) => cell.trim());
-      if (start + 1 >= lines.length || !/^\s*\|?[\s:*=-]+\|[\s:*=-|]+$/.test(lines[start + 1])) return null;
-      const headers = cells(lines[start]);
+    function splitTableCells(line) {
+      let trimmed = line.trim();
+      if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+      if (trimmed.endsWith('|') && !/(?:^|[^\\])(?:\\\\)*\\\|$/.test(trimmed)) {
+        trimmed = trimmed.slice(0, -1);
+      }
+      const cells = [];
+      let current = '';
+      for (let idx = 0; idx < trimmed.length; idx++) {
+        if (trimmed[idx] === '\\' && trimmed[idx + 1] === '|') {
+          current += '|';
+          idx++;
+        } else if (trimmed[idx] === '|') {
+          cells.push(current.trim());
+          current = '';
+        } else {
+          current += trimmed[idx];
+        }
+      }
+      cells.push(current.trim());
+      return cells;
+    }
+
+    function parseTableAlignments(line, expectedCount) {
+      if (!line || !line.includes('|')) return null;
+      const cells = splitTableCells(line);
+      if (cells.length !== expectedCount || !cells.every((cell) => /^:?-{1,}:?$/.test(cell))) {
+        return null;
+      }
+      return cells.map((cell) => {
+        if (cell.startsWith(':') && cell.endsWith(':')) return 'center';
+        if (cell.endsWith(':')) return 'right';
+        if (cell.startsWith(':')) return 'left';
+        return '';
+      });
+    }
+
+    function isTableStart(lines, start) {
+      if (start + 1 >= lines.length || !lines[start].includes('|')) return false;
+      const headers = splitTableCells(lines[start]);
+      return headers.length > 0 && parseTableAlignments(lines[start + 1], headers.length) !== null;
+    }
+
+    function parseTable(lines, start, label) {
+      if (!isTableStart(lines, start)) return null;
+      const headers = splitTableCells(lines[start]);
+      const alignments = parseTableAlignments(lines[start + 1], headers.length);
+      const headerLabels = headers.map((cell) => cell.replace(/`([^`]+)`/g, '$1').replace(/[*~_]/g, '').trim());
       const rows = [];
       let i = start + 2;
-      while (i < lines.length && lines[i].includes('|') && lines[i].trim()) {
-        rows.push(cells(lines[i]));
+      while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
+        const row = splitTableCells(lines[i]);
+        while (row.length < headers.length) row.push('');
+        rows.push(row.slice(0, headers.length));
         i++;
       }
-      let html = '<table><thead><tr>' + headers.map((cell) => `<th>${inline(cell)}</th>`).join('') + '</tr></thead><tbody>';
-      html += rows.map((row) => '<tr>' + row.map((cell) => `<td>${inline(cell)}</td>`).join('') + '</tr>').join('');
-      return { html: html + '</tbody></table>', next: i };
+      const alignAttr = (idx) => alignments[idx] ? ` style="text-align:${alignments[idx]}"` : '';
+      let html = `<div class="table-wrapper" tabindex="0" role="region" aria-label="${escapeHtml(label || 'Data table')}"><table><thead><tr>`;
+      html += headers.map((cell, idx) => `<th scope="col"${alignAttr(idx)}>${inline(cell)}</th>`).join('');
+      html += '</tr></thead><tbody>';
+      html += rows.map((row) => '<tr>' + row.map((cell, idx) => `<td data-label="${escapeHtml(headerLabels[idx])}"${alignAttr(idx)}>${inline(cell)}</td>`).join('') + '</tr>').join('');
+      return { html: html + '</tbody></table></div>', next: i };
     }
 
     function render(markdown) {
       const lines = markdown.replace(/\r\n/g, '\n').split('\n');
       let html = '';
+      let currentHeading = '';
       let i = 0;
       while (i < lines.length) {
         const line = lines[i];
@@ -120,6 +220,7 @@
         const heading = line.match(/^(#{1,6})\s+(.+)$/);
         if (heading) {
           const level = heading[1].length;
+          currentHeading = heading[2].trim();
           const title = inline(heading[2]);
           html += `<h${level} id="${slug(heading[2])}">${title}</h${level}>`;
           i++;
@@ -131,13 +232,16 @@
         }
 
         if (line.includes('|')) {
-          const table = parseTable(lines, i);
+          const table = parseTable(lines, i, currentHeading);
           if (table) { html += table.html; i = table.next; continue; }
         }
 
         if (/^>\s?/.test(line)) {
           const quote = [];
-          while (i < lines.length && /^>\s?/.test(lines[i])) quote.push(lines[i].replace(/^>\s?/, '')); i++;
+          while (i < lines.length && /^>\s?/.test(lines[i])) {
+            quote.push(lines[i].replace(/^>\s?/, ''));
+            i++;
+          }
           html += `<blockquote>${render(quote.join('\n'))}</blockquote>`;
           continue;
         }
@@ -154,7 +258,7 @@
         }
 
         const paragraph = [line]; i++;
-        while (i < lines.length && lines[i].trim() && !/^#{1,6}\s/.test(lines[i]) && !/^```/.test(lines[i].trim()) && !/^>\s?/.test(lines[i]) && !/^\s*[-+*]\s+/.test(lines[i]) && !/^\s*\d+[.)]\s+/.test(lines[i])) {
+        while (i < lines.length && lines[i].trim() && !/^#{1,6}\s/.test(lines[i]) && !/^```/.test(lines[i].trim()) && !/^>\s?/.test(lines[i]) && !/^\s*[-+*]\s+/.test(lines[i]) && !/^\s*\d+[.)]\s+/.test(lines[i]) && !isTableStart(lines, i)) {
           paragraph.push(lines[i++]);
         }
         html += `<p>${inline(paragraph.join(' '))}</p>`;
