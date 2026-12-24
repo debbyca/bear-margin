@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Antler README</title>
+  <style>
+    :root { color-scheme: light dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+      line-height: 1.6;
+      background: #f7f7f5;
+      color: #242424;
+    }
+    main { max-width: 960px; margin: 0 auto; padding: 32px 24px 64px; }
+    article {
+      background: #fff;
+      border: 1px solid #ddd;
+      border-radius: 10px;
+      padding: 32px 48px;
+      box-shadow: 0 2px 10px rgba(0,0,0,.04);
+    }
+    nav { margin-bottom: 20px; }
+    nav a { color: #0969da; text-decoration: none; }
+    nav a:hover { text-decoration: underline; }
+    h1, h2, h3, h4 { line-height: 1.25; margin-top: 1.5em; }
+    h1 { margin-top: 0; border-bottom: 1px solid #ddd; padding-bottom: .3em; }
+    h2 { border-bottom: 1px solid #eee; padding-bottom .3em; }
+    a { color: #0969da; }
+    code { background: #eff1f3; border-radius: 4px; padding: .2em .35em; }
+    pre { overflow: auto; background: #1f2328; color: #f0f3f6; border-radius: 8px; padding: 16px; }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    table { width: 100%; border-collapse: collapse; margin: 1em 0; }
+    th, td { border: 1px solid #d0d7de; padding: 8px 12px; text-align: left; }
+    th { background: #f6f8fa; }
+    blockquote { margin-left: 0; padding-left: 16px; border-left: 4px solid #d0d7de; color: #57606a; }
+    img { max-width: 100%; }
+    hr { border: 0; border-top: 1px solid #ddd; }
+    #error { color: #cf222e; }
+    @media (max-width: 640px) {
+      main { padding: 16px 12px 32px; }
+      article { padding: 20px 18px; }
+    }
+    @media (prefers-color-scheme: dark) {
+      body { background: #151515; color: #e6e6e6; }
+      article { background: #1f1f1f; border-color: #3a3a3a; }
+      th { background: #292929; }
+      th, td { border-color: #444; }
+      nav a, a { color: #58a6ff; }
+      code { background: #303030; }
+      h1 { border-bottom-color: #444; }
+      h2 { border-bottom-color: #333; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <nav><a href="./">← Antler app</a></nav>
+    <article id="readme"><p>Loading README…</p></article>
+  </main>
+  <script>
+    const escapeHtml = (value) => value
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#039;');
+
+    function inline(text) {
+      let out = escapeHtml(text);
+      out = out.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, '<img src="$2" alt="$1">');
+      out = out.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>');
+      out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
+      out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+      out = out.replace(/~~([^~]+)~~/g, '<s>$1</s>');
+      out = out.replace(/(^|[^*])\*([^*]+)\*(?!\*)/g, '$1<em>$2</em>');
+      return out;
+    }
+
+    function slug(text) {
+      return text.toLowerCase().replace(/<[^>]+>/g, '').trim()
+        .replace(/[^\w\- ]/g, '').replace(/\s+/g, '-');
+    }
+
+    function parseTable(lines, start) {
+      const cells = (line) => line.trim().replace(/^\||\|$/g, '').split('|').map((cell) => cell.trim());
+      if (start + 1 >= lines.length || !/^\s*\|?[\s:*=-]+\|[\s:*=-|]+$/.test(lines[start + 1])) return null;
+      const headers = cells(lines[start]);
+      const rows = [];
+      let i = start + 2;
+      while (i < lines.length && lines[i].includes('|') && lines[i].trim()) {
+        rows.push(cells(lines[i]));
+        i++;
+      }
+      let html = '<table><thead><tr>' + headers.map((cell) => `<th>${inline(cell)}</th>`).join('') + '</tr></thead><tbody>';
+      html += rows.map((row) => '<tr>' + row.map((cell) => `<td>${inline(cell)}</td>`).join('') + '</tr>').join('');
+      return { html: html + '</tbody></table>', next: i };
+    }
+
+    function render(markdown) {
+      const lines = markdown.replace(/\r\n/g, '\n').split('\n');
+      let html = '';
+      let i = 0;
+      while (i < lines.length) {
+        const line = lines[i];
+        if (!line.trim()) { i++; continue; }
+
+        if (/^```/.test(line.trim())) {
+          const language = line.trim().slice(3).trim();
+          i++;
+          const code = [];
+          while (i < lines.length && !/^```/.test(lines[i].trim())) code.push(lines[i++]);
+          if (i < lines.length) i++;
+          html += `<pre><code${language ? ` class="language-${escapeHtml(language)}"` : ''}>${escapeHtml(code.join('\n'))}</code></pre>`;
+          continue;
+        }
+
+        const heading = line.match(/^(#{1,6})\s+(.+)$/);
+        if (heading) {
+          const level = heading[1].length;
+          const title = inline(heading[2]);
+          html += `<h${level} id="${slug(heading[2])}">${title}</h${level}>`;
+          i++;
+          continue;
+        }
+
+        if (/^(-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+          html += '<hr>'; i++; continue;
+        }
+
+        if (line.includes('|')) {
+          const table = parseTable(lines, i);
+          if (table) { html += table.html; i = table.next; continue; }
+        }
+
+        if (/^>\s?/.test(line)) {
+          const quote = [];
+          while (i < lines.length && /^>\s?/.test(lines[i])) quote.push(lines[i].replace(/^>\s?/, '')); i++;
+          html += `<blockquote>${render(quote.join('\n'))}</blockquote>`;
+          continue;
+        }
+
+        if (/^\s*[-+*]\s+/.test(line) || /^\s*\d+[.)]\s+/.test(line)) {
+          const ordered = /^\s*\d+[.)]\s+/.test(line);
+          const tag = ordered ? 'ol' : 'ul';
+          const items = [];
+          while (i < lines.length && (/^\s*[-+*]\s+/.test(lines[i]) || /^\s*\d+[.)]\s+/.test(lines[i]))) {
+            items.push(lines[i].replace(/^\s*(?:[-+*]|\d+[.)])\s+/, '')); i++;
+          }
+          html += `<${tag}>${items.map((item) => `<li>${inline(item)}</li>`).join('')}</${tag}>`;
+          continue;
+        }
+
+        const paragraph = [line]; i++;
+        while (i < lines.length && lines[i].trim() && !/^#{1,6}\s/.test(lines[i]) && !/^```/.test(lines[i].trim()) && !/^>\s?/.test(lines[i]) && !/^\s*[-+*]\s+/.test(lines[i]) && !/^\s*\d+[.)]\s+/.test(lines[i])) {
+          paragraph.push(lines[i++]);
+        }
+        html += `<p>${inline(paragraph.join(' '))}</p>`;
+      }
+      return html;
+    }
+
+    fetch('./README.md', { cache: 'no-store' })
+      .then((response) => {
+        if (!response.ok) throw new Error(`README.md returned HTTP ${response.status}`);
+        return response.text();
+      })
+      .then((markdown) => { document.getElementById('readme').innerHTML = render(markdown); })
+      .catch((error) => {
+        document.getElementById('readme').innerHTML = `<p id="error">Could not load README.md: ${escapeHtml(error.message)}</p>`;
+      });
+  </script>
+</body>
+</html>
