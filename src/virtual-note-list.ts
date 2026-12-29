@@ -7,7 +7,7 @@ import {
   type ParsedSearchQuery,
   renderHighlightedTagHtml,
 } from './search';
-import { isCanvasFile, isTextFile } from './tags';
+import { isCanvasFile, isCsvFile, isTextFile } from './tags';
 import type { Note } from './types';
 
 export interface FlatNoteRow {
@@ -127,6 +127,7 @@ function renderRowHtml(
   const isPinned = listState.pinnedNotes.has(note.pathLower);
   const isStarred = listState.starredNotes.has(note.pathLower);
   const isCanvas = isCanvasFile(note.name);
+  const isCsv = isCsvFile(note.name);
   const isTxt = isTextFile(note.name);
   const hasChildren = totalDescendants > 0;
 
@@ -178,13 +179,15 @@ function renderRowHtml(
     : '';
 
   const statusIcons =
-    isPinned || isStarred || isCanvas || isTxt || hasChildren || isSecondary
+    isPinned || isStarred || isCanvas || isCsv || isTxt || hasChildren || isSecondary
       ? `<span class="note-card-badges">${sideBadgeHtml}${insideCountHtml}${
           isCanvas
             ? '<span class="note-card-kind-badge">Canvas</span>'
-            : isTxt
-              ? '<span class="note-card-kind-badge">TXT</span>'
-              : ''
+            : isCsv
+              ? '<span class="note-card-kind-badge">CSV</span>'
+              : isTxt
+                ? '<span class="note-card-kind-badge">TXT</span>'
+                : ''
         }${
           isPinned
             ? '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-label="Pinned"><path d="M16 3l5 5-4 4 1 6-5-5-6 6-1-1 6-6-5-5 6 1 4-4z"/></svg>'

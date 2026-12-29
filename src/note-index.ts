@@ -27,7 +27,7 @@ import {
   type TimeBlock,
 } from './workspace-tokens';
 
-const EXT_RE = /\.(md|markdown|txt|canvas)$/i;
+const EXT_RE = /\.(md|markdown|txt|canvas|csv)$/i;
 const TITLE_COLLATOR = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
 
 interface IndexedMeta {

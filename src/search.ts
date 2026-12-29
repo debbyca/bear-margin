@@ -1,4 +1,4 @@
-import { isCanvasFile } from './tags';
+import { isCanvasFile, isCsvFile } from './tags';
 import type { Note, TagNode } from './types';
 
 export interface ParsedSearchQuery {
@@ -516,6 +516,15 @@ function cleanSnippetSegment(raw: string): string {
 }
 
 function extractPlainBodyForSnippet(note: Note): string {
+  if (isCsvFile(note.name)) {
+    return note.content
+      .replace(/^\uFEFF/, '')
+      .split(/\r?\n/)
+      .slice(0, 20)
+      .map((line) => line.replace(/"/g, '').split(',').map((c) => c.trim()).filter(Boolean).join(' · '))
+      .filter(Boolean)
+      .join(' | ');
+  }
   if (isCanvasFile(note.name)) {
     try {
       const parsed = JSON.parse(note.content) as {

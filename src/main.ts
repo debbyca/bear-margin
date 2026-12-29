@@ -7,6 +7,8 @@ import './styles.css';
 import { LocalAiPanelController } from './ai-panel';
 import { BearEditor, getCalloutMeta } from './bear-editor';
 import { CanvasEditor, getCanvasCounts } from './canvas-editor';
+import { CsvEditor } from './csv-editor';
+import { getCsvCounts } from './csv-formula';
 import { highlightCodeBlocksInContainer } from './syntax-highlight';
 import {
   clearCache,
@@ -107,6 +109,7 @@ import {
   extractNoteTitle,
   extractTags,
   isCanvasFile,
+  isCsvFile,
   isTextFile,
 } from './tags';
 import {
@@ -451,8 +454,10 @@ const INSIDE_PANEL_OPEN_KEY = 'dropbox_bear_inside_panel_open';
 const READ_TOC_COLLAPSED_KEY = 'dropbox_bear_read_toc_collapsed';
 let bearEditor: BearEditor | null = null;
 let canvasEditor: CanvasEditor | null = null;
+let csvEditor: CsvEditor | null = null;
 let sideBearEditor: BearEditor | null = null;
 let sideCanvasEditor: CanvasEditor | null = null;
+let sideCsvEditor: CsvEditor | null = null;
 let sideAutosaveTimer: number | null = null;
 let sideSavePromise: Promise<void> | null = null;
 let projectsContextAbortController: AbortController | null = null;
@@ -510,7 +515,7 @@ function collectAllWorkspaceTags(): string[] {
 
 function applyAiContentToActiveNote(nextContent: string): void {
   const active = getSelectedNote();
-  if (!active || isCanvasFile(active.name)) return;
+  if (!active || isCanvasFile(active.name) || isCsvFile(active.name)) return;
   const liveNote = applyNoteEdit(active.pathLower, nextContent);
   if (!liveNote) return;
   if (bearEditor && state.editorMode !== 'preview') {
@@ -548,7 +553,7 @@ const aiPanel = new LocalAiPanelController({
     if (state.showAiPane) toggleAiPane();
   },
 });
-let newFileKind: 'markdown' | 'text' | 'canvas' = 'markdown';
+let newFileKind: 'markdown' | 'text' | 'canvas' | 'csv' = 'markdown';
 let insidePanelOpen = (() => {
   try {
     return localStorage.getItem(INSIDE_PANEL_OPEN_KEY) !== 'false';
@@ -1028,6 +1033,9 @@ function refreshAfterSync(
   if (selectedContentChangedRemotely) {
     if (isCanvasFile(active.name) && state.editorMode !== 'source') {
       renderWorkspace();
+    } else if (isCsvFile(active.name) && state.editorMode !== 'source') {
+      if (csvEditor) csvEditor.setDoc(active.content);
+      else renderWorkspace();
     } else if (bearEditor) {
       bearEditor.setDoc(active.content);
     } else if (state.editorMode === 'preview') {
@@ -1119,9 +1127,11 @@ async function syncWithGoogleDrive(forceFull = false): Promise<void> {
 function downloadNoteAsFile(note: Note): void {
   const mime = isCanvasFile(note.name)
     ? 'application/json;charset=utf-8'
-    : isTextFile(note.name)
-      ? 'text/plain;charset=utf-8'
-      : 'text/markdown;charset=utf-8';
+    : isCsvFile(note.name)
+      ? 'text/csv;charset=utf-8'
+      : isTextFile(note.name)
+        ? 'text/plain;charset=utf-8'
+        : 'text/markdown;charset=utf-8';
   const blob = new Blob([note.content], { type: mime });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -2119,22 +2129,29 @@ function scheduleAutosave(): void {
 async function createNewNote(
   rawTitle: string,
   rawTags: string,
-  kind: 'markdown' | 'text' | 'canvas' = 'markdown',
+  kind: 'markdown' | 'text' | 'canvas' | 'csv' = 'markdown',
   targetFolderOverride?: string,
   contentOverride?: string,
 ): Promise<Note | null> {
   const trimmedRaw = rawTitle.trim();
   const inferredCanvas = kind === 'canvas' || /\.canvas$/i.test(trimmedRaw);
-  const inferredText = !inferredCanvas && (kind === 'text' || /\.txt$/i.test(trimmedRaw));
+  const inferredCsv = !inferredCanvas && (kind === 'csv' || /\.csv$/i.test(trimmedRaw));
+  const inferredText = !inferredCanvas && !inferredCsv && (kind === 'text' || /\.txt$/i.test(trimmedRaw));
   const cleanTitle =
-    trimmedRaw.replace(/\.(md|markdown|txt|canvas)$/i, '') ||
-    (inferredCanvas ? 'Untitled Canvas' : 'Untitled Note');
-  const ext = inferredCanvas ? '.canvas' : inferredText ? '.txt' : '.md';
+    trimmedRaw.replace(/\.(md|markdown|txt|canvas|csv)$/i, '') ||
+    (inferredCanvas ? 'Untitled Canvas' : inferredCsv ? 'Untitled Sheet' : 'Untitled Note');
+  const ext = inferredCanvas ? '.canvas' : inferredCsv ? '.csv' : inferredText ? '.txt' : '.md';
   const safeFilename = cleanTitle.replace(/[\\/:*?"<>|]/g, '-') + ext;
 
   let initialContent: string;
   if (contentOverride !== undefined) {
     initialContent = contentOverride;
+  } else if (inferredCsv) {
+    initialContent = [
+      'Item,Category,Amount,Date,Done',
+      'Sample Item,General,100,2026-12-29,false',
+      'Total,,=SUM(C2:C2),,',
+    ].join('\n');
   } else if (inferredCanvas) {
     const starterText = rawTags.trim()
       ? `# ${cleanTitle}\n\n${rawTags.trim()}`
@@ -2310,7 +2327,7 @@ async function duplicateNoteByPath(pathLower: string): Promise<Note | null> {
 
   const lastSlash = source.pathDisplay.lastIndexOf('/');
   const parentFolder = lastSlash > 0 ? source.pathDisplay.slice(0, lastSlash) : '';
-  const extMatch = source.name.match(/(\.(?:md|markdown|txt|canvas))$/i);
+  const extMatch = source.name.match(/(\.(?:md|markdown|txt|canvas|csv))$/i);
   const ext = extMatch ? extMatch[1] : '.md';
   const stem = extMatch ? source.name.slice(0, -ext.length) : source.name;
 
@@ -2324,7 +2341,7 @@ async function duplicateNoteByPath(pathLower: string): Promise<Note | null> {
   }
 
   let dupContent = source.content;
-  if (!isCanvasFile(source.name)) {
+  if (!isCanvasFile(source.name) && !isCsvFile(source.name)) {
     const fmMatch = dupContent.match(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/);
     const fmPrefix = fmMatch ? fmMatch[0] : '';
     const body = fmMatch ? dupContent.slice(fmPrefix.length) : dupContent;
@@ -2705,7 +2722,7 @@ function openSettingsDialog(): void {
   dialog.showModal();
 }
 
-function setNewFileKind(kind: 'markdown' | 'text' | 'canvas'): void {
+function setNewFileKind(kind: 'markdown' | 'text' | 'canvas' | 'csv'): void {
   newFileKind = kind;
   const dialog = document.getElementById('new-note-dialog');
   if (!dialog) return;
@@ -2715,14 +2732,21 @@ function setNewFileKind(kind: 'markdown' | 'text' | 'canvas'): void {
   const titleEl = document.getElementById('new-note-title');
   const submitBtn = document.getElementById('new-note-submit-btn');
   const nameInput = document.getElementById('new-note-name') as HTMLInputElement | null;
+  const tagsWrap = document.getElementById('new-note-tags-wrap');
   if (titleEl) {
-    titleEl.textContent = kind === 'canvas' ? 'New Canvas' : kind === 'text' ? 'New Text File' : 'New Note';
+    titleEl.textContent =
+      kind === 'canvas' ? 'New Canvas' : kind === 'csv' ? 'New Sheet' : kind === 'text' ? 'New Text File' : 'New Note';
   }
   if (submitBtn) {
-    submitBtn.textContent = kind === 'canvas' ? 'Create Canvas' : kind === 'text' ? 'Create Text File' : 'Create Note';
+    submitBtn.textContent =
+      kind === 'canvas' ? 'Create Canvas' : kind === 'csv' ? 'Create Sheet' : kind === 'text' ? 'Create Text File' : 'Create Note';
   }
   if (nameInput) {
-    nameInput.placeholder = kind === 'canvas' ? 'System Diagram' : kind === 'text' ? 'Scratchpad' : 'Project Ideas';
+    nameInput.placeholder =
+      kind === 'canvas' ? 'System Diagram' : kind === 'csv' ? 'Monthly Budget' : kind === 'text' ? 'Scratchpad' : 'Project Ideas';
+  }
+  if (tagsWrap) {
+    tagsWrap.hidden = kind === 'csv';
   }
 }
 
@@ -3497,7 +3521,7 @@ function wireDialogs(): void {
   const newNoteCancel = document.getElementById('new-note-cancel-btn') as HTMLButtonElement;
   for (const btn of newNoteDialog.querySelectorAll<HTMLButtonElement>('[data-new-file-kind]')) {
     btn.addEventListener('click', () => {
-      setNewFileKind((btn.dataset.newFileKind as 'markdown' | 'text' | 'canvas') || 'markdown');
+      setNewFileKind((btn.dataset.newFileKind as 'markdown' | 'text' | 'canvas' | 'csv') || 'markdown');
     });
   }
   newNoteCancel.addEventListener('click', () => newNoteDialog.close());
@@ -3558,9 +3582,11 @@ function wireDialogs(): void {
         dirtyNotePaths.delete(note.pathLower);
         state.saveState = 'saved';
         updateSaveBadge();
-        if (bearEditor && state.editorMode !== 'preview' && !isCanvasFile(note.name)) {
+        if (csvEditor && isCsvFile(note.name) && state.editorMode !== 'source') {
+          csvEditor.setDoc(freshText);
+        } else if (bearEditor && state.editorMode !== 'preview' && !isCanvasFile(note.name)) {
           bearEditor.setDoc(freshText);
-        } else if (state.editorMode === 'preview' && !isCanvasFile(note.name)) {
+        } else if (state.editorMode === 'preview' && !isCanvasFile(note.name) && !isCsvFile(note.name)) {
           void updatePreview(freshText);
         }
         await syncWithDropbox(false);
@@ -4871,6 +4897,8 @@ function wireCommonListHeaderControls(mode: 'notes' | 'projects' | 'tasks' | 'fl
   const suggestEl = document.getElementById('search-tag-suggest') as HTMLDivElement | null;
   let activeSuggestIdx = 0;
   let currentSuggestions: Array<{ tag: string; count: number }> = [];
+  let isComposing = false;
+  let compositionEndAt = 0;
 
   const closeTagSuggest = () => {
     currentSuggestions = [];
@@ -4930,18 +4958,23 @@ function wireCommonListHeaderControls(mode: 'notes' | 'projects' | 'tasks' | 'fl
     }
     const refreshed = document.getElementById('search-input') as HTMLInputElement | null;
     if (refreshed) {
+      const wasReplaced = refreshed !== searchInput;
       if (document.activeElement !== refreshed) {
         refreshed.focus();
       }
-      if (preserveCursor) {
-        const s = Math.min(preserveCursor.start, refreshed.value.length);
-        const e = Math.min(preserveCursor.end, refreshed.value.length);
-        refreshed.setSelectionRange(s, e);
-      } else {
-        refreshed.setSelectionRange(refreshed.value.length, refreshed.value.length);
+      // Only restore selection when the input element was recreated or explicitly requested
+      // (calling setSelectionRange on an active input in macOS WKWebView cancels IME composition).
+      if (wasReplaced || preserveCursor !== null) {
+        if (preserveCursor) {
+          const s = Math.min(preserveCursor.start, refreshed.value.length);
+          const e = Math.min(preserveCursor.end, refreshed.value.length);
+          refreshed.setSelectionRange(s, e);
+        } else {
+          refreshed.setSelectionRange(refreshed.value.length, refreshed.value.length);
+        }
       }
       // If pane re-rendered (projects/tasks/flashcards), trigger cursor check on refreshed input
-      if (refreshed !== searchInput) {
+      if (wasReplaced) {
         refreshed.dispatchEvent(new Event('search-suggest-refresh'));
       }
     }
@@ -4994,8 +5027,50 @@ function wireCommonListHeaderControls(mode: 'notes' | 'projects' | 'tasks' | 'fl
     closeTagSuggest();
   });
 
+  searchInput?.addEventListener('compositionstart', () => {
+    isComposing = true;
+    if (searchDebounceTimer !== null) {
+      window.clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
+  });
+
+  const handleSearchValueUpdate = () => {
+    if (!searchInput) return;
+    const val = searchInput.value;
+    if (mode === 'flashcards') {
+      state.flashcards.searchQuery = val;
+    } else {
+      state.searchQuery = val;
+    }
+    activeSuggestIdx = 0;
+    renderTagSuggest();
+
+    if (searchDebounceTimer !== null) {
+      window.clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
+    if (!val.trim()) {
+      runSearchNow(null);
+    } else {
+      searchDebounceTimer = window.setTimeout(() => {
+        searchDebounceTimer = null;
+        if (isComposing) return;
+        runSearchNow(null);
+      }, 120);
+    }
+  };
+
+  searchInput?.addEventListener('compositionend', () => {
+    isComposing = false;
+    compositionEndAt = performance.now();
+    handleSearchValueUpdate();
+  });
+
   searchInput?.addEventListener('keydown', (e) => {
-    if (e.isComposing) return;
+    // Guard against macOS WebKit IME composition keys (including the confirming Enter right after compositionend)
+    if (e.isComposing || isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter' && performance.now() - compositionEndAt < 50) return;
     const suggestOpen = Boolean(suggestEl && !suggestEl.hidden && currentSuggestions.length > 0);
 
     if (suggestOpen) {
@@ -5068,32 +5143,9 @@ function wireCommonListHeaderControls(mode: 'notes' | 'projects' | 'tasks' | 'fl
     }
   });
 
-  searchInput?.addEventListener('input', () => {
-    const val = searchInput.value;
-    const cursorSnap = {
-      start: searchInput.selectionStart ?? val.length,
-      end: searchInput.selectionEnd ?? val.length,
-    };
-    if (mode === 'flashcards') {
-      state.flashcards.searchQuery = val;
-    } else {
-      state.searchQuery = val;
-    }
-    activeSuggestIdx = 0;
-    renderTagSuggest();
-
-    if (searchDebounceTimer !== null) {
-      window.clearTimeout(searchDebounceTimer);
-      searchDebounceTimer = null;
-    }
-    if (!val.trim()) {
-      runSearchNow(cursorSnap);
-    } else {
-      searchDebounceTimer = window.setTimeout(() => {
-        searchDebounceTimer = null;
-        runSearchNow(cursorSnap);
-      }, 120);
-    }
+  searchInput?.addEventListener('input', (e) => {
+    if (isComposing || (e as InputEvent).isComposing) return;
+    handleSearchValueUpdate();
   });
 }
 
@@ -5772,6 +5824,7 @@ function renderNoteInsidePanel(
                 <button type="button" data-inside-kind="markdown" class="active">.md</button>
                 <button type="button" data-inside-kind="text">.txt</button>
                 <button type="button" data-inside-kind="canvas">.canvas</button>
+                <button type="button" data-inside-kind="csv">.csv</button>
               </div>
             `
                 : ''
@@ -5858,11 +5911,11 @@ function renderNoteInsidePanel(
     const form = document.getElementById('inside-inline-form') as HTMLFormElement | null;
     const input = document.getElementById('inside-inline-input') as HTMLInputElement | null;
     const cancelBtn = document.getElementById('inside-inline-cancel');
-    let chosenKind: 'markdown' | 'text' | 'canvas' = 'markdown';
+    let chosenKind: 'markdown' | 'text' | 'canvas' | 'csv' = 'markdown';
 
     for (const kBtn of container.querySelectorAll<HTMLButtonElement>('[data-inside-kind]')) {
       kBtn.addEventListener('click', () => {
-        chosenKind = (kBtn.dataset.insideKind as 'markdown' | 'text' | 'canvas') || 'markdown';
+        chosenKind = (kBtn.dataset.insideKind as 'markdown' | 'text' | 'canvas' | 'csv') || 'markdown';
         for (const b of container.querySelectorAll<HTMLButtonElement>('[data-inside-kind]')) {
           b.classList.toggle('active', b.dataset.insideKind === chosenKind);
         }
@@ -5958,6 +6011,9 @@ function renderEditorFooterTags(note: Note): void {
     if (isCanvasFile(note.name)) {
       const counts = getCanvasCounts(note.content);
       statsEl.textContent = `${counts.nodes} ${counts.nodes === 1 ? 'card' : 'cards'} · ${counts.edges} ${counts.edges === 1 ? 'link' : 'links'}`;
+    } else if (isCsvFile(note.name)) {
+      const counts = getCsvCounts(note.content);
+      statsEl.textContent = `${counts.rows} ${counts.rows === 1 ? 'row' : 'rows'} · ${counts.cols} ${counts.cols === 1 ? 'col' : 'cols'}${counts.formulas ? ` · ${counts.formulas} ${counts.formulas === 1 ? 'formula' : 'formulas'}` : ''}`;
     } else {
       const words = countWords(note.content);
       statsEl.textContent = `${words} ${words === 1 ? 'word' : 'words'} · ${note.content.length} chars`;
@@ -5993,6 +6049,9 @@ function renderSideEditorFooterTags(note: Note): void {
     if (isCanvasFile(note.name)) {
       const counts = getCanvasCounts(note.content);
       statsEl.textContent = `${counts.nodes} ${counts.nodes === 1 ? 'card' : 'cards'} · ${counts.edges} ${counts.edges === 1 ? 'link' : 'links'}`;
+    } else if (isCsvFile(note.name)) {
+      const counts = getCsvCounts(note.content);
+      statsEl.textContent = `${counts.rows} ${counts.rows === 1 ? 'row' : 'rows'} · ${counts.cols} ${counts.cols === 1 ? 'col' : 'cols'}${counts.formulas ? ` · ${counts.formulas} ${counts.formulas === 1 ? 'formula' : 'formulas'}` : ''}`;
     } else {
       const words = countWords(note.content);
       statsEl.textContent = `${words} ${words === 1 ? 'word' : 'words'} · ${note.content.length} chars`;
@@ -6365,6 +6424,7 @@ function buildEditorPaneHtml(activeNote: Note | null): string {
   }
 
   const activeIsCanvas = isCanvasFile(activeNote.name);
+  const activeIsCsv = isCsvFile(activeNote.name);
   const activePinned = state.pinnedNotes.has(activeNote.pathLower);
   const activeStarred = state.starredNotes.has(activeNote.pathLower);
   const canBack = canGoBack();
@@ -6441,7 +6501,12 @@ function buildEditorPaneHtml(activeNote: Note | null): string {
             <button type="button" data-editor-mode="live" class="${state.editorMode !== 'source' ? 'active' : ''}">Canvas</button>
             <button type="button" data-editor-mode="source" class="${state.editorMode === 'source' ? 'active' : ''}">JSON</button>
           `
-              : `
+              : activeIsCsv
+                ? `
+            <button type="button" data-editor-mode="live" class="${state.editorMode !== 'source' ? 'active' : ''}">Sheet</button>
+            <button type="button" data-editor-mode="source" class="${state.editorMode === 'source' ? 'active' : ''}">CSV</button>
+          `
+                : `
             <button type="button" data-editor-mode="live" class="${state.editorMode === 'live' ? 'active' : ''}">Live</button>
             <button type="button" data-editor-mode="source" class="${state.editorMode === 'source' ? 'active' : ''}">Source</button>
             <button type="button" data-editor-mode="preview" class="${state.editorMode === 'preview' ? 'active' : ''}">Read</button>
@@ -6473,9 +6538,9 @@ function buildEditorPaneHtml(activeNote: Note | null): string {
         }
         <button type="button" id="save-now-btn" class="icon-btn save-action-btn" title="${
           state.mode === 'local' && !state.localWritable
-            ? `Download edited ${activeIsCanvas ? '.canvas' : isTextFile(activeNote.name) ? '.txt' : '.md'} file`
+            ? `Download edited ${activeIsCanvas ? '.canvas' : activeIsCsv ? '.csv' : isTextFile(activeNote.name) ? '.txt' : '.md'} file`
             : 'Save (Cmd/Ctrl+S)'
-        }">${state.mode === 'local' && !state.localWritable ? (activeIsCanvas ? 'Download .canvas' : isTextFile(activeNote.name) ? 'Download .txt' : 'Download .md') : 'Save'}</button>
+        }">${state.mode === 'local' && !state.localWritable ? (activeIsCanvas ? 'Download .canvas' : activeIsCsv ? 'Download .csv' : isTextFile(activeNote.name) ? 'Download .txt' : 'Download .md') : 'Save'}</button>
         <button
           type="button"
           id="pin-note-btn"
@@ -6502,21 +6567,23 @@ function buildEditorPaneHtml(activeNote: Note | null): string {
       </div>
     </div>
 
-    ${activeIsCanvas ? '' : buildInNoteFindBarHtml()}
+    ${activeIsCanvas || activeIsCsv ? '' : buildInNoteFindBarHtml()}
 
     <div id="note-breadcrumbs" class="note-breadcrumbs" hidden></div>
     <div id="project-summary-container" hidden></div>
 
-    <div class="editor-body ${activeIsCanvas && state.editorMode !== 'source' ? 'is-canvas' : ''}" data-mode="${state.editorMode}">
+    <div class="editor-body ${activeIsCanvas && state.editorMode !== 'source' ? 'is-canvas' : activeIsCsv && state.editorMode !== 'source' ? 'is-csv' : ''}" data-mode="${state.editorMode}">
       ${
         activeIsCanvas && state.editorMode !== 'source'
           ? `<div id="canvas-editor-host" class="canvas-editor-host"></div>`
-          : state.editorMode !== 'preview'
-            ? `<div id="bear-editor-host" class="bear-editor-host"></div>`
-            : `<div class="read-layout">
-                 <div class="preview-pane"><article id="markdown-preview" class="markdown-body"></article></div>
-                 <aside id="read-toc" class="read-toc" hidden></aside>
-               </div>`
+          : activeIsCsv && state.editorMode !== 'source'
+            ? `<div id="csv-editor-host" class="csv-editor-host"></div>`
+            : state.editorMode !== 'preview'
+              ? `<div id="bear-editor-host" class="bear-editor-host"></div>`
+              : `<div class="read-layout">
+                   <div class="preview-pane"><article id="markdown-preview" class="markdown-body"></article></div>
+                   <aside id="read-toc" class="read-toc" hidden></aside>
+                 </div>`
       }
     </div>
 
@@ -6546,6 +6613,7 @@ function wireEditorPane(activeNote: Note | null): void {
 
   if (!activeNote) return;
   const activeIsCanvas = isCanvasFile(activeNote.name);
+  const activeIsCsv = isCsvFile(activeNote.name);
 
   updateSaveBadge();
   renderNoteBreadcrumbs(activeNote);
@@ -6581,7 +6649,7 @@ function wireEditorPane(activeNote: Note | null): void {
       localStorage.setItem(EDITOR_MODE_KEY, state.editorMode);
 
       // If switching between live and source while BearEditor is mounted on a Markdown note, reconfigure in place
-      if (!activeIsCanvas && bearEditor && prevMode !== 'preview' && nextMode !== 'preview') {
+      if (!activeIsCanvas && !activeIsCsv && bearEditor && prevMode !== 'preview' && nextMode !== 'preview') {
         bearEditor.setLiveMode(nextMode === 'live');
         for (const b of appRoot.querySelectorAll<HTMLButtonElement>('[data-editor-mode]')) {
           b.classList.toggle('active', b.dataset.editorMode === nextMode);
@@ -6674,12 +6742,13 @@ function wireEditorPane(activeNote: Note | null): void {
     });
   }
 
-  const editorHost = document.getElementById('bear-editor-host');
-  if (editorHost) {
-    bearEditor = new BearEditor({
-      parent: editorHost,
+  const csvHost = document.getElementById('csv-editor-host');
+  if (csvHost && activeIsCsv) {
+    csvEditor = new CsvEditor({
+      parent: csvHost,
       doc: activeNote.content,
-      liveMode: !activeIsCanvas && state.editorMode === 'live',
+      fileKey: activeNote.pathLower,
+      editable: true,
       onChange: (val) => {
         const liveNote = applyNoteEdit(state.selectedNotePath ?? activeNote.pathLower, val);
         if (!liveNote) return;
@@ -6687,9 +6756,34 @@ function wireEditorPane(activeNote: Note | null): void {
         scheduleAutosave();
         scheduleEditUiSync(liveNote.pathLower);
         if (state.secondaryNotePath === liveNote.pathLower) {
-          if (sideBearEditor && state.secondaryEditorMode !== 'preview' && !activeIsCanvas) {
+          if (sideCsvEditor && state.secondaryEditorMode !== 'source') {
+            sideCsvEditor.setDoc(val);
+          } else if (sideBearEditor && state.secondaryEditorMode === 'source') {
             sideBearEditor.setDoc(val);
-          } else if (state.secondaryEditorMode === 'preview' && !activeIsCanvas) {
+          }
+        }
+      },
+    });
+  }
+
+  const editorHost = document.getElementById('bear-editor-host');
+  if (editorHost) {
+    bearEditor = new BearEditor({
+      parent: editorHost,
+      doc: activeNote.content,
+      liveMode: !activeIsCanvas && !activeIsCsv && state.editorMode === 'live',
+      onChange: (val) => {
+        const liveNote = applyNoteEdit(state.selectedNotePath ?? activeNote.pathLower, val);
+        if (!liveNote) return;
+
+        scheduleAutosave();
+        scheduleEditUiSync(liveNote.pathLower);
+        if (state.secondaryNotePath === liveNote.pathLower) {
+          if (sideCsvEditor && activeIsCsv && state.secondaryEditorMode !== 'source') {
+            sideCsvEditor.setDoc(val);
+          } else if (sideBearEditor && state.secondaryEditorMode !== 'preview' && !activeIsCanvas) {
+            sideBearEditor.setDoc(val);
+          } else if (state.secondaryEditorMode === 'preview' && !activeIsCanvas && !activeIsCsv) {
             void updateSidePreview(val);
           }
         }
@@ -6711,11 +6805,11 @@ function wireEditorPane(activeNote: Note | null): void {
     });
   }
 
-  if (!activeIsCanvas && state.editorMode === 'preview') {
+  if (!activeIsCanvas && !activeIsCsv && state.editorMode === 'preview') {
     void updatePreview(activeNote.content);
   }
 
-  if (!activeIsCanvas) {
+  if (!activeIsCanvas && !activeIsCsv) {
     inNoteFind.bindDomAndRefresh();
   }
   if (state.showAiPane) {
@@ -6725,6 +6819,7 @@ function wireEditorPane(activeNote: Note | null): void {
 
 function buildSideEditorPaneHtml(sideNote: Note): string {
   const sideIsCanvas = isCanvasFile(sideNote.name);
+  const sideIsCsv = isCsvFile(sideNote.name);
   const mode = state.secondaryEditorMode;
 
   return `
@@ -6741,7 +6836,12 @@ function buildSideEditorPaneHtml(sideNote: Note): string {
             <button type="button" data-side-editor-mode="live" class="${mode !== 'source' ? 'active' : ''}">Canvas</button>
             <button type="button" data-side-editor-mode="source" class="${mode === 'source' ? 'active' : ''}">JSON</button>
           `
-              : `
+              : sideIsCsv
+                ? `
+            <button type="button" data-side-editor-mode="live" class="${mode !== 'source' ? 'active' : ''}">Sheet</button>
+            <button type="button" data-side-editor-mode="source" class="${mode === 'source' ? 'active' : ''}">CSV</button>
+          `
+                : `
             <button type="button" data-side-editor-mode="live" class="${mode === 'live' ? 'active' : ''}">Live</button>
             <button type="button" data-side-editor-mode="source" class="${mode === 'source' ? 'active' : ''}">Source</button>
             <button type="button" data-side-editor-mode="preview" class="${mode === 'preview' ? 'active' : ''}">Read</button>
@@ -6769,15 +6869,17 @@ function buildSideEditorPaneHtml(sideNote: Note): string {
       </div>
     </div>
 
-    <div class="editor-body side-editor-body ${sideIsCanvas && mode !== 'source' ? 'is-canvas' : ''}" data-mode="${mode}">
+    <div class="editor-body side-editor-body ${sideIsCanvas && mode !== 'source' ? 'is-canvas' : sideIsCsv && mode !== 'source' ? 'is-csv' : ''}" data-mode="${mode}">
       ${
         sideIsCanvas && mode !== 'source'
           ? `<div id="side-canvas-editor-host" class="canvas-editor-host"></div>`
-          : mode !== 'preview'
-            ? `<div id="side-bear-editor-host" class="bear-editor-host"></div>`
-            : `<div class="read-layout side-read-layout">
-                 <div class="preview-pane"><article id="side-markdown-preview" class="markdown-body"></article></div>
-               </div>`
+          : sideIsCsv && mode !== 'source'
+            ? `<div id="side-csv-editor-host" class="csv-editor-host"></div>`
+            : mode !== 'preview'
+              ? `<div id="side-bear-editor-host" class="bear-editor-host"></div>`
+              : `<div class="read-layout side-read-layout">
+                   <div class="preview-pane"><article id="side-markdown-preview" class="markdown-body"></article></div>
+                 </div>`
       }
     </div>
 
@@ -6790,6 +6892,7 @@ function buildSideEditorPaneHtml(sideNote: Note): string {
 
 function wireSideEditorPane(sideNote: Note): void {
   const sideIsCanvas = isCanvasFile(sideNote.name);
+  const sideIsCsv = isCsvFile(sideNote.name);
   updateSideSaveBadge();
   renderSideEditorFooterTags(sideNote);
 
@@ -6811,7 +6914,7 @@ function wireSideEditorPane(sideNote: Note): void {
         // ignore
       }
 
-      if (!sideIsCanvas && sideBearEditor && prevMode !== 'preview' && nextMode !== 'preview') {
+      if (!sideIsCanvas && !sideIsCsv && sideBearEditor && prevMode !== 'preview' && nextMode !== 'preview') {
         sideBearEditor.setLiveMode(nextMode === 'live');
         for (const b of appRoot.querySelectorAll<HTMLButtonElement>('[data-side-editor-mode]')) {
           b.classList.toggle('active', b.dataset.sideEditorMode === nextMode);
@@ -6838,9 +6941,11 @@ function wireSideEditorPane(sideNote: Note): void {
 
     if (state.selectedNotePath === liveNote.pathLower) {
       scheduleAutosave();
-      if (bearEditor && state.editorMode !== 'preview' && !sideIsCanvas) {
+      if (csvEditor && sideIsCsv && state.editorMode !== 'source') {
+        csvEditor.setDoc(val);
+      } else if (bearEditor && state.editorMode !== 'preview' && !sideIsCanvas) {
         bearEditor.setDoc(val);
-      } else if (state.editorMode === 'preview' && !sideIsCanvas) {
+      } else if (state.editorMode === 'preview' && !sideIsCanvas && !sideIsCsv) {
         void updatePreview(val);
       }
     } else {
@@ -6865,12 +6970,23 @@ function wireSideEditorPane(sideNote: Note): void {
     });
   }
 
+  const sideCsvHost = document.getElementById('side-csv-editor-host');
+  if (sideCsvHost && sideIsCsv) {
+    sideCsvEditor = new CsvEditor({
+      parent: sideCsvHost,
+      doc: sideNote.content,
+      fileKey: sideNote.pathLower,
+      editable: true,
+      onChange: handleSideChange,
+    });
+  }
+
   const editorHost = document.getElementById('side-bear-editor-host');
   if (editorHost) {
     sideBearEditor = new BearEditor({
       parent: editorHost,
       doc: sideNote.content,
-      liveMode: !sideIsCanvas && state.secondaryEditorMode === 'live',
+      liveMode: !sideIsCanvas && !sideIsCsv && state.secondaryEditorMode === 'live',
       onChange: handleSideChange,
       onTagClick: (tag) => {
         const parts = tag.toLowerCase().split('/');
@@ -6889,7 +7005,7 @@ function wireSideEditorPane(sideNote: Note): void {
     });
   }
 
-  if (!sideIsCanvas && state.secondaryEditorMode === 'preview') {
+  if (!sideIsCanvas && !sideIsCsv && state.secondaryEditorMode === 'preview') {
     void updateSidePreview(sideNote.content);
   }
 }
@@ -7446,6 +7562,10 @@ function renderEditorPaneOnly(): void {
     canvasEditor.destroy();
     canvasEditor = null;
   }
+  if (csvEditor) {
+    csvEditor.destroy();
+    csvEditor = null;
+  }
   if (sideBearEditor) {
     sideBearEditor.destroy();
     sideBearEditor = null;
@@ -7453,6 +7573,10 @@ function renderEditorPaneOnly(): void {
   if (sideCanvasEditor) {
     sideCanvasEditor.destroy();
     sideCanvasEditor = null;
+  }
+  if (sideCsvEditor) {
+    sideCsvEditor.destroy();
+    sideCsvEditor = null;
   }
 
   if (state.filter.kind === 'calendar') {
@@ -7642,6 +7766,10 @@ function renderWorkspace(): void {
     canvasEditor.destroy();
     canvasEditor = null;
   }
+  if (csvEditor) {
+    csvEditor.destroy();
+    csvEditor = null;
+  }
   if (sideBearEditor) {
     sideBearEditor.destroy();
     sideBearEditor = null;
@@ -7649,6 +7777,10 @@ function renderWorkspace(): void {
   if (sideCanvasEditor) {
     sideCanvasEditor.destroy();
     sideCanvasEditor = null;
+  }
+  if (sideCsvEditor) {
+    sideCsvEditor.destroy();
+    sideCsvEditor = null;
   }
   if (virtualNoteList) {
     virtualNoteList.destroy();
@@ -7886,6 +8018,14 @@ function renderApp(): void {
     if (canvasEditor) {
       canvasEditor.destroy();
       canvasEditor = null;
+    }
+    if (csvEditor) {
+      csvEditor.destroy();
+      csvEditor = null;
+    }
+    if (sideCsvEditor) {
+      sideCsvEditor.destroy();
+      sideCsvEditor = null;
     }
     renderAuthScreen();
   } else {

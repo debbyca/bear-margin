@@ -215,12 +215,16 @@ export function isCanvasFile(name: string): boolean {
   return /\.canvas$/i.test(name);
 }
 
+export function isCsvFile(name: string): boolean {
+  return /\.csv$/i.test(name);
+}
+
 export function isTextFile(name: string): boolean {
   return /\.txt$/i.test(name);
 }
 
 export function isSupportedNoteFile(name: string): boolean {
-  return /\.(md|markdown|txt|canvas)$/i.test(name);
+  return /\.(md|markdown|txt|canvas|csv)$/i.test(name);
 }
 
 interface ParsedCanvasSummary {
@@ -264,6 +268,7 @@ export function getCanvasPlainText(content: string): string {
  * Leading YAML frontmatter is ignored. For .canvas files, extracts tags from node text/labels.
  */
 export function extractTags(content: string, filename?: string): string[] {
+  if (filename && isCsvFile(filename)) return [];
   const isCanvas = filename ? isCanvasFile(filename) : Boolean(tryParseCanvasJson(content));
   const markdown = isCanvas ? getCanvasPlainText(content) : content;
   if (!markdown || !markdown.includes('#')) return [];
@@ -328,6 +333,9 @@ export function extractNoteTitle(content: string, filename: string): string {
   if (isCanvasFile(filename)) {
     return filename.replace(/\.canvas$/i, '');
   }
+  if (isCsvFile(filename)) {
+    return filename.replace(/\.csv$/i, '');
+  }
   const withoutFm = content.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '');
   for (const line of withoutFm.split(/\r?\n/)) {
     const trimmed = line.trim();
@@ -341,10 +349,25 @@ export function extractNoteTitle(content: string, filename: string): string {
       return trimmed.slice(0, 80);
     }
   }
-  return filename.replace(/\.(md|markdown|txt|canvas)$/i, '');
+  return filename.replace(/\.(md|markdown|txt|canvas|csv)$/i, '');
 }
 
 export function extractNoteSnippet(content: string, title: string, filename?: string): string {
+  if (filename && isCsvFile(filename)) {
+    const lines = content
+      .replace(/^\uFEFF/, '')
+      .split(/\r?\n/)
+      .filter((l) => l.trim().length > 0);
+    if (lines.length === 0) return 'Empty sheet';
+    const headers = lines[0]
+      .split(',')
+      .map((h) => h.replace(/^"|"$/g, '').trim())
+      .filter(Boolean);
+    const dataRows = Math.max(0, lines.length - 1);
+    const colCount = Math.max(1, headers.length);
+    const meta = `${dataRows} ${dataRows === 1 ? 'row' : 'rows'} · ${colCount} ${colCount === 1 ? 'col' : 'cols'}`;
+    return headers.length > 0 ? `${meta} — ${headers.slice(0, 4).join(', ')}`.slice(0, 140) : meta;
+  }
   const isCanvas = filename ? isCanvasFile(filename) : Boolean(tryParseCanvasJson(content));
   if (isCanvas) {
     const parsed = tryParseCanvasJson(content);
@@ -460,6 +483,7 @@ export function noteMatchesTag(note: Note, selectedTag: string): boolean {
  * (- [ ] ..., * [ ] ..., + [ ] ..., or 1. [ ] ...) outside fenced code blocks.
  */
 export function hasOpenTodo(content: string, filename?: string): boolean {
+  if (filename && isCsvFile(filename)) return false;
   if (!content.includes('[ ]')) return false;
   const isCanvas = filename ? isCanvasFile(filename) : Boolean(tryParseCanvasJson(content));
   const markdown = isCanvas ? getCanvasPlainText(content) : content;

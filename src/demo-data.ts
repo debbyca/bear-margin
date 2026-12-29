@@ -304,5 +304,18 @@ Daily notes named \`YYYY-MM-DD.md\` or tagged with \`#daily/YYYY-MM-DD\` link au
         2,
       ),
     ),
+    makeDemoNote(
+      'demo-csv-budget',
+      'Q1 Budget & Tasks.csv',
+      1,
+      [
+        'Item,Status,Tags,Qty,Unit Price,Total,Due Date,Paid',
+        'Design System Audit,Done,Design; UI,1,450,=D2*E2,2026-01-15,true',
+        'Cloud Hosting,In Progress,Infra; Ops,3,85,=D3*E3,2026-02-01,true',
+        'User Research Interviews,Planned,Research; Product,5,120,=D4*E4,2026-02-18,false',
+        'Domain Renewal,Done,Infra,2,18,=D5*E5,2026-01-09,true',
+        'Total,,,,=AVERAGE(E2:E5),=SUM(F2:F5),,',
+      ].join('\n'),
+    ),
   ];
 }

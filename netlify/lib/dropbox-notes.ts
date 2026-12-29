@@ -328,7 +328,7 @@ function resolveNotePath(
       throw new HttpError(
         400,
         'unsupported_file_type',
-        'Only .md, .markdown, .txt, and .canvas note files are supported.',
+        'Only .md, .markdown, .txt, .canvas, and .csv note files are supported.',
       );
     }
   }

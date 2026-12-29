@@ -9,6 +9,7 @@ import {
   extractNoteTitle,
   extractTags,
   isCanvasFile,
+  isCsvFile,
   isSupportedNoteFile,
   isTextFile,
 } from './tags';
@@ -262,9 +263,11 @@ export async function syncDriveFolder(
 export async function saveDriveNote(note: Note): Promise<Note> {
   const mimeType = isCanvasFile(note.name)
     ? 'application/json'
-    : isTextFile(note.name)
-      ? 'text/plain'
-      : 'text/markdown';
+    : isCsvFile(note.name)
+      ? 'text/csv'
+      : isTextFile(note.name)
+        ? 'text/plain'
+        : 'text/markdown';
   const resp = await driveFetch(
     `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(note.id)}?uploadType=media&fields=id,name,mimeType,modifiedTime,md5Checksum&supportsAllDrives=true`,
     {
@@ -290,9 +293,11 @@ export async function createDriveNote(
   const boundary = '-------bearmargin' + Date.now().toString(16);
   const mimeType = isCanvasFile(safeFilename)
     ? 'application/json'
-    : isTextFile(safeFilename)
-      ? 'text/plain'
-      : 'text/markdown';
+    : isCsvFile(safeFilename)
+      ? 'text/csv'
+      : isTextFile(safeFilename)
+        ? 'text/plain'
+        : 'text/markdown';
   const metadata = {
     name: safeFilename,
     mimeType,

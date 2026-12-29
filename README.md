@@ -2,7 +2,7 @@
 
 **Connect and organize your thoughts, projects, and tasks.**
 
-A private Markdown, plain text, and JSON Canvas workspace for the web and desktop (Tauri 2). Keep all your notes as plain `.md`, `.txt`, and `.canvas` files in **Dropbox**, **Google Drive**, or a **local folder**—with zero proprietary lock-in.
+A private Markdown, plain text, JSON Canvas, and CSV spreadsheet workspace for the web and desktop (Tauri 2). Keep all your files as standard `.md`, `.txt`, `.canvas`, and `.csv` files in **Dropbox**, **Google Drive**, or a **local folder**—with zero proprietary lock-in.
 
 ## Features
 
@@ -10,6 +10,10 @@ A private Markdown, plain text, and JSON Canvas workspace for the web and deskto
 - **Live, Source & Read Modes** — Powered by CodeMirror 6 with Bear-style inline Markdown rendering: headings, GFM tables, `==highlights==`, `~~strikethrough~~`, interactive 4-state task checkboxes (`[ ]`, `[/]`, `[!]`, `[x]`), inline `#tags`, `@YYYY-MM-DD` / `@due:` / `@start..end` date markers, callouts, footnotes, collapsible YAML frontmatter, `[[wikilinks]]`, backlinks, nested subnotes/breadcrumbs, inline images, and Mermaid diagrams.
 - **Productivity Views & Time Blocking** — Optional sidebar views for **Projects**, **Tasks** (with inline Markdown formatting), **Flashcards**, and **Calendar** (Month grid + Day view with live **Time Blocking** schedules like `08:00-09:00: Commute` synced directly with your daily Markdown notes).
 - **Visual Canvas Editor (`.canvas`)** — JSON Canvas compatible infinite canvas with drag-and-drop cards, groups, connecting edges, color coding, zoom/pan, fullscreen mode, and a raw JSON view.
+- **CSV Spreadsheets (`.csv`)** — Minimal Bear-style interactive spreadsheet editor with a **Sheet | CSV** view toggle, backed by standard RFC 4180 `.csv` files compatible with Excel and Numbers:
+  - **Column Data Types** — Text, Number, Checkmark, Date (styled to match Antler's Calendar pills), Single Choice, and Multiple Choices with automatic type inference and per-column local preferences.
+  - **Formulas & Fill Handle** — Safe built-in formula bar supporting math operators (`+`, `-`, `*`, `/`, `^`), cell/range references (`B2`, `B2:B10`, `$` anchors), and functions (`SUM`, `AVERAGE`/`AVG`, `MIN`, `MAX`, `COUNT`, `COUNTA`, `COUNTIF`, `SUMIF`, `IF`, `ROUND`, `TODAY`, and more). Drag or double-click the lower-right fill handle to copy formulas with automatic relative reference shifting, plus optional per-column `Σ` footer summaries.
+  - **Sorting, Filtering & Reordering** — Non-destructive column sorting (with optional **Apply** to write order to CSV), stacked type-aware column filters + quick search, drag-and-drop row and column reordering with automatic formula reference remapping, and virtualized scrolling for large sheets.
 - **Flexible Storage Backends**
   - **Dropbox** — Browser OAuth 2.0 PKCE sync, IndexedDB offline cache, conflict resolution, and automatic sync on window focus.
   - **Google Drive** — Direct browser OAuth sync with your chosen Drive folder.
@@ -28,7 +32,7 @@ A private Markdown, plain text, and JSON Canvas workspace for the web and deskto
 | Shortcut | Action |
 | --- | --- |
 | `Cmd/Ctrl + S` | Save current note (or download in read-only local mode) |
-| `Cmd/Ctrl + N` | Open **New Note** dialog (`.md` or `.canvas`) |
+| `Cmd/Ctrl + N` | Open **New Note** dialog (`.md`, `.txt`, `.canvas`, or `.csv`) |
 | `Cmd/Ctrl + \` | Toggle **Focus Mode** (hide both tags sidebar and note list) |
 | `Cmd/Ctrl + Shift + \` | Toggle **Tags Sidebar** |
 | `Cmd/Ctrl + Shift + A` | Toggle **Local AI Assistant** pane (Desktop) |
@@ -58,6 +62,18 @@ A private Markdown, plain text, and JSON Canvas workspace for the web and deskto
 | `Delete` / `Backspace` | Delete selected node or edge (editable `.canvas`) |
 | `Escape` | Cancel connect mode or exit fullscreen (`.canvas`) |
 | `Enter` / `Shift + Enter` | Commit card edit / insert newline while editing a canvas node |
+
+### CSV Spreadsheet Editor
+
+| Shortcut / Gesture | Action |
+| --- | --- |
+| `Arrow keys` / `Tab` / `Shift + Tab` | Navigate between cells |
+| `Enter` / `F2` | Edit selected cell (or open date / choice picker) |
+| `Space` | Toggle Checkmark cell |
+| `Backspace` / `Delete` | Clear selected cell |
+| `Drag` lower-right fill handle | Copy value or formula across rows/columns (auto-shifts relative cell references) |
+| `Double-click` fill handle | Auto-fill formula or value down to the last contiguous data row |
+| `Drag` column header / row number | Reorder columns or rows (automatically remaps formula references) |
 
 ---
 
