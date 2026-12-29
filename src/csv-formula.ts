@@ -23,6 +23,7 @@ export interface ColumnMeta {
 
 export interface SheetSchema {
   columns: Record<string, ColumnMeta>; // keyed by column index string or header
+  wrap?: boolean;
 }
 
 export type CellValue =

@@ -278,7 +278,7 @@ npx tauri build
 
 `tauri build` automatically runs `npm run build` first, compiles the Rust binary in release mode, and generates native bundles under `src-tauri/target/release/bundle/`:
 - **macOS App Bundle:** `src-tauri/target/release/bundle/macos/Antler.app`
-- **macOS Disk Image:** `src-tauri/target/release/bundle/dmg/Antler_1.5.0_aarch64.dmg` (or `x64` on Intel Macs)
+- **macOS Disk Image:** `src-tauri/target/release/bundle/dmg/Antler_1.6.0_aarch64.dmg` (or `x64` on Intel Macs)
 
 To publish a new macOS release for Homebrew:
 
@@ -287,7 +287,7 @@ To publish a new macOS release for Homebrew:
    ```bash
    npm run cask:update
    ```
-3. Create a GitHub Release tagged `mac-<version>` (e.g., `mac-1.5.0`) and attach `Antler_<version>_aarch64.dmg`.
+3. Create a GitHub Release tagged `mac-<version>` (e.g., `mac-1.6.0`) and attach `Antler_<version>_aarch64.dmg`.
 4. Commit and push the updated `Casks/antler.rb` to `main` so `brew update && brew upgrade --cask debbyca/antler/antler` picks up the new release.
 
 ### Desktop OAuth Setup (Dropbox & Google Drive)

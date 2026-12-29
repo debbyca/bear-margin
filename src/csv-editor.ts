@@ -168,8 +168,8 @@ export class CsvEditor {
   private schema: SheetSchema;
   private lastSerialized: string;
 
-  private selectedRow = 1;
-  private selectedCol = 0;
+  private selectedRow = -1;
+  private selectedCol = -1;
   private editingCell: { row: number; col: number } | null = null;
   private activePopover: HTMLElement | null = null;
   private filterQuery = '';
@@ -177,6 +177,15 @@ export class CsvEditor {
   private activeSort: { colIdx: number; direction: 'asc' | 'desc' } | null = null;
 
   private dragState: { kind: 'row' | 'col'; fromIdx: number } | null = null;
+  private rowDrag: {
+    fromRow: number;
+    startX: number;
+    startY: number;
+    active: boolean;
+    destRow: number;
+    insertAbove: boolean;
+  } | null = null;
+  private suppressNextRowClick = false;
   private fillDrag: {
     startRow: number;
     startCol: number;
@@ -198,6 +207,7 @@ export class CsvEditor {
   private cellRefBadgeEl!: HTMLElement;
   private formulaInputEl!: HTMLInputElement;
   private filterBtnEl!: HTMLButtonElement;
+  private wrapBtnEl!: HTMLButtonElement;
   private activeBarEl!: HTMLElement;
   private tableHostEl!: HTMLElement;
   private tbodyEl: HTMLTableSectionElement | null = null;
@@ -227,21 +237,39 @@ export class CsvEditor {
     this.evaluated = evaluateSheet(this.rows);
 
     this.boundDocMouseDown = (e: MouseEvent) => {
-      if (this.activePopover && !this.activePopover.contains(e.target as Node)) {
+      const target = e.target as Node | null;
+      if (this.activePopover && target && !this.activePopover.contains(target)) {
         this.closePopover();
+      }
+      // Clear cell selection when clicking outside the spreadsheet editor (excluding popovers)
+      if (
+        this.selectedRow >= 0 &&
+        target &&
+        !this.parent.contains(target) &&
+        !(this.activePopover && this.activePopover.contains(target))
+      ) {
+        this.clearSelection();
       }
     };
     this.boundDocMouseMove = (e: MouseEvent) => {
-      if (!this.fillDrag) return;
-      this.handleFillDragMove(e);
+      if (this.fillDrag) {
+        this.handleFillDragMove(e);
+      } else if (this.rowDrag) {
+        this.handleRowDragMove(e);
+      }
     };
     this.boundDocMouseUp = () => {
-      if (!this.fillDrag) return;
-      this.finishFillDrag();
+      if (this.fillDrag) {
+        this.finishFillDrag();
+      } else if (this.rowDrag) {
+        this.finishRowDrag();
+      }
     };
     this.boundDocKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && this.fillDrag) {
         this.cancelFillDrag();
+      } else if (e.key === 'Escape' && this.rowDrag) {
+        this.cancelRowDrag();
       } else if (e.key === 'Escape' && this.activePopover) {
         this.closePopover();
       }
@@ -283,6 +311,7 @@ export class CsvEditor {
       this.searchDebounceTimer = null;
     }
     this.cancelFillDrag();
+    this.cancelRowDrag();
     this.closePopover();
     document.removeEventListener('mousedown', this.boundDocMouseDown);
     document.removeEventListener('mousemove', this.boundDocMouseMove);
@@ -404,6 +433,8 @@ export class CsvEditor {
     this.formulaInputEl = formulaInput;
 
     formulaInput.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (this.selectedRow < 0 || this.selectedCol < 0) return;
       if (e.key === 'Enter') {
         e.preventDefault();
         this.commitCellValue(this.selectedRow, this.selectedCol, formulaInput.value);
@@ -416,6 +447,7 @@ export class CsvEditor {
       }
     });
     formulaInput.addEventListener('blur', () => {
+      if (this.selectedRow < 0 || this.selectedCol < 0) return;
       const currentRaw = this.rows[this.selectedRow]?.[this.selectedCol] ?? '';
       if (formulaInput.value !== currentRaw) {
         this.commitCellValue(this.selectedRow, this.selectedCol, formulaInput.value);
@@ -458,9 +490,24 @@ export class CsvEditor {
     filterBtn.title = 'Add a column filter';
     filterBtn.addEventListener('click', (e) => {
       e.stopPropagation();
-      this.openFilterBuilderPopover(filterBtn, this.selectedCol);
+      this.openFilterBuilderPopover(filterBtn, Math.max(0, this.selectedCol));
     });
     this.filterBtnEl = filterBtn;
+
+    const wrapBtn = document.createElement('button');
+    wrapBtn.type = 'button';
+    wrapBtn.className = `csv-tool-btn ${this.schema.wrap ? 'is-active' : ''}`;
+    wrapBtn.textContent = 'Wrap';
+    wrapBtn.title = 'Toggle word wrap in cells';
+    wrapBtn.setAttribute('aria-pressed', String(Boolean(this.schema.wrap)));
+    wrapBtn.addEventListener('click', () => {
+      this.schema.wrap = !this.schema.wrap;
+      this.saveSchema();
+      wrapBtn.classList.toggle('is-active', Boolean(this.schema.wrap));
+      wrapBtn.setAttribute('aria-pressed', String(Boolean(this.schema.wrap)));
+      this.renderTable();
+    });
+    this.wrapBtnEl = wrapBtn;
 
     const addRowBtn = document.createElement('button');
     addRowBtn.type = 'button';
@@ -489,7 +536,7 @@ export class CsvEditor {
       this.openFormulaHelpPopover(helpBtn);
     });
 
-    actions.append(filterInput, filterBtn, addRowBtn, addColBtn, helpBtn);
+    actions.append(filterInput, filterBtn, wrapBtn, addRowBtn, addColBtn, helpBtn);
     bar.append(formulaGroup, actions);
 
     // Subtle active filter / sort pill strip (hidden when inactive)
@@ -531,15 +578,36 @@ export class CsvEditor {
     host.addEventListener('mousedown', (e) => {
       if (!this.editable || e.button !== 0) return;
       const target = e.target as HTMLElement;
+      if (target.closest('.csv-inline-input')) return;
+
       if (target.classList.contains('csv-fill-handle')) {
         e.preventDefault();
         e.stopPropagation();
         this.startFillDrag(this.selectedRow, this.selectedCol);
+        return;
+      }
+
+      // Pointer-based row drag (reliable in macOS WKWebView & browsers)
+      const gutterTd = target.closest<HTMLElement>('td.csv-row-num-cell.is-draggable-row[data-row]');
+      if (gutterTd && !this.editingCell) {
+        e.preventDefault();
+        const r = Number(gutterTd.dataset.row);
+        this.rowDrag = {
+          fromRow: r,
+          startX: e.clientX,
+          startY: e.clientY,
+          active: false,
+          destRow: r,
+          insertAbove: true,
+        };
       }
     });
 
     host.addEventListener('click', (e) => {
       const target = e.target as HTMLElement;
+
+      // Never intercept clicks inside an active inline editor input
+      if (target.closest('.csv-inline-input')) return;
 
       if (target.classList.contains('csv-fill-handle')) {
         e.stopPropagation();
@@ -585,10 +653,14 @@ export class CsvEditor {
         return;
       }
 
-      // Row number gutter -> row menu
+      // Row number gutter -> row menu (unless we just finished dragging a row)
       const gutterTd = target.closest<HTMLElement>('td.csv-row-num-cell[data-row]');
       if (gutterTd && this.editable) {
         e.stopPropagation();
+        if (this.suppressNextRowClick) {
+          this.suppressNextRowClick = false;
+          return;
+        }
         this.openRowMenuPopover(gutterTd, Number(gutterTd.dataset.row));
         return;
       }
@@ -616,12 +688,19 @@ export class CsvEditor {
           e.stopPropagation();
           this.openMultiSelectPopover(cell, r, c);
         }
+        return;
       }
+
+      // Clicked empty space inside the table host -> clear selection
+      this.clearSelection();
     });
 
     host.addEventListener('dblclick', (e) => {
       if (!this.editable) return;
       const target = e.target as HTMLElement;
+
+      // Allow normal word selection inside an active inline editor input
+      if (target.closest('.csv-inline-input')) return;
 
       if (target.classList.contains('csv-fill-handle')) {
         e.stopPropagation();
@@ -631,16 +710,21 @@ export class CsvEditor {
 
       const headerCell = target.closest<HTMLElement>('th.csv-header-cell[data-col]');
       if (headerCell) {
+        e.preventDefault();
         e.stopPropagation();
-        this.startInlineTextEdit(0, Number(headerCell.dataset.col));
+        const c = Number(headerCell.dataset.col);
+        this.selectCell(0, c, false);
+        this.startInlineTextEdit(0, c);
         return;
       }
 
       const cell = target.closest<HTMLElement>('td.csv-cell[data-row][data-col]');
       if (cell) {
+        e.preventDefault();
         e.stopPropagation();
         const r = Number(cell.dataset.row);
         const c = Number(cell.dataset.col);
+        this.selectCell(r, c, false);
         const evalCell = this.evaluated[r]?.[c];
         const colType = this.getEffectiveColumnType(c);
         if (evalCell?.isFormula || colType === 'text' || colType === 'number') {
@@ -1171,10 +1255,24 @@ export class CsvEditor {
   }
 
   private clampSelection(): void {
+    if (this.selectedRow < 0 || this.selectedCol < 0) {
+      this.selectedRow = -1;
+      this.selectedCol = -1;
+      return;
+    }
     const maxRow = Math.max(0, this.rows.length - 1);
     const maxCol = Math.max(0, (this.rows[0]?.length ?? 1) - 1);
     this.selectedRow = Math.max(0, Math.min(this.selectedRow, maxRow));
     this.selectedCol = Math.max(0, Math.min(this.selectedCol, maxCol));
+  }
+
+  private clearSelection(): void {
+    if (this.selectedRow < 0 && this.selectedCol < 0) return;
+    this.selectedRow = -1;
+    this.selectedCol = -1;
+    this.syncFormulaBar();
+    this.updateSelectionHighlight();
+    this.emitSelectionInfo();
   }
 
   private selectCell(row: number, col: number, focusGrid = false): void {
@@ -1188,6 +1286,10 @@ export class CsvEditor {
   }
 
   private moveSelection(dRow: number, dCol: number): void {
+    if (this.selectedRow < 0 || this.selectedCol < 0) {
+      this.selectCell(1, 0, true);
+      return;
+    }
     this.selectCell(this.selectedRow + dRow, this.selectedCol + dCol, true);
     if (this.selectedRow > 0 && this.visibleRowIndices.length > 0) {
       const visIdx = this.visibleRowIndices.indexOf(this.selectedRow);
@@ -1205,6 +1307,15 @@ export class CsvEditor {
   }
 
   private syncFormulaBar(): void {
+    if (this.selectedRow < 0 || this.selectedCol < 0) {
+      this.cellRefBadgeEl.textContent = '—';
+      if (document.activeElement !== this.formulaInputEl) {
+        this.formulaInputEl.value = '';
+      }
+      this.formulaInputEl.disabled = true;
+      return;
+    }
+    this.formulaInputEl.disabled = !this.editable;
     this.cellRefBadgeEl.textContent = formatCellRef(this.selectedCol, this.selectedRow);
     const raw = this.rows[this.selectedRow]?.[this.selectedCol] ?? '';
     if (document.activeElement !== this.formulaInputEl) {
@@ -1237,6 +1348,19 @@ export class CsvEditor {
   private handleGridKeyDown(e: KeyboardEvent): void {
     if (this.editingCell || this.activePopover) return;
     if (document.activeElement === this.formulaInputEl) return;
+
+    if (e.key === 'Escape') {
+      this.clearSelection();
+      return;
+    }
+
+    if (this.selectedRow < 0 || this.selectedCol < 0) {
+      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Tab'].includes(e.key)) {
+        e.preventDefault();
+        this.selectCell(1, 0, true);
+      }
+      return;
+    }
 
     if (e.key === 'ArrowUp') {
       e.preventDefault();
@@ -1332,7 +1456,11 @@ export class CsvEditor {
     this.renderActiveBar(this.visibleRowIndices.length);
 
     const table = document.createElement('table');
-    table.className = 'csv-table';
+    table.className = `csv-table ${this.schema.wrap ? 'is-wrapped' : ''}`;
+    if (this.wrapBtnEl) {
+      this.wrapBtnEl.classList.toggle('is-active', Boolean(this.schema.wrap));
+      this.wrapBtnEl.setAttribute('aria-pressed', String(Boolean(this.schema.wrap)));
+    }
 
     // THEAD: subtle column letter row + editable header row (events delegated on tableHostEl)
     const thead = document.createElement('thead');
@@ -1438,7 +1566,7 @@ export class CsvEditor {
 
     let startIdx = 0;
     let endIdx = totalVisible;
-    if (totalVisible > 60) {
+    if (!this.schema.wrap && totalVisible > 60) {
       startIdx = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - VIRTUAL_OVERSCAN);
       endIdx = Math.min(totalVisible, Math.ceil((scrollTop + viewportH) / ROW_HEIGHT) + VIRTUAL_OVERSCAN);
     }
@@ -1473,7 +1601,6 @@ export class CsvEditor {
       const gutterTd = document.createElement('td');
       gutterTd.className = `csv-row-num-cell ${canDragRows ? 'is-draggable-row' : ''}`;
       gutterTd.dataset.row = String(r);
-      if (canDragRows) gutterTd.draggable = true;
       if (this.editable) {
         gutterTd.title = canDragRows
           ? 'Drag to reorder row · Click for row options'
@@ -1701,6 +1828,7 @@ export class CsvEditor {
     for (const h of this.tableHostEl.querySelectorAll('.csv-fill-handle')) {
       h.remove();
     }
+    if (this.selectedRow < 0 || this.selectedCol < 0) return;
     const target = this.tableHostEl.querySelector<HTMLElement>(
       `[data-row="${this.selectedRow}"][data-col="${this.selectedCol}"]`,
     );
@@ -1709,6 +1837,85 @@ export class CsvEditor {
       if (this.editable && this.selectedRow > 0 && !this.editingCell) {
         this.appendFillHandle(target);
       }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Pointer-Based Row Reordering (reliable across macOS WKWebView & browsers)
+  // -------------------------------------------------------------------------
+
+  private handleRowDragMove(e: MouseEvent): void {
+    const rd = this.rowDrag;
+    if (!rd) return;
+
+    if (!rd.active) {
+      if (Math.hypot(e.clientX - rd.startX, e.clientY - rd.startY) < 4) return;
+      rd.active = true;
+      document.body.classList.add('csv-row-dragging');
+      const srcTr = this.tbodyEl?.querySelector<HTMLElement>(`tr.csv-data-row[data-row="${rd.fromRow}"]`);
+      srcTr?.classList.add('is-dragging');
+    }
+
+    // Auto-scroll near top/bottom edge of table host
+    const hostRect = this.tableHostEl.getBoundingClientRect();
+    const edgeZone = 32;
+    if (e.clientY < hostRect.top + edgeZone) {
+      this.tableHostEl.scrollTop = Math.max(0, this.tableHostEl.scrollTop - 16);
+    } else if (e.clientY > hostRect.bottom - edgeZone) {
+      this.tableHostEl.scrollTop += 16;
+    }
+
+    const el = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null;
+    let targetTr = el?.closest<HTMLElement>('tr.csv-data-row[data-row]') ?? null;
+
+    // If pointer is slightly above or below visible rows, snap to first/last visible row
+    if (!targetTr && this.tbodyEl) {
+      const visibleTrs = this.tbodyEl.querySelectorAll<HTMLElement>('tr.csv-data-row[data-row]');
+      if (visibleTrs.length > 0) {
+        const firstRect = visibleTrs[0].getBoundingClientRect();
+        const lastRect = visibleTrs[visibleTrs.length - 1].getBoundingClientRect();
+        if (e.clientY <= firstRect.top) targetTr = visibleTrs[0];
+        else if (e.clientY >= lastRect.bottom) targetTr = visibleTrs[visibleTrs.length - 1];
+      }
+    }
+
+    this.clearDragIndicators(false);
+    if (!targetTr) return;
+
+    const r = Number(targetTr.dataset.row);
+    const rect = targetTr.getBoundingClientRect();
+    const insertAbove = e.clientY < rect.top + rect.height / 2;
+    rd.destRow = r;
+    rd.insertAbove = insertAbove;
+    if (r !== rd.fromRow) {
+      targetTr.classList.add(insertAbove ? 'is-drop-top' : 'is-drop-bottom');
+    }
+  }
+
+  private cancelRowDrag(): void {
+    if (!this.rowDrag) return;
+    this.rowDrag = null;
+    document.body.classList.remove('csv-row-dragging');
+    this.clearDragIndicators();
+  }
+
+  private finishRowDrag(): void {
+    const rd = this.rowDrag;
+    this.rowDrag = null;
+    document.body.classList.remove('csv-row-dragging');
+    this.clearDragIndicators();
+    if (!rd || !rd.active) return;
+
+    // Suppress the trailing click event on the row gutter so the row menu doesn't open
+    this.suppressNextRowClick = true;
+    window.setTimeout(() => {
+      this.suppressNextRowClick = false;
+    }, 0);
+
+    let target = rd.insertAbove ? rd.destRow : rd.destRow + 1;
+    if (rd.fromRow < target) target--;
+    if (rd.fromRow !== target) {
+      this.moveRow(rd.fromRow, target);
     }
   }
 
@@ -1890,6 +2097,7 @@ export class CsvEditor {
   // -------------------------------------------------------------------------
 
   private startInlineTextEdit(row: number, col: number, seedChar?: string): void {
+    if (this.editingCell?.row === row && this.editingCell?.col === col) return;
     const cellEl = this.tableHostEl.querySelector<HTMLElement>(`[data-row="${row}"][data-col="${col}"]`);
     if (!cellEl) return;
 
@@ -1898,30 +2106,58 @@ export class CsvEditor {
     cellEl.classList.add('is-editing');
     cellEl.innerHTML = '';
 
-    const input = document.createElement('input');
-    input.type = 'text';
-    input.className = 'csv-inline-input';
+    const useTextarea = row > 0 && (Boolean(this.schema.wrap) || origValue.includes('\n'));
+    const input: HTMLInputElement | HTMLTextAreaElement = useTextarea
+      ? document.createElement('textarea')
+      : document.createElement('input');
+    if (input instanceof HTMLInputElement) {
+      input.type = 'text';
+      input.className = 'csv-inline-input';
+    } else {
+      input.className = 'csv-inline-input csv-inline-textarea';
+      input.rows = 1;
+    }
     input.value = seedChar !== undefined ? seedChar : origValue;
 
+    const autoResizeTextarea = () => {
+      if (!(input instanceof HTMLTextAreaElement)) return;
+      input.style.height = 'auto';
+      input.style.height = `${Math.max(35, input.scrollHeight)}px`;
+    };
+    if (input instanceof HTMLTextAreaElement) {
+      input.addEventListener('input', autoResizeTextarea);
+    }
+
     let finished = false;
-    const finish = (commit: boolean, moveDir: 'down' | 'right' | 'left' | 'none') => {
+    const finish = (commit: boolean, moveDir: 'down' | 'right' | 'left' | 'none', fromBlur = false) => {
       if (finished) return;
       finished = true;
       this.editingCell = null;
-      if (commit) {
+      cellEl.classList.remove('is-editing');
+
+      if (commit && input.value !== origValue) {
         this.commitCellValue(row, col, input.value);
-      } else {
+      } else if (row === 0) {
         this.renderTable();
+      } else {
+        this.patchRenderedCell(row, col, this.getEffectiveColumnType(col));
       }
+
       if (moveDir === 'down') this.moveSelection(1, 0);
       else if (moveDir === 'right') this.moveSelection(0, 1);
       else if (moveDir === 'left') this.moveSelection(0, -1);
-      else this.tableHostEl.focus({ preventScroll: true });
+      else if (!fromBlur) this.tableHostEl.focus({ preventScroll: true });
     };
 
-    input.addEventListener('keydown', (e) => {
+    input.addEventListener('keydown', (evt) => {
+      const e = evt as KeyboardEvent;
       e.stopPropagation();
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Enter') {
+        if (e.shiftKey && input instanceof HTMLTextAreaElement) {
+          // Shift+Enter inserts a newline inside wrapped cells
+          return;
+        }
         e.preventDefault();
         finish(true, 'down');
       } else if (e.key === 'Tab') {
@@ -1933,9 +2169,10 @@ export class CsvEditor {
       }
     });
 
-    input.addEventListener('blur', () => finish(true, 'none'));
+    input.addEventListener('blur', () => finish(true, 'none', true));
 
     cellEl.append(input);
+    autoResizeTextarea();
     input.focus();
     if (seedChar === undefined) {
       input.select();
@@ -1945,6 +2182,7 @@ export class CsvEditor {
   }
 
   private startInlineDateEdit(row: number, col: number): void {
+    if (this.editingCell?.row === row && this.editingCell?.col === col) return;
     const cellEl = this.tableHostEl.querySelector<HTMLElement>(`[data-row="${row}"][data-col="${col}"]`);
     if (!cellEl) return;
 
@@ -1959,19 +2197,23 @@ export class CsvEditor {
     input.value = isIsoDateLiteral(origValue) ? origValue : '';
 
     let finished = false;
-    const finish = (commit: boolean) => {
+    const finish = (commit: boolean, fromBlur = false) => {
       if (finished) return;
       finished = true;
       this.editingCell = null;
-      if (commit) {
+      cellEl.classList.remove('is-editing');
+
+      if (commit && input.value !== origValue) {
         this.commitCellValue(row, col, input.value);
       } else {
-        this.renderTable();
+        this.patchRenderedCell(row, col, this.getEffectiveColumnType(col));
       }
-      this.tableHostEl.focus({ preventScroll: true });
+
+      if (!fromBlur) this.tableHostEl.focus({ preventScroll: true });
     };
 
-    input.addEventListener('keydown', (e) => {
+    input.addEventListener('keydown', (evt) => {
+      const e = evt as KeyboardEvent;
       e.stopPropagation();
       if (e.key === 'Enter') {
         e.preventDefault();
@@ -1982,7 +2224,7 @@ export class CsvEditor {
       }
     });
     input.addEventListener('change', () => finish(true));
-    input.addEventListener('blur', () => finish(true));
+    input.addEventListener('blur', () => finish(true, true));
 
     cellEl.append(input);
     input.focus();
