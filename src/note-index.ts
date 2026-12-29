@@ -24,6 +24,7 @@ import {
   type NoteTokens,
   type ProjectSummary,
   type TargetDateMarker,
+  type TimeBlock,
 } from './workspace-tokens';
 
 const EXT_RE = /\.(md|markdown|txt|canvas)$/i;
@@ -217,7 +218,8 @@ export class NoteIndex {
       prev.tokens.tasks.length !== nextTokens.tasks.length ||
       prev.tokens.isProject !== nextTokens.isProject ||
       prev.tokens.flashcards.length !== nextTokens.flashcards.length ||
-      prev.tokens.spans.length !== nextTokens.spans.length;
+      prev.tokens.spans.length !== nextTokens.spans.length ||
+      prev.tokens.timeBlocks.length !== nextTokens.timeBlocks.length;
     const tagsChanged =
       prev.tagsLower.length !== nextTagsLower.length ||
       prev.tagsLower.some((t, i) => t !== nextTagsLower[i]);
@@ -454,6 +456,39 @@ export class NoteIndex {
     return out;
   }
 
+  getAllTimeBlocks(): TimeBlock[] {
+    const out: TimeBlock[] = [];
+    for (const meta of this.byPath.values()) {
+      if (meta.tokens.timeBlocks.length > 0) {
+        out.push(...meta.tokens.timeBlocks);
+      }
+    }
+    out.sort(
+      (a, b) =>
+        a.date.localeCompare(b.date) ||
+        a.startMinutes - b.startMinutes ||
+        a.endMinutes - b.endMinutes ||
+        a.lineNumber - b.lineNumber,
+    );
+    return out;
+  }
+
+  getTimeBlocksByDate(isoDate: string): TimeBlock[] {
+    const out: TimeBlock[] = [];
+    for (const meta of this.byPath.values()) {
+      for (const tb of meta.tokens.timeBlocks) {
+        if (tb.date === isoDate) out.push(tb);
+      }
+    }
+    out.sort(
+      (a, b) =>
+        a.startMinutes - b.startMinutes ||
+        a.endMinutes - b.endMinutes ||
+        a.lineNumber - b.lineNumber,
+    );
+    return out;
+  }
+
   getDailyNotesByDate(isoDate: string): Note[] {
     const out: Note[] = [];
     for (const meta of this.byPath.values()) {
@@ -488,6 +523,9 @@ export class NoteIndex {
       }
       for (const m of meta.tokens.targetMarkers) {
         dates.add(m.date);
+      }
+      for (const tb of meta.tokens.timeBlocks) {
+        dates.add(tb.date);
       }
       for (const d of meta.tokens.dailyDates) {
         dates.add(d);

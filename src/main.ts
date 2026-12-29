@@ -116,15 +116,28 @@ import {
 } from './tauri-oauth';
 import { VirtualNoteList } from './virtual-note-list';
 import {
+  addSystemFont,
   applyFont,
   applyFontSize,
+  applyLineHeight,
+  applyNoteWidth,
+  applyParagraphSpacing,
   applyTheme,
   DEFAULT_FONT_SIZE,
+  DEFAULT_LINE_HEIGHT,
+  DEFAULT_NOTE_WIDTH,
+  DEFAULT_PARAGRAPH_SPACING,
   FONTS,
+  getCustomFonts,
   getStoredFont,
   getStoredFontSize,
+  getStoredLineHeight,
+  getStoredNoteWidth,
+  getStoredParagraphSpacing,
   getStoredTheme,
+  removeCustomFont,
   THEMES,
+  type NoteWidthSetting,
 } from './themes';
 import type {
   DropboxAccount,
@@ -140,6 +153,7 @@ import type {
 import {
   buildCalendarDayNoteFooterHtml,
   buildCalendarDayPillsHtml,
+  buildCalendarDayScheduleHtml,
   buildCalendarDayTasksHtml,
   buildCalendarMainHtml,
   buildCalendarSidebarHtml,
@@ -158,6 +172,7 @@ import {
   type TaskFilterMode,
 } from './views/productivity-views';
 import {
+  formatMinutesHHMM,
   type FlashcardDeck,
   type FlashcardItem,
   type TaskStatus,
@@ -218,6 +233,7 @@ interface AppState {
   saveState: SaveState;
   secondarySaveState: SaveState;
   splitRatio: number;
+  sidebarWidth: number;
   listPaneWidth: number;
   syncMessage: string | null;
   syncing: boolean;
@@ -309,10 +325,27 @@ function getInitialSortOrder(): SortOrder {
 
 const SIDE_EDITOR_MODE_KEY = 'dropbox_bear_side_editor_mode';
 const SPLIT_RATIO_KEY = 'dropbox_bear_split_ratio';
+const SIDEBAR_WIDTH_KEY = 'dropbox_bear_sidebar_width';
+const DEFAULT_SIDEBAR_WIDTH = 218;
+const MIN_SIDEBAR_WIDTH = 160;
+const MAX_SIDEBAR_WIDTH = 380;
+
 const LIST_PANE_WIDTH_KEY = 'dropbox_bear_list_pane_width';
 const DEFAULT_LIST_PANE_WIDTH = 296;
 const MIN_LIST_PANE_WIDTH = 190;
 const MAX_LIST_PANE_WIDTH = 540;
+
+function getInitialSidebarWidth(): number {
+  try {
+    const raw = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY));
+    if (Number.isFinite(raw) && raw >= MIN_SIDEBAR_WIDTH && raw <= MAX_SIDEBAR_WIDTH) {
+      return Math.round(raw);
+    }
+  } catch {
+    // ignore
+  }
+  return DEFAULT_SIDEBAR_WIDTH;
+}
 
 function getInitialSideEditorMode(): EditorMode {
   const saved = localStorage.getItem(SIDE_EDITOR_MODE_KEY);
@@ -361,6 +394,7 @@ const state: AppState = {
   saveState: 'saved',
   secondarySaveState: 'saved',
   splitRatio: getInitialSplitRatio(),
+  sidebarWidth: getInitialSidebarWidth(),
   listPaneWidth: getInitialListPaneWidth(),
   syncMessage: null,
   syncing: false,
@@ -557,13 +591,29 @@ function setNativeWindowTheme(themeId: ThemeId): void {
   });
 }
 
+function requestEditorsMeasure(): void {
+  bearEditor?.requestMeasure();
+  sideBearEditor?.requestMeasure();
+}
+
 window.addEventListener('storage', (e) => {
   if (e.key === 'dropbox_bear_theme' || e.key === 'color-scheme') {
     setAppTheme(getStoredTheme());
   } else if (e.key === 'dropbox_bear_font_size') {
     applyFontSize(getStoredFontSize());
-  } else if (e.key === 'dropbox_bear_font') {
+    requestEditorsMeasure();
+  } else if (e.key === 'dropbox_bear_line_height') {
+    applyLineHeight(getStoredLineHeight());
+    requestEditorsMeasure();
+  } else if (e.key === 'dropbox_bear_paragraph_spacing') {
+    applyParagraphSpacing(getStoredParagraphSpacing());
+    requestEditorsMeasure();
+  } else if (e.key === 'dropbox_bear_note_width') {
+    applyNoteWidth(getStoredNoteWidth());
+    requestEditorsMeasure();
+  } else if (e.key === 'dropbox_bear_font' || e.key === 'dropbox_bear_custom_fonts') {
     applyFont(getStoredFont());
+    requestEditorsMeasure();
   }
 });
 
@@ -1683,6 +1733,17 @@ function refreshCalendarDayDynamicSections(dateIso: string): void {
     tasksSection.innerHTML = buildCalendarDayTasksHtml(ctx, dateIso);
     wireCalendarDayTasksSection(tasksSection, dateIso);
   }
+  const scheduleSection = document.getElementById('cal-day-schedule-section');
+  const addBlockForm = document.getElementById('cal-day-add-block-form');
+  if (scheduleSection && (!addBlockForm || addBlockForm.hidden)) {
+    const prevScroll = scheduleSection.querySelector<HTMLElement>('.cal-timeline-scroll')?.scrollTop ?? 0;
+    scheduleSection.innerHTML = buildCalendarDayScheduleHtml(ctx, dateIso);
+    wireCalendarDayScheduleSection(scheduleSection, dateIso);
+    const nextScroll = scheduleSection.querySelector<HTMLElement>('.cal-timeline-scroll');
+    if (nextScroll && prevScroll > 0) {
+      nextScroll.scrollTop = prevScroll;
+    }
+  }
 }
 
 async function ensureDailyNoteExistsInPlace(dateIso: string, initialContent: string): Promise<Note | null> {
@@ -1931,6 +1992,69 @@ async function addTaskForDate(dateIso: string, rawTaskText: string): Promise<voi
     }
   } else {
     const created = await ensureDailyNoteExistsInPlace(dateIso, `${taskLine}\n`);
+    if (!created) return;
+    if (activeDailySession && activeDailySession.dateIso === dateIso) {
+      activeDailySession.notePathLower = created.pathLower;
+      activeDailySession.latestContent = created.content;
+      const host = document.getElementById('cal-day-editor-host');
+      if (host) host.dataset.dailyNotePath = created.pathLower;
+      bearEditor?.setDoc(created.content);
+    }
+    if (state.filter.kind === 'calendar' && state.calendarViewMode === 'day' && state.calendarSelectedDate === dateIso) {
+      refreshCalendarDayDynamicSections(dateIso);
+      refreshCalendarDayFooter(dateIso, 'Saved');
+      setDailySaveStatus('Saved', 1600);
+    }
+  }
+}
+
+async function addTimeBlockForDate(
+  dateIso: string,
+  startTime: string,
+  endTime: string,
+  rawTitle: string,
+): Promise<void> {
+  const title = rawTitle.trim();
+  if (!title) return;
+
+  const blockLine = `${startTime}-${endTime}: ${title}`;
+
+  if (activeDailySession && activeDailySession.dateIso === dateIso && activeDailySession.creatingPromise) {
+    await activeDailySession.creatingPromise;
+  }
+
+  const existing = noteIndex.getDailyNotesByDate(dateIso);
+  const targetNote: Note | null = existing[0] ?? null;
+
+  if (targetNote) {
+    const base = targetNote.content;
+    const prefix = base.length === 0 ? '' : base.endsWith('\n') ? '' : '\n';
+    const nextContent = `${base}${prefix}${blockLine}\n`;
+    targetNote.content = nextContent;
+    targetNote.title = extractNoteTitle(nextContent, targetNote.name);
+    targetNote.snippet = extractNoteSnippet(nextContent, targetNote.title, targetNote.name);
+    targetNote.tags = extractTags(nextContent, targetNote.name);
+    dirtyNotePaths.add(targetNote.pathLower);
+    noteIndex.updateNote(targetNote);
+
+    if (activeDailySession && activeDailySession.notePathLower === targetNote.pathLower) {
+      activeDailySession.latestContent = nextContent;
+      bearEditor?.setDoc(nextContent);
+    }
+
+    renderSidebarOnly();
+    renderNoteListOnly();
+    if (state.filter.kind === 'calendar' && state.calendarViewMode === 'day' && state.calendarSelectedDate === dateIso) {
+      refreshCalendarDayDynamicSections(dateIso);
+      refreshCalendarDayFooter(dateIso, 'Saving…');
+    }
+
+    await persistNoteDirectly(targetNote);
+    if (state.filter.kind === 'calendar' && state.calendarViewMode === 'day' && state.calendarSelectedDate === dateIso) {
+      setDailySaveStatus('Saved', 1600);
+    }
+  } else {
+    const created = await ensureDailyNoteExistsInPlace(dateIso, `${blockLine}\n`);
     if (!created) return;
     if (activeDailySession && activeDailySession.dateIso === dateIso) {
       activeDailySession.notePathLower = created.pathLower;
@@ -2385,6 +2509,118 @@ function syncFontSizeControls(px: number): void {
   if (readout) readout.textContent = `${px}px`;
 }
 
+function syncLineHeightControls(val: number): void {
+  const slider = document.getElementById('settings-line-height') as HTMLInputElement | null;
+  const readout = document.getElementById('line-height-value');
+  if (slider) slider.value = String(val);
+  if (readout) readout.textContent = val.toFixed(2).replace(/0$/, '');
+}
+
+function syncParagraphSpacingControls(px: number): void {
+  const slider = document.getElementById('settings-paragraph-spacing') as HTMLInputElement | null;
+  const readout = document.getElementById('paragraph-spacing-value');
+  if (slider) slider.value = String(px);
+  if (readout) readout.textContent = `${px}px`;
+}
+
+function syncNoteWidthControls(val: NoteWidthSetting): void {
+  const slider = document.getElementById('settings-note-width') as HTMLInputElement | null;
+  const readout = document.getElementById('note-width-value');
+  const fullBtn = document.getElementById('note-width-full') as HTMLButtonElement | null;
+  const isFull = val === 'full';
+  if (slider) {
+    slider.value = isFull ? String(DEFAULT_NOTE_WIDTH) : String(val);
+  }
+  if (readout) readout.textContent = isFull ? 'Full' : `${val}px`;
+  if (fullBtn) {
+    fullBtn.classList.toggle('active', isFull);
+    fullBtn.setAttribute('aria-pressed', String(isFull));
+  }
+}
+
+function showCustomFontError(message: string | null): void {
+  const el = document.getElementById('custom-font-error');
+  if (!el) return;
+  if (!message) {
+    el.hidden = true;
+    el.textContent = '';
+  } else {
+    el.hidden = false;
+    el.textContent = message;
+  }
+}
+
+function renderFontSettings(): void {
+  const fontSelect = document.getElementById('settings-font') as HTMLSelectElement | null;
+  const chipsContainer = document.getElementById('custom-fonts-list') as HTMLDivElement | null;
+  const currentFont = getStoredFont();
+  const customFonts = getCustomFonts();
+
+  if (fontSelect) {
+    const builtinOptions = FONTS.map(
+      (f) =>
+        `<option value="${f.id}" ${f.id === currentFont ? 'selected' : ''}>${escapeHtml(f.label)} (${f.category})</option>`,
+    ).join('');
+    if (customFonts.length > 0) {
+      const customOptions = customFonts
+        .map((f) => {
+          const id: FontId = `custom:${f.id}`;
+          return `<option value="${escapeHtml(id)}" ${id === currentFont ? 'selected' : ''}>${escapeHtml(f.label)} (${f.category})</option>`;
+        })
+        .join('');
+      fontSelect.innerHTML = `<optgroup label="Built-in Fonts">${builtinOptions}</optgroup><optgroup label="Local Fonts">${customOptions}</optgroup>`;
+    } else {
+      fontSelect.innerHTML = builtinOptions;
+    }
+  }
+
+  if (chipsContainer) {
+    if (customFonts.length === 0) {
+      chipsContainer.hidden = true;
+      chipsContainer.innerHTML = '';
+    } else {
+      chipsContainer.hidden = false;
+      chipsContainer.innerHTML = customFonts
+        .map((f) => {
+          const id: FontId = `custom:${f.id}`;
+          const isActive = id === currentFont;
+          return `
+            <span class="custom-font-chip${isActive ? ' active' : ''}" data-font-id="${escapeHtml(f.id)}">
+              <span class="custom-font-chip-name" data-select-custom-font="${escapeHtml(id)}" title="Use ${escapeHtml(f.label)}">${escapeHtml(f.label)}</span>
+              <button type="button" class="custom-font-chip-remove" data-remove-custom-font="${escapeHtml(f.id)}" aria-label="Remove ${escapeHtml(f.label)}">&times;</button>
+            </span>
+          `;
+        })
+        .join('');
+
+      for (const nameEl of chipsContainer.querySelectorAll<HTMLElement>('[data-select-custom-font]')) {
+        nameEl.addEventListener('click', () => {
+          const id = nameEl.dataset.selectCustomFont as FontId | undefined;
+          if (!id) return;
+          applyFont(id);
+          requestEditorsMeasure();
+          renderFontSettings();
+        });
+      }
+
+      for (const removeBtn of chipsContainer.querySelectorAll<HTMLButtonElement>('[data-remove-custom-font]')) {
+        removeBtn.addEventListener('click', () => {
+          const id = removeBtn.dataset.removeCustomFont;
+          if (!id) return;
+          const wasActive = getStoredFont() === `custom:${id}`;
+          removeCustomFont(id);
+          if (wasActive) {
+            applyFont('system');
+            requestEditorsMeasure();
+          }
+          showCustomFontError(null);
+          renderFontSettings();
+        });
+      }
+    }
+  }
+}
+
 function openSettingsDialog(): void {
   const dialog = document.getElementById('settings-dialog') as HTMLDialogElement;
   const folderInput = document.getElementById('settings-folder') as HTMLInputElement;
@@ -2427,13 +2663,11 @@ function openSettingsDialog(): void {
   }
 
   syncFontSizeControls(getStoredFontSize());
-
-  const fontSelect = document.getElementById('settings-font') as HTMLSelectElement;
-  const currentFont = getStoredFont();
-  fontSelect.innerHTML = FONTS.map(
-    (f) =>
-      `<option value="${f.id}" ${f.id === currentFont ? 'selected' : ''}>${escapeHtml(f.label)} (${f.category})</option>`,
-  ).join('');
+  syncLineHeightControls(getStoredLineHeight());
+  syncParagraphSpacingControls(getStoredParagraphSpacing());
+  syncNoteWidthControls(getStoredNoteWidth());
+  showCustomFontError(null);
+  renderFontSettings();
 
   for (const toggle of dialog.querySelectorAll<HTMLInputElement>('[data-feature-toggle]')) {
     const feature = toggle.dataset.featureToggle as OptionalFeatureId | undefined;
@@ -2776,6 +3010,22 @@ function wireNoteContextMenu(): void {
       } else {
         void openNoteToSide(targetPath);
       }
+    } else if (action === 'new-note-inside' || action === 'new-folder-inside') {
+      const mode = action === 'new-folder-inside' ? 'folder' : 'note';
+      void (async () => {
+        await navigateToNote(targetPath);
+        const note = noteIndex.getByPath(targetPath);
+        if (!note) return;
+        const summary = noteIndex.getChildrenForNote(note);
+        renderNoteInsidePanel(note, {
+          mode,
+          targetFolder: summary.companionFolderDisplay,
+        });
+        document.getElementById('note-inside-container')?.scrollIntoView({
+          block: 'nearest',
+          behavior: 'smooth',
+        });
+      })();
     } else if (action === 'duplicate') {
       void duplicateNoteByPath(targetPath);
     } else if (action === 'delete') {
@@ -2832,9 +3082,70 @@ function wireDialogs(): void {
 
   settingsCancel.addEventListener('click', () => settingsDialog.close());
 
+  // Settings tab navigation (Bear-style minimal preferences)
+  const settingsTabs = Array.from(
+    settingsDialog.querySelectorAll<HTMLButtonElement>('[data-settings-tab]'),
+  );
+  const settingsPanels = Array.from(
+    settingsDialog.querySelectorAll<HTMLElement>('[data-settings-panel]'),
+  );
+  const activateSettingsTab = (tabId: string) => {
+    for (const tab of settingsTabs) {
+      const active = tab.dataset.settingsTab === tabId;
+      tab.classList.toggle('is-active', active);
+      tab.setAttribute('aria-selected', String(active));
+    }
+    for (const panel of settingsPanels) {
+      panel.hidden = panel.dataset.settingsPanel !== tabId;
+    }
+  };
+  for (const tab of settingsTabs) {
+    tab.addEventListener('click', () => {
+      const id = tab.dataset.settingsTab;
+      if (id) activateSettingsTab(id);
+    });
+    tab.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      const visibleTabs = settingsTabs.filter((t) => !t.hidden && t.isConnected);
+      const idx = visibleTabs.indexOf(tab);
+      if (idx === -1) return;
+      e.preventDefault();
+      const next = visibleTabs[(idx + (e.key === 'ArrowRight' ? 1 : -1) + visibleTabs.length) % visibleTabs.length];
+      const nextId = next.dataset.settingsTab;
+      if (nextId) activateSettingsTab(nextId);
+      next.focus();
+    });
+  }
+
   const fontSelect = document.getElementById('settings-font') as HTMLSelectElement;
   fontSelect.addEventListener('change', () => {
     applyFont(fontSelect.value as FontId);
+    requestEditorsMeasure();
+    renderFontSettings();
+  });
+
+  const customFontNameInput = document.getElementById('custom-font-name-input') as HTMLInputElement;
+  const addSystemFontBtn = document.getElementById('add-system-font-btn') as HTMLButtonElement;
+
+  const handleAddSystemFont = () => {
+    showCustomFontError(null);
+    try {
+      const entry = addSystemFont(customFontNameInput.value);
+      customFontNameInput.value = '';
+      applyFont(`custom:${entry.id}`);
+      requestEditorsMeasure();
+      renderFontSettings();
+    } catch (err) {
+      showCustomFontError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  addSystemFontBtn.addEventListener('click', handleAddSystemFont);
+  customFontNameInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      handleAddSystemFont();
+    }
   });
 
   const fontSlider = document.getElementById('settings-font-size') as HTMLInputElement;
@@ -2845,18 +3156,68 @@ function wireDialogs(): void {
   fontSlider.addEventListener('input', () => {
     const px = applyFontSize(Number(fontSlider.value));
     syncFontSizeControls(px);
+    requestEditorsMeasure();
   });
   fontDec.addEventListener('click', () => {
     const px = applyFontSize(getStoredFontSize() - 1);
     syncFontSizeControls(px);
+    requestEditorsMeasure();
   });
   fontInc.addEventListener('click', () => {
     const px = applyFontSize(getStoredFontSize() + 1);
     syncFontSizeControls(px);
+    requestEditorsMeasure();
   });
   fontReset.addEventListener('click', () => {
     const px = applyFontSize(DEFAULT_FONT_SIZE);
     syncFontSizeControls(px);
+    requestEditorsMeasure();
+  });
+
+  const lineHeightSlider = document.getElementById('settings-line-height') as HTMLInputElement;
+  const lineHeightReset = document.getElementById('line-height-reset') as HTMLButtonElement;
+  lineHeightSlider.addEventListener('input', () => {
+    const val = applyLineHeight(Number(lineHeightSlider.value));
+    syncLineHeightControls(val);
+    requestEditorsMeasure();
+  });
+  lineHeightReset.addEventListener('click', () => {
+    const val = applyLineHeight(DEFAULT_LINE_HEIGHT);
+    syncLineHeightControls(val);
+    requestEditorsMeasure();
+  });
+
+  const paraSpacingSlider = document.getElementById('settings-paragraph-spacing') as HTMLInputElement;
+  const paraSpacingReset = document.getElementById('paragraph-spacing-reset') as HTMLButtonElement;
+  paraSpacingSlider.addEventListener('input', () => {
+    const val = applyParagraphSpacing(Number(paraSpacingSlider.value));
+    syncParagraphSpacingControls(val);
+    requestEditorsMeasure();
+  });
+  paraSpacingReset.addEventListener('click', () => {
+    const val = applyParagraphSpacing(DEFAULT_PARAGRAPH_SPACING);
+    syncParagraphSpacingControls(val);
+    requestEditorsMeasure();
+  });
+
+  const noteWidthSlider = document.getElementById('settings-note-width') as HTMLInputElement;
+  const noteWidthFull = document.getElementById('note-width-full') as HTMLButtonElement;
+  const noteWidthReset = document.getElementById('note-width-reset') as HTMLButtonElement;
+  noteWidthSlider.addEventListener('input', () => {
+    const val = applyNoteWidth(Number(noteWidthSlider.value));
+    syncNoteWidthControls(val);
+    requestEditorsMeasure();
+  });
+  noteWidthFull.addEventListener('click', () => {
+    const next: NoteWidthSetting = getStoredNoteWidth() === 'full' ? DEFAULT_NOTE_WIDTH : 'full';
+    const val = applyNoteWidth(next);
+    syncNoteWidthControls(val);
+    requestEditorsMeasure();
+  });
+  noteWidthReset.addEventListener('click', () => {
+    const val = applyNoteWidth(DEFAULT_NOTE_WIDTH);
+    syncNoteWidthControls(val);
+    requestEditorsMeasure();
   });
 
   for (const toggle of settingsDialog.querySelectorAll<HTMLInputElement>('[data-feature-toggle]')) {
@@ -3094,6 +3455,8 @@ function wireDialogs(): void {
 
   if (!isTauri()) {
     document.getElementById('settings-local-ai-section')?.remove();
+    document.getElementById('settings-ai-tab')?.remove();
+    settingsDialog.querySelector('[data-settings-panel="ai"]')?.remove();
   }
 
   document.getElementById('rescan-local-ai-btn')?.addEventListener('click', () => {
@@ -3795,6 +4158,275 @@ async function renderMarkdownPreviewInto(
     });
   }
 
+  // 2b. Render clickable inline #tags (matching Live Preview)
+  const readTagRe = /(^|[\s([{"'])(#[\p{L}\p{N}_][\p{L}\p{N}_\-/]*)/gu;
+  const readHexColorRe = /^[0-9a-f]{3}([0-9a-f]{3})?([0-9a-f]{2})?$/i;
+  const tagTextNodes: Text[] = [];
+  const walker = document.createTreeWalker(preview, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      if (!node.nodeValue || !node.nodeValue.includes('#')) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      const parent = node.parentElement;
+      if (
+        !parent ||
+        parent.closest('code, pre, a, button, h1, h2, h3, h4, h5, h6, script, style, .read-tag')
+      ) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  let currentTextNode: Node | null;
+  while ((currentTextNode = walker.nextNode())) {
+    tagTextNodes.push(currentTextNode as Text);
+  }
+
+  for (const textNode of tagTextNodes) {
+    const text = textNode.nodeValue ?? '';
+    readTagRe.lastIndex = 0;
+    let lastIndex = 0;
+    let frag: DocumentFragment | null = null;
+
+    for (const match of text.matchAll(readTagRe)) {
+      const prefix = match[1];
+      const rawTag = match[2];
+      const fullTag = rawTag.replace(/\/+$/, '');
+      const tagBody = fullTag.slice(1);
+      if (!tagBody || /^\d+$/.test(tagBody) || readHexColorRe.test(tagBody)) continue;
+
+      const matchStart = (match.index ?? 0) + prefix.length;
+      const matchEnd = matchStart + fullTag.length;
+
+      if (!frag) frag = document.createDocumentFragment();
+      if (matchStart > lastIndex) {
+        frag.appendChild(document.createTextNode(text.slice(lastIndex, matchStart)));
+      }
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'read-tag';
+      btn.dataset.readTag = tagBody;
+      btn.textContent = fullTag;
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        const parts = tagBody.toLowerCase().split('/');
+        let acc = '';
+        for (let i = 0; i < parts.length - 1; i++) {
+          acc = acc ? `${acc}/${parts[i]}` : parts[i];
+          state.expandedTags.add(acc);
+        }
+        saveExpandedTags(state.expandedTags);
+        applyFilter({ kind: 'tag', tag: tagBody });
+      });
+      frag.appendChild(btn);
+      lastIndex = matchEnd;
+    }
+
+    if (frag) {
+      if (lastIndex < text.length) {
+        frag.appendChild(document.createTextNode(text.slice(lastIndex)));
+      }
+      textNode.replaceWith(frag);
+    }
+  }
+
+  // 2d. Render inline date/time markers (@due:YYYY-MM-DD, @YYYY-MM-DD..YYYY-MM-DD, @YYYY-MM-DD)
+  const readDateTokenRe =
+    /(^|[\s([{"'])(@(?:due:\d{4}-\d{2}-\d{2}|\d{4}-\d{2}-\d{2}(?:\.\.\d{4}-\d{2}-\d{2})?))(?=$|[\s.,;:!?)\]}"'])/g;
+  const dateTextNodes: Text[] = [];
+  const dateWalker = document.createTreeWalker(preview, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      if (!node.nodeValue || !node.nodeValue.includes('@')) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      const parent = node.parentElement;
+      if (
+        !parent ||
+        parent.closest('code, pre, a, button, script, style, .cm-bear-date-pill')
+      ) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  let currentDateNode: Node | null;
+  while ((currentDateNode = dateWalker.nextNode())) {
+    dateTextNodes.push(currentDateNode as Text);
+  }
+
+  for (const textNode of dateTextNodes) {
+    const text = textNode.nodeValue ?? '';
+    readDateTokenRe.lastIndex = 0;
+    let lastIndex = 0;
+    let frag: DocumentFragment | null = null;
+
+    for (const m of text.matchAll(readDateTokenRe)) {
+      const prefix = m[1];
+      const tok = m[2];
+      const matchStart = (m.index ?? 0) + prefix.length;
+      const matchEnd = matchStart + tok.length;
+
+      if (!frag) frag = document.createDocumentFragment();
+      if (matchStart > lastIndex) {
+        frag.appendChild(document.createTextNode(text.slice(lastIndex, matchStart)));
+      }
+
+      const span = document.createElement('span');
+      span.className = tok.startsWith('@due:')
+        ? 'cm-bear-date-pill cm-bear-date-due'
+        : tok.includes('..')
+          ? 'cm-bear-date-pill cm-bear-date-span'
+          : 'cm-bear-date-pill';
+      span.textContent = tok;
+      frag.appendChild(span);
+      lastIndex = matchEnd;
+    }
+
+    if (frag) {
+      if (lastIndex < text.length) {
+        frag.appendChild(document.createTextNode(text.slice(lastIndex)));
+      }
+      textNode.replaceWith(frag);
+    }
+  }
+
+  // 2c. Render 4-state task checkboxes ([ ], [/], [!], [x]) in Read view
+  const readTaskLines: number[] = [];
+  {
+    const mdLines = markdown.split(/\r?\n/);
+    let inFence = false;
+    let fenceChar = '';
+    let fenceLen = 0;
+    const taskLineRe = /^[ \t]*(?:[-*+]|\d+\.)[ \t]+\[([ /!xX])\](?:[ \t]+|$)/;
+    let idx = 0;
+    if (mdLines[0]?.trim() === '---') {
+      for (let j = 1; j < mdLines.length; j++) {
+        if (mdLines[j].trim() === '---') {
+          idx = j + 1;
+          break;
+        }
+      }
+    }
+    for (; idx < mdLines.length; idx++) {
+      const line = mdLines[idx];
+      const fm = /^[ \t]*(`{3,}|~{3,})/.exec(line);
+      if (!inFence) {
+        if (fm && !(fm[1][0] === '`' && line.slice(fm[0].length).includes('`'))) {
+          inFence = true;
+          fenceChar = fm[1][0];
+          fenceLen = fm[1].length;
+          continue;
+        }
+      } else {
+        const trimmed = line.trim();
+        if (trimmed.startsWith(fenceChar.repeat(fenceLen)) && /^(`+|~+)$/.test(trimmed)) {
+          inFence = false;
+        }
+        continue;
+      }
+      if (taskLineRe.test(line)) {
+        readTaskLines.push(idx + 1);
+      }
+    }
+  }
+
+  let readTaskIdx = 0;
+  for (const li of Array.from(preview.querySelectorAll<HTMLLIElement>('li'))) {
+    const firstEl = li.firstElementChild;
+    const container: HTMLElement =
+      firstEl && firstEl.tagName === 'P' ? (firstEl as HTMLElement) : li;
+
+    let status: TaskStatus | null = null;
+    let replaceTarget: ChildNode | null = null;
+    let textNodeToTrim: Text | null = null;
+    let trimChars = 0;
+
+    const firstChild = container.firstChild;
+    if (
+      firstChild &&
+      firstChild.nodeType === Node.ELEMENT_NODE &&
+      (firstChild as HTMLElement).tagName === 'INPUT' &&
+      (firstChild as HTMLInputElement).type === 'checkbox'
+    ) {
+      status = (firstChild as HTMLInputElement).checked ? 'done' : 'open';
+      replaceTarget = firstChild;
+    } else if (firstChild && firstChild.nodeType === Node.TEXT_NODE) {
+      const textVal = firstChild.nodeValue ?? '';
+      const tm = /^\s*\[([ /!xX])\](?:[ \t]+|$)/.exec(textVal);
+      if (tm) {
+        const ch = tm[1];
+        status =
+          ch === 'x' || ch === 'X'
+            ? 'done'
+            : ch === '/'
+              ? 'in-progress'
+              : ch === '!'
+                ? 'blocked'
+                : 'open';
+        textNodeToTrim = firstChild as Text;
+        trimChars = tm[0].length;
+      }
+    }
+
+    if (!status) continue;
+
+    const lineNumber = readTaskLines[readTaskIdx++];
+    const statusClass =
+      status === 'done'
+        ? 'is-done'
+        : status === 'in-progress'
+          ? 'is-progress'
+          : status === 'blocked'
+            ? 'is-blocked'
+            : 'is-open';
+
+    li.classList.add('read-task-item', statusClass);
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `cm-bear-task-btn read-task-btn ${statusClass}`;
+    btn.title =
+      status === 'done'
+        ? 'Mark task incomplete (Shift+click to cycle status)'
+        : 'Mark task complete (Shift+click to cycle status)';
+    btn.setAttribute('aria-label', btn.title);
+    if (status === 'done') {
+      btn.innerHTML =
+        '<svg width="10" height="10" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.5 6.3L4.9 8.7L9.5 3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    } else if (status === 'in-progress') {
+      btn.innerHTML =
+        '<svg width="10" height="10" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M6 1.5A4.5 4.5 0 0 1 6 10.5Z" fill="currentColor"/></svg>';
+    } else if (status === 'blocked') {
+      btn.innerHTML =
+        '<svg width="10" height="10" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M6 2.8v3.6M6 8.8h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
+    }
+
+    if (targetNote && lineNumber) {
+      const currentStatus = status;
+      const notePath = targetNote.pathLower;
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const nextStatus = nextStatusForClick(currentStatus, e.shiftKey);
+        void toggleTaskInNote(notePath, lineNumber, nextStatus);
+      });
+    } else {
+      btn.disabled = true;
+    }
+
+    if (replaceTarget) {
+      const nextSib = replaceTarget.nextSibling;
+      if (nextSib && nextSib.nodeType === Node.TEXT_NODE && nextSib.nodeValue?.startsWith(' ')) {
+        nextSib.nodeValue = nextSib.nodeValue.slice(1);
+      }
+      replaceTarget.replaceWith(btn);
+    } else if (textNodeToTrim) {
+      textNodeToTrim.nodeValue = (textNodeToTrim.nodeValue ?? '').slice(trimChars);
+      container.insertBefore(btn, textNodeToTrim);
+    }
+  }
+
   // 3. Render standalone YouTube & Spotify embeds
   for (const p of Array.from(preview.querySelectorAll<HTMLParagraphElement>('p'))) {
     const onlyLink =
@@ -4149,6 +4781,7 @@ function getCalendarContext(): CalendarRenderContext {
     spans: noteIndex.getAllSpans(),
     tasks: noteIndex.getAllTasks(),
     targetMarkers: noteIndex.getAllTargetMarkers(),
+    timeBlocks: noteIndex.getAllTimeBlocks(),
     dailyNotesMap: noteIndex.getAllDailyNotesMap(),
   };
 }
@@ -5273,7 +5906,7 @@ function renderBacklinksPanel(note: Note): void {
 
   container.hidden = false;
   container.innerHTML = `
-    <details class="backlinks-panel" open>
+    <details class="backlinks-panel">
       <summary>Backlinks (${backlinks.length})</summary>
       <div class="backlinks-list">
         ${backlinks
@@ -6366,6 +6999,110 @@ function wireCalendarDayTasksSection(sectionEl: HTMLElement, dateIso: string): v
   });
 }
 
+function wireCalendarDayScheduleSection(sectionEl: HTMLElement, dateIso: string): void {
+  const addBtn = sectionEl.querySelector<HTMLButtonElement>('#cal-day-add-block-btn');
+  const form = sectionEl.querySelector<HTMLFormElement>('#cal-day-add-block-form');
+  const startInput = sectionEl.querySelector<HTMLInputElement>('#cal-day-block-start');
+  const endInput = sectionEl.querySelector<HTMLInputElement>('#cal-day-block-end');
+  const titleInput = sectionEl.querySelector<HTMLInputElement>('#cal-day-block-title');
+  const cancelBtn = sectionEl.querySelector<HTMLButtonElement>('#cal-day-add-block-cancel');
+  const errorEl = sectionEl.querySelector<HTMLElement>('#cal-day-block-error');
+
+  const showErr = (msg: string | null) => {
+    if (!errorEl) return;
+    errorEl.hidden = !msg;
+    errorEl.textContent = msg ?? '';
+  };
+
+  const openForm = (prefillHour?: number) => {
+    if (!form) return;
+    showErr(null);
+    if (typeof prefillHour === 'number' && startInput && endInput) {
+      const startMin = Math.max(0, Math.min(23, prefillHour)) * 60;
+      const endMin = prefillHour >= 23 ? 23 * 60 + 59 : (prefillHour + 1) * 60;
+      startInput.value = formatMinutesHHMM(startMin);
+      endInput.value = formatMinutesHHMM(endMin);
+    }
+    form.hidden = false;
+    titleInput?.focus();
+  };
+
+  const closeForm = (restoreFocus = false) => {
+    if (!form) return;
+    form.hidden = true;
+    showErr(null);
+    if (titleInput) titleInput.value = '';
+    if (restoreFocus) addBtn?.focus();
+  };
+
+  addBtn?.addEventListener('click', () => {
+    if (form && !form.hidden) {
+      closeForm(true);
+    } else {
+      openForm();
+    }
+  });
+
+  cancelBtn?.addEventListener('click', () => closeForm(true));
+
+  form?.addEventListener('keydown', (e) => {
+    if (e.isComposing) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeForm(true);
+    }
+  });
+
+  form?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const startVal = startInput?.value.trim() ?? '';
+    const endVal = endInput?.value.trim() ?? '';
+    const titleVal = titleInput?.value.trim() ?? '';
+    if (!startVal || !endVal) {
+      showErr('Choose both a start and end time.');
+      return;
+    }
+    if (endVal <= startVal) {
+      showErr('End time must be after start time.');
+      endInput?.focus();
+      return;
+    }
+    if (!titleVal) {
+      showErr('Enter an activity title.');
+      titleInput?.focus();
+      return;
+    }
+    closeForm(false);
+    void addTimeBlockForDate(dateIso, startVal, endVal, titleVal);
+  });
+
+  for (const slotBtn of sectionEl.querySelectorAll<HTMLButtonElement>('[data-cal-slot-hour]')) {
+    slotBtn.addEventListener('click', () => {
+      const hour = Number(slotBtn.dataset.calSlotHour);
+      if (Number.isFinite(hour)) {
+        openForm(hour);
+      }
+    });
+  }
+
+  for (const blockBtn of sectionEl.querySelectorAll<HTMLButtonElement>('[data-cal-block-path]')) {
+    blockBtn.addEventListener('click', () => {
+      const notePath = blockBtn.dataset.calBlockPath;
+      const lineNum = Number(blockBtn.dataset.calBlockLine);
+      if (!notePath) return;
+      if (
+        activeDailySession &&
+        activeDailySession.notePathLower === notePath &&
+        Number.isFinite(lineNum)
+      ) {
+        bearEditor?.scrollToLine(lineNum);
+      } else {
+        void openNoteAtLine(notePath, Number.isFinite(lineNum) ? lineNum : undefined);
+      }
+    });
+  }
+}
+
 function wireCalendarMainPane(pane: HTMLElement): void {
   calendarPaneAbortController?.abort();
   calendarPaneAbortController = new AbortController();
@@ -6456,6 +7193,11 @@ function wireCalendarMainPane(pane: HTMLElement): void {
     const tasksSection = document.getElementById('cal-day-tasks-section');
     if (tasksSection) {
       wireCalendarDayTasksSection(tasksSection, dateIso);
+    }
+    const scheduleSection = document.getElementById('cal-day-schedule-section');
+    if (scheduleSection) {
+      wireTaskCheckboxDelegation(scheduleSection);
+      wireCalendarDayScheduleSection(scheduleSection, dateIso);
     }
 
     const editorHost = document.getElementById('cal-day-editor-host');
@@ -6764,6 +7506,68 @@ function renderEditorPaneOnly(): void {
   wireEditorPane(activeNote);
 }
 
+function wireSidebarPaneResizer(): void {
+  const ws = appRoot.querySelector<HTMLElement>('.workspace');
+  const sidebarPane = ws?.querySelector<HTMLElement>('.sidebar-pane');
+  const resizer = document.getElementById('sidebar-pane-resizer');
+  if (!ws || !sidebarPane || !resizer) return;
+
+  const applyWidth = (px: number) => {
+    const maxAllowed = Math.min(
+      MAX_SIDEBAR_WIDTH,
+      Math.max(MIN_SIDEBAR_WIDTH, Math.floor(window.innerWidth * 0.36)),
+    );
+    const clamped = Math.round(Math.min(maxAllowed, Math.max(MIN_SIDEBAR_WIDTH, px)));
+    state.sidebarWidth = clamped;
+    ws.style.setProperty('--sidebar-width-pref', `${clamped}px`);
+    try {
+      localStorage.setItem(SIDEBAR_WIDTH_KEY, String(clamped));
+    } catch {
+      // ignore
+    }
+  };
+
+  resizer.addEventListener('dblclick', () => {
+    applyWidth(DEFAULT_SIDEBAR_WIDTH);
+  });
+
+  resizer.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      applyWidth(state.sidebarWidth - 16);
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      applyWidth(state.sidebarWidth + 16);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      applyWidth(DEFAULT_SIDEBAR_WIDTH);
+    }
+  });
+
+  resizer.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    resizer.setPointerCapture(e.pointerId);
+    ws.classList.add('is-resizing-sidebar');
+
+    const onMove = (ev: PointerEvent) => {
+      const sidebarRect = sidebarPane.getBoundingClientRect();
+      applyWidth(ev.clientX - sidebarRect.left);
+    };
+
+    const onUp = () => {
+      ws.classList.remove('is-resizing-sidebar');
+      resizer.removeEventListener('pointermove', onMove);
+      resizer.removeEventListener('pointerup', onUp);
+      resizer.removeEventListener('pointercancel', onUp);
+    };
+
+    resizer.addEventListener('pointermove', onMove);
+    resizer.addEventListener('pointerup', onUp);
+    resizer.addEventListener('pointercancel', onUp);
+  });
+}
+
 function wireListPaneResizer(): void {
   const ws = appRoot.querySelector<HTMLElement>('.workspace');
   const listPane = document.getElementById('list-pane');
@@ -6867,7 +7671,7 @@ function renderWorkspace(): void {
   const counts = noteIndex.getCounts(state.starredNotes);
 
   appRoot.innerHTML = `
-    <div class="workspace" style="--list-pane-width: ${state.listPaneWidth}px;" data-mobile-pane="${state.mobilePane}" data-hide-sidebar="${state.hideSidebar}" data-hide-list="${state.hideList}" data-show-ai="${state.showAiPane}">
+    <div class="workspace" style="--sidebar-width-pref: ${state.sidebarWidth}px; --list-pane-width: ${state.listPaneWidth}px;" data-mobile-pane="${state.mobilePane}" data-hide-sidebar="${state.hideSidebar}" data-hide-list="${state.hideList}" data-show-ai="${state.showAiPane}">
       <!-- Pane 1: Navigation, Tags Sidebar & Mini Calendar -->
       <aside class="pane sidebar-pane" aria-label="Navigation and tags">
         <div class="sidebar-header">
@@ -6975,6 +7779,16 @@ function renderWorkspace(): void {
         </div>
       </aside>
 
+      <div
+        id="sidebar-pane-resizer"
+        class="sidebar-pane-resizer"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize tag list"
+        tabindex="0"
+        title="Drag to resize · Double-click to reset"
+      ></div>
+
       <!-- Pane 2: List / Projects / Tasks / Calendar Sidebar / Decks -->
       <section id="list-pane" class="pane list-pane" aria-label="Workspace list"></section>
 
@@ -7001,6 +7815,7 @@ function renderWorkspace(): void {
   `;
 
   // Wire Sidebar controls
+  wireSidebarPaneResizer();
   wireListPaneResizer();
   document.getElementById('open-settings-btn')?.addEventListener('click', openSettingsDialog);
   document.getElementById('sidebar-ai-btn')?.addEventListener('click', () => {
@@ -7506,6 +8321,9 @@ async function enterGoogleDriveSession(): Promise<void> {
 
 // ---------- Bootstrap ----------
 async function init(): Promise<void> {
+  applyLineHeight(getStoredLineHeight());
+  applyParagraphSpacing(getStoredParagraphSpacing());
+  applyNoteWidth(getStoredNoteWidth());
   applyFont(getStoredFont());
   setNativeWindowTheme(getStoredTheme());
   setupDialogClosedByFallback();

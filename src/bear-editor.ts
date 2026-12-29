@@ -18,6 +18,8 @@ import {
 } from '@codemirror/view';
 import { Tag, tags as lezerTags } from '@lezer/highlight';
 import { GFM, type DelimiterType, type MarkdownConfig } from '@lezer/markdown';
+import DOMPurify from 'dompurify';
+import { marked } from 'marked';
 import { createEmbedElement, extractStandaloneEmbed, type EmbedInfo } from './embeds';
 import { getCachedMermaidSvg, renderMermaidSvg } from './mermaid-render';
 import { orderedListExtension } from './ordered-list';
@@ -278,6 +280,158 @@ class HrWidget extends WidgetType {
   }
 }
 
+function splitMarkdownTableRow(line: string): string[] {
+  let trimmed = line.trim();
+  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith('|') && !trimmed.endsWith('\\|')) trimmed = trimmed.slice(0, -1);
+
+  const cells: string[] = [];
+  let cur = '';
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === '\\' && trimmed[i + 1] === '|') {
+      cur += '|';
+      i++;
+    } else if (ch === '|') {
+      cells.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function parseTableAlignments(sepCells: string[]): Array<'left' | 'center' | 'right' | null> {
+  return sepCells.map((cell) => {
+    const t = cell.trim();
+    const left = t.startsWith(':');
+    const right = t.endsWith(':');
+    if (left && right) return 'center';
+    if (right) return 'right';
+    if (left) return 'left';
+    return null;
+  });
+}
+
+function renderTableCellHtml(raw: string): string {
+  if (!raw) return '';
+  const withHighlights = raw
+    .split(/(`[^`\n]+`)/g)
+    .map((seg, idx) =>
+      idx % 2 === 1
+        ? seg
+        : seg.replace(/(?<!=)==(?!=)(?!\s)((?:[^=\n]|=(?!=))*?[^\s=])(?<!=)==(?!=)/g, '<mark>$1</mark>'),
+    )
+    .join('');
+  const html = marked.parseInline(withHighlights, { async: false }) as string;
+  return DOMPurify.sanitize(html, {
+    ALLOWED_TAGS: ['strong', 'em', 'code', 'del', 's', 'mark', 'a', 'br', 'sub', 'sup', 'span'],
+    ALLOWED_ATTR: ['href', 'title', 'target', 'rel'],
+  });
+}
+
+class TableWidget extends WidgetType {
+  constructor(
+    readonly raw: string,
+    readonly blockFrom: number,
+  ) {
+    super();
+  }
+
+  eq(other: TableWidget): boolean {
+    return other.raw === this.raw;
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const wrap = document.createElement('div');
+    wrap.className = 'cm-bear-table-wrap';
+    wrap.title = 'Click to edit table';
+
+    const lines = this.raw.split(/\r?\n/);
+    if (lines.length < 2) {
+      wrap.textContent = this.raw;
+      return wrap;
+    }
+
+    const headerCells = splitMarkdownTableRow(lines[0]);
+    const sepCells = splitMarkdownTableRow(lines[1]);
+    const alignments = parseTableAlignments(sepCells);
+    const colCount = Math.max(headerCells.length, alignments.length);
+
+    const table = document.createElement('table');
+    table.className = 'cm-bear-table';
+
+    const thead = document.createElement('thead');
+    const headTr = document.createElement('tr');
+    headTr.dataset.rowOffset = '0';
+    for (let c = 0; c < colCount; c++) {
+      const th = document.createElement('th');
+      const align = alignments[c];
+      if (align) th.style.textAlign = align;
+      th.innerHTML = renderTableCellHtml(headerCells[c] ?? '');
+      headTr.appendChild(th);
+    }
+    thead.appendChild(headTr);
+    table.appendChild(thead);
+
+    const tbody = document.createElement('tbody');
+    for (let r = 2; r < lines.length; r++) {
+      if (!lines[r].trim()) continue;
+      const rowCells = splitMarkdownTableRow(lines[r]);
+      const tr = document.createElement('tr');
+      tr.dataset.rowOffset = String(r);
+      for (let c = 0; c < colCount; c++) {
+        const td = document.createElement('td');
+        const align = alignments[c];
+        if (align) td.style.textAlign = align;
+        td.innerHTML = renderTableCellHtml(rowCells[c] ?? '');
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+
+    wrap.addEventListener('mousedown', (e) => {
+      const target = e.target as HTMLElement | null;
+      const anchor = target?.closest<HTMLAnchorElement>('a[href]');
+      if (anchor) {
+        const href = anchor.getAttribute('href');
+        if (href && /^https?:\/\//i.test(href)) {
+          e.preventDefault();
+          void openExternalUrl(href);
+          return;
+        }
+      }
+      e.preventDefault();
+      const rowEl = target?.closest<HTMLTableRowElement>('tr[data-row-offset]');
+      const rowOffset = Number(rowEl?.dataset.rowOffset ?? 0);
+      let basePos = this.blockFrom;
+      try {
+        basePos = view.posAtDOM(wrap);
+      } catch {
+        // Fallback to initial blockFrom if posAtDOM is unavailable
+      }
+      const startLineNum = view.state.doc.lineAt(Math.min(basePos, view.state.doc.length)).number;
+      const targetLineNum = Math.min(
+        view.state.doc.lines,
+        startLineNum + (Number.isFinite(rowOffset) ? rowOffset : 0),
+      );
+      const targetPos = view.state.doc.line(targetLineNum).from;
+      view.dispatch({ selection: { anchor: targetPos } });
+      view.focus();
+    });
+
+    return wrap;
+  }
+
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
 class MermaidWidget extends WidgetType {
   constructor(
     readonly code: string,
@@ -503,7 +657,19 @@ function createBlockLiveField(
           return;
         }
 
-        // 2. Markdown images: ![alt](url)
+        // 2. Markdown tables (GFM)
+        if (node.name === 'Table') {
+          const active = isRangeActive(state, node.from, node.to);
+          if (!active) {
+            const raw = state.doc.sliceString(node.from, node.to);
+            const widget = new TableWidget(raw, node.from);
+            decos.push(Decoration.replace({ widget, block: true }).range(node.from, node.to));
+            return false;
+          }
+          return;
+        }
+
+        // 3. Markdown images: ![alt](url)
         if (node.name === 'Image') {
           const raw = state.doc.sliceString(node.from, node.to);
           const match = raw.match(/^!\[([^\]]*)\]\(([^)\s]+)(?:\s+["'][^"']*["'])?\)$/);
@@ -1261,6 +1427,10 @@ export class BearEditor {
     this.view.dispatch({
       effects: refreshMermaidEffect.of(),
     });
+  }
+
+  requestMeasure(): void {
+    this.view.requestMeasure();
   }
 
   setFind(

@@ -1,3 +1,4 @@
+import DOMPurify from 'dompurify';
 import { marked } from 'marked';
 import {
   addDays,
@@ -22,14 +23,17 @@ import {
   tagMatchesInclude,
 } from '../search';
 import type { Note, SortOrder } from '../types';
-import type {
-  CalendarSpan,
-  FlashcardDeck,
-  FlashcardItem,
-  IndexedTask,
-  ProjectSummary,
-  TargetDateMarker,
-  TaskStatus,
+import {
+  formatDurationLabel,
+  formatMinutesHHMM,
+  type CalendarSpan,
+  type FlashcardDeck,
+  type FlashcardItem,
+  type IndexedTask,
+  type ProjectSummary,
+  type TargetDateMarker,
+  type TaskStatus,
+  type TimeBlock,
 } from '../workspace-tokens';
 
 function escapeHtml(str: string): string {
@@ -38,6 +42,47 @@ function escapeHtml(str: string): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+function highlightHtmlTextSegments(html: string, terms: string[]): string {
+  if (terms.length === 0) return html;
+  return html
+    .split(/(<[^>]+>)/g)
+    .map((part) => {
+      if (!part || part.startsWith('<')) return part;
+      // Decode the few entities produced by DOMPurify/marked before re-highlighting
+      const decoded = part
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'");
+      return highlightTextHtml(decoded, terms);
+    })
+    .join('');
+}
+
+function renderTaskInlineMarkdownHtml(text: string, searchTerms: string[] = []): string {
+  if (!text) return '';
+  const hasMd = /[*_`~=[\]]/.test(text);
+  if (!hasMd) {
+    return searchTerms.length > 0 ? highlightTextHtml(text, searchTerms) : escapeHtml(text);
+  }
+  const withHighlights = text
+    .split(/(`[^`\n]+`)/g)
+    .map((seg, idx) =>
+      idx % 2 === 1
+        ? seg
+        : seg.replace(/(?<!=)==(?!=)(?!\s)((?:[^=\n]|=(?!=))*?[^\s=])(?<!=)==(?!=)/g, '<mark>$1</mark>'),
+    )
+    .join('');
+  const rawHtml = marked.parseInline(withHighlights, { async: false }) as string;
+  // Keep only non-interactive inline tags because task text sits inside a <button>
+  const cleanHtml = DOMPurify.sanitize(rawHtml, {
+    ALLOWED_TAGS: ['strong', 'em', 'code', 'del', 's', 'mark'],
+    ALLOWED_ATTR: [],
+  });
+  return searchTerms.length > 0 ? highlightHtmlTextSegments(cleanHtml, searchTerms) : cleanHtml;
 }
 
 /**
@@ -528,10 +573,7 @@ export function buildTasksListHtml(opts: TasksListRenderOptions): string {
                 const dueHtml = t.dueDate
                   ? `<span class="task-due-pill ${isOverdue ? 'is-overdue' : isToday ? 'is-today' : ''}">@${formatShortDate(t.dueDate)}</span>`
                   : '';
-                const taskTextHtml =
-                  activeTerms.length > 0
-                    ? highlightTextHtml(t.cleanText, activeTerms)
-                    : escapeHtml(t.cleanText);
+                const taskTextHtml = renderTaskInlineMarkdownHtml(t.cleanText, activeTerms);
                 const taskSourceHtml =
                   activeTerms.length > 0
                     ? highlightTextHtml(t.noteTitle, activeTerms)
@@ -626,6 +668,7 @@ export interface CalendarRenderContext {
   spans: CalendarSpan[];
   tasks: IndexedTask[];
   targetMarkers: TargetDateMarker[];
+  timeBlocks: TimeBlock[];
   dailyNotesMap: Map<string, Note[]>;
 }
 
@@ -720,7 +763,7 @@ export function buildCalendarSidebarHtml(ctx: CalendarRenderContext): string {
                       class="cal-upcoming-task-label"
                       data-open-note-path="${escapeHtml(t.notePathLower)}"
                       data-open-note-line="${t.lineNumber}"
-                    >${escapeHtml(t.cleanText)}</button>
+                    >${renderTaskInlineMarkdownHtml(t.cleanText)}</button>
                   </div>
                 `,
               )
@@ -1005,7 +1048,7 @@ function buildCalendarMonthGridHtml(ctx: CalendarRenderContext, todayIso: string
                     data-open-note-path="${escapeHtml(t.notePathLower)}"
                     data-open-note-line="${t.lineNumber}"
                     title="${escapeHtml(`${t.cleanText} — ${t.noteTitle}`)}"
-                  >${escapeHtml(t.cleanText)}</button>
+                  >${renderTaskInlineMarkdownHtml(t.cleanText)}</button>
                 </div>
               `,
             )
@@ -1150,7 +1193,7 @@ export function buildCalendarDayTasksHtml(ctx: CalendarRenderContext, dateIso: s
                     data-open-note-path="${escapeHtml(t.notePathLower)}"
                     data-open-note-line="${t.lineNumber}"
                   >
-                    <span class="cal-day-task-text">${escapeHtml(t.cleanText)}</span>
+                    <span class="cal-day-task-text">${renderTaskInlineMarkdownHtml(t.cleanText)}</span>
                     <span class="cal-day-task-meta">
                       ${t.tags.slice(0, 2).map((tg) => `<span class="task-tag-pill">#${escapeHtml(tg)}</span>`).join('')}
                       <span class="cal-day-task-source">${escapeHtml(t.noteTitle)}</span>
@@ -1212,6 +1255,275 @@ export function buildCalendarDayNoteFooterHtml(dailyNotes: Note[], saveStateText
   `;
 }
 
+interface PlacedTimeBlock {
+  block: TimeBlock;
+  col: number;
+  colCount: number;
+  toneIdx: number;
+}
+
+const TIMELINE_HOUR_HEIGHT = 52;
+
+function assignTimeBlockLayout(blocks: TimeBlock[]): PlacedTimeBlock[] {
+  if (blocks.length === 0) return [];
+  const sorted = [...blocks].sort(
+    (a, b) =>
+      a.startMinutes - b.startMinutes ||
+      b.endMinutes - a.endMinutes ||
+      a.lineNumber - b.lineNumber,
+  );
+
+  // Partition into overlap clusters so each cluster computes its own column count
+  const clusters: TimeBlock[][] = [];
+  let currentCluster: TimeBlock[] = [];
+  let clusterEnd = -1;
+
+  for (const b of sorted) {
+    if (currentCluster.length === 0 || b.startMinutes < clusterEnd) {
+      currentCluster.push(b);
+      clusterEnd = Math.max(clusterEnd, b.endMinutes);
+    } else {
+      clusters.push(currentCluster);
+      currentCluster = [b];
+      clusterEnd = b.endMinutes;
+    }
+  }
+  if (currentCluster.length > 0) clusters.push(currentCluster);
+
+  const placed: PlacedTimeBlock[] = [];
+  let toneCounter = 0;
+
+  for (const cluster of clusters) {
+    const colEnds: number[] = [];
+    const clusterPlaced: { block: TimeBlock; col: number; toneIdx: number }[] = [];
+
+    for (const block of cluster) {
+      let col = colEnds.findIndex((end) => end <= block.startMinutes);
+      if (col === -1) {
+        col = colEnds.length;
+        colEnds.push(block.endMinutes);
+      } else {
+        colEnds[col] = block.endMinutes;
+      }
+      clusterPlaced.push({ block, col, toneIdx: toneCounter++ % 4 });
+    }
+
+    const colCount = Math.max(1, colEnds.length);
+    for (const item of clusterPlaced) {
+      placed.push({ ...item, colCount });
+    }
+  }
+
+  return placed;
+}
+
+function renderTimeBlockTaskCheckbox(block: TimeBlock): string {
+  if (!block.status) return '';
+  const statusClass =
+    block.status === 'done'
+      ? 'is-done'
+      : block.status === 'in-progress'
+        ? 'is-progress'
+        : block.status === 'blocked'
+          ? 'is-blocked'
+          : 'is-open';
+
+  let inner = '';
+  if (block.status === 'done') {
+    inner =
+      '<svg width="9" height="9" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.5 6.3L4.9 8.7L9.5 3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  } else if (block.status === 'in-progress') {
+    inner =
+      '<svg width="9" height="9" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M6 1.5A4.5 4.5 0 0 1 6 10.5Z" fill="currentColor"/></svg>';
+  } else if (block.status === 'blocked') {
+    inner =
+      '<svg width="9" height="9" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M6 2.8v3.6M6 8.8h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
+  }
+
+  const label =
+    block.status === 'done'
+      ? `Mark "${block.title}" incomplete`
+      : `Mark "${block.title}" complete`;
+
+  return `<button
+    type="button"
+    class="task-check-btn is-compact cal-tb-check ${statusClass}"
+    data-toggle-task-path="${escapeHtml(block.notePathLower)}"
+    data-toggle-task-line="${block.lineNumber}"
+    data-toggle-task-status="${block.status}"
+    title="${escapeHtml(label)}"
+    aria-label="${escapeHtml(label)}"
+  >${inner}</button>`;
+}
+
+export function buildCalendarDayScheduleHtml(
+  ctx: CalendarRenderContext,
+  dateIso: string,
+): string {
+  const todayIso = todayPlainDate();
+  const isToday = dateIso === todayIso;
+  const dayBlocks = ctx.timeBlocks.filter(
+    (b) => b.date === dateIso && (ctx.filters.showCompleted || b.status !== 'done'),
+  );
+
+  // Compute total scheduled minutes (simple sum of block durations)
+  const totalMinutes = dayBlocks.reduce((sum, b) => sum + (b.endMinutes - b.startMinutes), 0);
+
+  // Visible hour window: default 06:00–22:00, auto-expanding if blocks fall outside
+  let startHour = 6;
+  let endHour = 22;
+  for (const b of dayBlocks) {
+    startHour = Math.min(startHour, Math.floor(b.startMinutes / 60));
+    endHour = Math.max(endHour, Math.ceil(b.endMinutes / 60));
+  }
+  startHour = Math.max(0, startHour);
+  endHour = Math.min(24, Math.max(startHour + 1, endHour));
+
+  const totalHours = endHour - startHour;
+  const gridHeightPx = totalHours * TIMELINE_HOUR_HEIGHT;
+  const placed = assignTimeBlockLayout(dayBlocks);
+
+  // Hour slot rows
+  const slotsHtml: string[] = [];
+  for (let h = startHour; h < endHour; h++) {
+    const label = `${String(h).padStart(2, '0')}:00`;
+    const topPx = (h - startHour) * TIMELINE_HOUR_HEIGHT;
+    slotsHtml.push(`
+      <button
+        type="button"
+        class="cal-timeline-hour"
+        style="top: ${topPx}px; height: ${TIMELINE_HOUR_HEIGHT}px;"
+        data-cal-slot-hour="${h}"
+        title="Add time block at ${label}"
+      >
+        <span class="cal-timeline-hour-label">${label}</span>
+        <span class="cal-timeline-hour-line" aria-hidden="true"></span>
+      </button>
+    `);
+  }
+
+  // Current time indicator when viewing Today
+  let nowLineHtml = '';
+  if (isToday) {
+    const now = new Date();
+    const nowMinutes = now.getHours() * 60 + now.getMinutes();
+    if (nowMinutes >= startHour * 60 && nowMinutes <= endHour * 60) {
+      const topPx = ((nowMinutes - startHour * 60) / 60) * TIMELINE_HOUR_HEIGHT;
+      nowLineHtml = `
+        <div class="cal-timeline-now" style="top: ${topPx.toFixed(1)}px;" aria-hidden="true">
+          <span class="cal-timeline-now-dot"></span>
+          <span class="cal-timeline-now-bar"></span>
+        </div>
+      `;
+    }
+  }
+
+  // Positioned time block cards
+  const blocksHtml = placed
+    .map(({ block, col, colCount, toneIdx }) => {
+      const duration = block.endMinutes - block.startMinutes;
+      const topPx = ((block.startMinutes - startHour * 60) / 60) * TIMELINE_HOUR_HEIGHT;
+      const rawHeightPx = (duration / 60) * TIMELINE_HOUR_HEIGHT - 2;
+      const heightPx = Math.max(22, rawHeightPx);
+      const isCompact = heightPx < 38;
+      const widthPct = 100 / colCount;
+      const leftPct = col * widthPct;
+      const doneClass = block.status === 'done' ? ' is-done' : '';
+      const compactClass = isCompact ? ' is-compact' : '';
+      const checkHtml = renderTimeBlockTaskCheckbox(block);
+      const timeRange = `${block.startLabel}–${block.endLabel}`;
+      const durationText = formatDurationLabel(duration);
+
+      return `
+        <div
+          class="cal-time-block cal-tb-tone-${toneIdx}${doneClass}${compactClass}"
+          style="top: ${topPx.toFixed(1)}px; height: ${heightPx.toFixed(1)}px; left: calc(${leftPct.toFixed(2)}% + 2px); width: calc(${widthPct.toFixed(2)}% - 4px);"
+          title="${escapeHtml(`${timeRange} (${durationText}) · ${block.title}`)}"
+        >
+          ${checkHtml}
+          <button
+            type="button"
+            class="cal-time-block-btn"
+            data-cal-block-path="${escapeHtml(block.notePathLower)}"
+            data-cal-block-line="${block.lineNumber}"
+          >
+            <span class="cal-time-block-time">${escapeHtml(timeRange)}</span>
+            <span class="cal-time-block-title">${escapeHtml(block.title)}</span>
+            ${
+              !isCompact && block.tags.length > 0
+                ? `<span class="cal-time-block-tags">${block.tags
+                    .slice(0, 2)
+                    .map((tg) => `<span class="cal-time-block-tag">#${escapeHtml(tg)}</span>`)
+                    .join('')}</span>`
+                : ''
+            }
+          </button>
+        </div>
+      `;
+    })
+    .join('');
+
+  const defaultStartHour = Math.min(22, Math.max(6, new Date().getHours()));
+  const defaultStart = formatMinutesHHMM(defaultStartHour * 60);
+  const defaultEnd = formatMinutesHHMM(Math.min(24 * 60, (defaultStartHour + 1) * 60));
+
+  return `
+    <div class="cal-schedule-header">
+      <div class="cal-schedule-title-wrap">
+        <h2 class="cal-schedule-title">Time Blocks</h2>
+        ${
+          totalMinutes > 0
+            ? `<span class="cal-schedule-total" title="${dayBlocks.length} block${dayBlocks.length === 1 ? '' : 's'} scheduled">${escapeHtml(formatDurationLabel(totalMinutes))}</span>`
+            : ''
+        }
+      </div>
+      <button type="button" class="cal-day-add-task-trigger" id="cal-day-add-block-btn">+ Add block</button>
+    </div>
+
+    <form class="cal-day-add-block-form" id="cal-day-add-block-form" hidden>
+      <div class="cal-day-block-time-row">
+        <label class="visually-hidden" for="cal-day-block-start">Start time</label>
+        <input id="cal-day-block-start" name="startTime" type="time" value="${defaultStart}" required />
+        <span class="cal-day-block-time-sep" aria-hidden="true">&ndash;</span>
+        <label class="visually-hidden" for="cal-day-block-end">End time</label>
+        <input id="cal-day-block-end" name="endTime" type="time" value="${defaultEnd}" required />
+      </div>
+      <label class="visually-hidden" for="cal-day-block-title">Activity</label>
+      <input
+        id="cal-day-block-title"
+        name="title"
+        type="text"
+        class="cal-day-add-block-input"
+        placeholder="e.g. Commute, Deep work..."
+        autocomplete="off"
+        enterkeyhint="done"
+        required
+      />
+      <p class="cal-day-block-error" id="cal-day-block-error" hidden></p>
+      <div class="cal-day-block-actions">
+        <button type="submit" class="cal-day-add-task-submit">Add</button>
+        <button type="button" class="cal-day-add-task-cancel" id="cal-day-add-block-cancel">Cancel</button>
+      </div>
+    </form>
+
+    ${
+      dayBlocks.length === 0
+        ? '<p class="cal-schedule-hint">Write <code>08:00-09:00: Commute</code> in your daily note, or click any hour slot below.</p>'
+        : ''
+    }
+
+    <div class="cal-timeline-scroll">
+      <div class="cal-timeline-grid" style="height: ${gridHeightPx}px;">
+        ${slotsHtml.join('')}
+        ${nowLineHtml}
+        <div class="cal-timeline-blocks-layer">
+          ${blocksHtml}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function buildCalendarDayViewHtml(ctx: CalendarRenderContext, todayIso: string): string {
   const dateIso = ctx.selectedDate;
   const isToday = dateIso === todayIso;
@@ -1219,54 +1531,61 @@ function buildCalendarDayViewHtml(ctx: CalendarRenderContext, todayIso: string):
   const primaryDaily = dailyNotes[0] ?? null;
   const pillsHtml = buildCalendarDayPillsHtml(ctx, dateIso);
   const tasksHtml = buildCalendarDayTasksHtml(ctx, dateIso);
+  const scheduleHtml = buildCalendarDayScheduleHtml(ctx, dateIso);
   const footerHtml = buildCalendarDayNoteFooterHtml(dailyNotes);
 
   return `
-    <div class="cal-day-scroll">
-      <div class="cal-day-view">
-        <header class="cal-day-header">
-          <h1 class="cal-day-heading">
-            <span>${escapeHtml(formatFullDate(dateIso))}</span>${
-              isToday
-                ? '<span class="cal-day-today-dot" aria-hidden="true"></span><span class="visually-hidden"> (Today)</span>'
-                : ''
-            }
-          </h1>
-          <div class="cal-day-nav">
-            ${!isToday ? '<button type="button" class="cal-day-today-link" id="cal-day-today">Today</button>' : ''}
-            <button type="button" class="cal-day-nav-btn" id="cal-prev-day" aria-label="Previous day" title="Previous day">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
-            </button>
-            <button type="button" class="cal-day-nav-btn" id="cal-next-day" aria-label="Next day" title="Next day">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
-            </button>
-          </div>
-        </header>
+    <div class="cal-day-layout">
+      <div class="cal-day-scroll">
+        <div class="cal-day-view">
+          <header class="cal-day-header">
+            <h1 class="cal-day-heading">
+              <span>${escapeHtml(formatFullDate(dateIso))}</span>${
+                isToday
+                  ? '<span class="cal-day-today-dot" aria-hidden="true"></span><span class="visually-hidden"> (Today)</span>'
+                  : ''
+              }
+            </h1>
+            <div class="cal-day-nav">
+              ${!isToday ? '<button type="button" class="cal-day-today-link" id="cal-day-today">Today</button>' : ''}
+              <button type="button" class="cal-day-nav-btn" id="cal-prev-day" aria-label="Previous day" title="Previous day">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
+              </button>
+              <button type="button" class="cal-day-nav-btn" id="cal-next-day" aria-label="Next day" title="Next day">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+              </button>
+            </div>
+          </header>
 
-        <div id="cal-day-pills-slot" ${pillsHtml ? '' : 'hidden'}>
-          ${pillsHtml}
+          <div id="cal-day-pills-slot" ${pillsHtml ? '' : 'hidden'}>
+            ${pillsHtml}
+          </div>
+
+          <hr class="cal-day-divider" />
+
+          <section class="cal-day-tasks-section" id="cal-day-tasks-section" aria-label="Tasks due">
+            ${tasksHtml}
+          </section>
+
+          <hr class="cal-day-divider" />
+
+          <section class="cal-day-note-section" aria-label="Daily note">
+            <div
+              id="cal-day-editor-host"
+              class="bear-editor-host cal-day-editor-host"
+              data-daily-date="${escapeHtml(dateIso)}"
+              data-daily-note-path="${primaryDaily ? escapeHtml(primaryDaily.pathLower) : ''}"
+            ></div>
+            <div class="cal-day-note-footer" id="cal-day-note-footer" ${footerHtml ? '' : 'hidden'}>
+              ${footerHtml}
+            </div>
+          </section>
         </div>
-
-        <hr class="cal-day-divider" />
-
-        <section class="cal-day-tasks-section" id="cal-day-tasks-section" aria-label="Tasks due">
-          ${tasksHtml}
-        </section>
-
-        <hr class="cal-day-divider" />
-
-        <section class="cal-day-note-section" aria-label="Daily note">
-          <div
-            id="cal-day-editor-host"
-            class="bear-editor-host cal-day-editor-host"
-            data-daily-date="${escapeHtml(dateIso)}"
-            data-daily-note-path="${primaryDaily ? escapeHtml(primaryDaily.pathLower) : ''}"
-          ></div>
-          <div class="cal-day-note-footer" id="cal-day-note-footer" ${footerHtml ? '' : 'hidden'}>
-            ${footerHtml}
-          </div>
-        </section>
       </div>
+
+      <aside class="cal-day-schedule-panel" id="cal-day-schedule-section" aria-label="Time blocks">
+        ${scheduleHtml}
+      </aside>
     </div>
   `;
 }

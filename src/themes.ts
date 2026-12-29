@@ -1,4 +1,4 @@
-import type { FontId, ThemeId } from './types';
+import type { BuiltinFontId, FontId, ThemeId } from './types';
 
 export interface ThemeDefinition {
   id: ThemeId;
@@ -27,10 +27,30 @@ export const THEMES: ThemeDefinition[] = [
 
 const THEME_STORAGE_KEY = 'dropbox_bear_theme';
 const FONT_SIZE_STORAGE_KEY = 'dropbox_bear_font_size';
+const LINE_HEIGHT_STORAGE_KEY = 'dropbox_bear_line_height';
+const PARAGRAPH_SPACING_STORAGE_KEY = 'dropbox_bear_paragraph_spacing';
+const NOTE_WIDTH_STORAGE_KEY = 'dropbox_bear_note_width';
 
 export const MIN_FONT_SIZE = 12;
 export const MAX_FONT_SIZE = 24;
 export const DEFAULT_FONT_SIZE = 16;
+
+export const MIN_LINE_HEIGHT = 1.2;
+export const MAX_LINE_HEIGHT = 2.4;
+export const DEFAULT_LINE_HEIGHT = 1.75;
+export const LINE_HEIGHT_STEP = 0.05;
+
+export const MIN_PARAGRAPH_SPACING = 0;
+export const MAX_PARAGRAPH_SPACING = 24;
+export const DEFAULT_PARAGRAPH_SPACING = 0;
+export const PARAGRAPH_SPACING_STEP = 2;
+
+export const MIN_NOTE_WIDTH = 480;
+export const MAX_NOTE_WIDTH = 1200;
+export const DEFAULT_NOTE_WIDTH = 680;
+export const NOTE_WIDTH_STEP = 20;
+
+export type NoteWidthSetting = number | 'full';
 
 export function getStoredTheme(): ThemeId {
   try {
@@ -98,12 +118,121 @@ export function applyFontSize(px: number): number {
   return clamped;
 }
 
+export function getStoredLineHeight(): number {
+  try {
+    const raw = Number(localStorage.getItem(LINE_HEIGHT_STORAGE_KEY));
+    if (Number.isFinite(raw) && raw >= MIN_LINE_HEIGHT && raw <= MAX_LINE_HEIGHT) {
+      return Math.round(raw * 100) / 100;
+    }
+  } catch {
+    // ignore
+  }
+  return DEFAULT_LINE_HEIGHT;
+}
+
+export function applyLineHeight(value: number): number {
+  const clamped = Math.min(
+    MAX_LINE_HEIGHT,
+    Math.max(MIN_LINE_HEIGHT, Math.round(value * 100) / 100),
+  );
+  document.documentElement.style.setProperty('--editor-line-height', String(clamped));
+  try {
+    if (clamped === DEFAULT_LINE_HEIGHT) {
+      localStorage.removeItem(LINE_HEIGHT_STORAGE_KEY);
+    } else {
+      localStorage.setItem(LINE_HEIGHT_STORAGE_KEY, String(clamped));
+    }
+  } catch {
+    // ignore
+  }
+  return clamped;
+}
+
+export function getStoredParagraphSpacing(): number {
+  try {
+    const raw = Number(localStorage.getItem(PARAGRAPH_SPACING_STORAGE_KEY));
+    if (
+      Number.isFinite(raw) &&
+      raw >= MIN_PARAGRAPH_SPACING &&
+      raw <= MAX_PARAGRAPH_SPACING
+    ) {
+      return Math.round(raw);
+    }
+  } catch {
+    // ignore
+  }
+  return DEFAULT_PARAGRAPH_SPACING;
+}
+
+export function applyParagraphSpacing(px: number): number {
+  const clamped = Math.min(
+    MAX_PARAGRAPH_SPACING,
+    Math.max(MIN_PARAGRAPH_SPACING, Math.round(px)),
+  );
+  document.documentElement.style.setProperty('--editor-paragraph-spacing', `${clamped}px`);
+  try {
+    if (clamped === DEFAULT_PARAGRAPH_SPACING) {
+      localStorage.removeItem(PARAGRAPH_SPACING_STORAGE_KEY);
+    } else {
+      localStorage.setItem(PARAGRAPH_SPACING_STORAGE_KEY, String(clamped));
+    }
+  } catch {
+    // ignore
+  }
+  return clamped;
+}
+
+export function getStoredNoteWidth(): NoteWidthSetting {
+  try {
+    const raw = localStorage.getItem(NOTE_WIDTH_STORAGE_KEY);
+    if (raw === 'full') return 'full';
+    const num = Number(raw);
+    if (Number.isFinite(num) && num >= MIN_NOTE_WIDTH && num <= MAX_NOTE_WIDTH) {
+      return Math.round(num);
+    }
+  } catch {
+    // ignore
+  }
+  return DEFAULT_NOTE_WIDTH;
+}
+
+export function applyNoteWidth(value: NoteWidthSetting): NoteWidthSetting {
+  if (value === 'full') {
+    document.documentElement.style.setProperty('--editor-max-width', '100%');
+    try {
+      localStorage.setItem(NOTE_WIDTH_STORAGE_KEY, 'full');
+    } catch {
+      // ignore
+    }
+    return 'full';
+  }
+  const clamped = Math.min(MAX_NOTE_WIDTH, Math.max(MIN_NOTE_WIDTH, Math.round(value)));
+  document.documentElement.style.setProperty('--editor-max-width', `${clamped}px`);
+  try {
+    if (clamped === DEFAULT_NOTE_WIDTH) {
+      localStorage.removeItem(NOTE_WIDTH_STORAGE_KEY);
+    } else {
+      localStorage.setItem(NOTE_WIDTH_STORAGE_KEY, String(clamped));
+    }
+  } catch {
+    // ignore
+  }
+  return clamped;
+}
+
 export interface FontDefinition {
-  id: FontId;
+  id: BuiltinFontId;
   label: string;
   category: 'Sans' | 'Serif' | 'Mono';
   cssStack: string;
   googleFamily?: string;
+}
+
+export interface CustomFontEntry {
+  id: string;
+  label: string;
+  cssFamily: string;
+  category: 'Sans' | 'Serif' | 'Mono';
 }
 
 export const FONTS: FontDefinition[] = [
@@ -165,7 +294,92 @@ export const FONTS: FontDefinition[] = [
 ];
 
 const FONT_STORAGE_KEY = 'dropbox_bear_font';
+const CUSTOM_FONTS_STORAGE_KEY = 'dropbox_bear_custom_fonts';
 const loadedFonts = new Set<string>();
+
+function inferFontCategory(name: string): 'Sans' | 'Serif' | 'Mono' {
+  if (/(mono|code|console|courier|menlo|consolas|fira\s*code|iosevka|hack|inconsolata)/i.test(name)) {
+    return 'Mono';
+  }
+  if (/(serif|garamond|baskerville|georgia|palatino|caslon|minion|merriweather|literata|charter|times)/i.test(name)) {
+    return 'Serif';
+  }
+  return 'Sans';
+}
+
+function buildCustomCssStack(entry: CustomFontEntry): string {
+  const escaped = entry.cssFamily.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  if (entry.category === 'Mono') {
+    return `"${escaped}", ui-monospace, SFMono-Regular, Menlo, monospace`;
+  }
+  if (entry.category === 'Serif') {
+    return `"${escaped}", Georgia, "Times New Roman", serif`;
+  }
+  return `"${escaped}", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+}
+
+function makeCustomFontId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID().slice(0, 8);
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+export function getCustomFonts(): CustomFontEntry[] {
+  try {
+    const raw = localStorage.getItem(CUSTOM_FONTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is CustomFontEntry =>
+        Boolean(item) &&
+        typeof item.id === 'string' &&
+        typeof item.label === 'string' &&
+        typeof item.cssFamily === 'string' &&
+        (item.category === 'Sans' || item.category === 'Serif' || item.category === 'Mono'),
+    );
+  } catch {
+    return [];
+  }
+}
+
+function saveCustomFonts(entries: CustomFontEntry[]): void {
+  try {
+    if (entries.length === 0) {
+      localStorage.removeItem(CUSTOM_FONTS_STORAGE_KEY);
+    } else {
+      localStorage.setItem(CUSTOM_FONTS_STORAGE_KEY, JSON.stringify(entries));
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function addSystemFont(rawName: string): CustomFontEntry {
+  const label = rawName.trim().replace(/^["']+|["']+$/g, '').trim();
+  if (!label) {
+    throw new Error('Enter an installed font name.');
+  }
+  const existing = getCustomFonts().find(
+    (e) => e.label.toLowerCase() === label.toLowerCase(),
+  );
+  if (existing) {
+    return existing;
+  }
+  const entry: CustomFontEntry = {
+    id: makeCustomFontId(),
+    label,
+    cssFamily: label,
+    category: inferFontCategory(label),
+  };
+  saveCustomFonts([...getCustomFonts(), entry]);
+  return entry;
+}
+
+export function removeCustomFont(id: string): void {
+  saveCustomFonts(getCustomFonts().filter((e) => e.id !== id));
+}
 
 function ensureGoogleFontLoaded(def: FontDefinition): void {
   if (!def.googleFamily || loadedFonts.has(def.id)) return;
@@ -178,8 +392,14 @@ function ensureGoogleFontLoaded(def: FontDefinition): void {
 
 export function getStoredFont(): FontId {
   try {
-    const val = localStorage.getItem(FONT_STORAGE_KEY) as FontId | null;
-    if (val && FONTS.some((f) => f.id === val)) return val;
+    const val = localStorage.getItem(FONT_STORAGE_KEY);
+    if (val) {
+      if (FONTS.some((f) => f.id === val)) return val as BuiltinFontId;
+      if (val.startsWith('custom:')) {
+        const id = val.slice('custom:'.length);
+        if (getCustomFonts().some((e) => e.id === id)) return val as FontId;
+      }
+    }
   } catch {
     // ignore
   }
@@ -187,6 +407,23 @@ export function getStoredFont(): FontId {
 }
 
 export function applyFont(fontId: FontId): void {
+  if (fontId.startsWith('custom:')) {
+    const id = fontId.slice('custom:'.length);
+    const custom = getCustomFonts().find((e) => e.id === id);
+    if (custom) {
+      document.documentElement.style.setProperty(
+        '--editor-font-family',
+        buildCustomCssStack(custom),
+      );
+      try {
+        localStorage.setItem(FONT_STORAGE_KEY, fontId);
+      } catch {
+        // ignore
+      }
+      return;
+    }
+  }
+
   const def = FONTS.find((f) => f.id === fontId) ?? FONTS[0];
   ensureGoogleFontLoaded(def);
   document.documentElement.style.setProperty('--editor-font-family', def.cssStack);

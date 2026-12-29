@@ -45,6 +45,23 @@ export interface TargetDateMarker {
   kind: 'project' | 'span';
 }
 
+export interface TimeBlock {
+  id: string;
+  date: string; // YYYY-MM-DD
+  startMinutes: number; // 0..1439
+  endMinutes: number; // 1..1440
+  startLabel: string; // "08:00"
+  endLabel: string; // "09:00"
+  title: string;
+  tags: string[];
+  status: TaskStatus | null;
+  notePathLower: string;
+  notePathDisplay: string;
+  noteTitle: string;
+  noteName: string;
+  lineNumber: number;
+}
+
 export interface FlashcardItem {
   id: string;
   deckTag: string; // normalized e.g. 'cards/vocab'
@@ -92,6 +109,7 @@ export interface NoteTokens {
   tasks: IndexedTask[];
   spans: CalendarSpan[];
   targetMarkers: TargetDateMarker[];
+  timeBlocks: TimeBlock[];
   flashcards: FlashcardItem[];
   activeMilestone: ProjectSummary['activeMilestone'];
 }
@@ -111,6 +129,114 @@ const DATE_EXTRACT_RE = /\b(\d{4}-\d{2}-\d{2})\b/;
 const HEADING_RE = /^[ \t]*#{1,6}[ \t]+/;
 const HR_RE = /^[ \t]*(?:---+|\*\*\*+|___+)[ \t]*$/;
 const TAG_ONLY_LINE_RE = /^[ \t]*(?:#[\p{L}\p{N}_][\p{L}\p{N}_\-/]*[ \t]*)+$/u;
+const TIME_BLOCK_BODY_RE =
+  /^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*(?:-|–|—|to)\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*[:\-–—]\s*|\s+)(.+)$/i;
+
+export function formatMinutesHHMM(totalMinutes: number): string {
+  const clamped = Math.max(0, Math.min(24 * 60, Math.round(totalMinutes)));
+  const hh = Math.floor(clamped / 60);
+  const mm = clamped % 60;
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
+export function formatDurationLabel(minutes: number): string {
+  const m = Math.max(0, Math.round(minutes));
+  const hrs = Math.floor(m / 60);
+  const rem = m % 60;
+  if (hrs === 0) return `${rem}m`;
+  if (rem === 0) return `${hrs}h`;
+  return `${hrs}h ${rem}m`;
+}
+
+function parseClockMinutes(
+  hourStr: string,
+  minStr: string | undefined,
+  ampmRaw: string | undefined,
+  allowMidnightEnd: boolean,
+): number | null {
+  let hour = Number(hourStr);
+  const min = minStr !== undefined ? Number(minStr) : 0;
+  if (!Number.isInteger(hour) || !Number.isInteger(min) || min < 0 || min > 59) {
+    return null;
+  }
+
+  const ampm = ampmRaw?.toLowerCase();
+  if (ampm) {
+    if (hour < 1 || hour > 12) return null;
+    if (ampm === 'am') {
+      hour = hour === 12 ? 0 : hour;
+    } else {
+      hour = hour === 12 ? 12 : hour + 12;
+    }
+  } else {
+    if (hour === 24 && min === 0 && allowMidnightEnd) {
+      return 24 * 60;
+    }
+    if (hour < 0 || hour > 23) return null;
+  }
+
+  return hour * 60 + min;
+}
+
+function parseTimeBlockCandidate(
+  body: string,
+): {
+  startMinutes: number;
+  endMinutes: number;
+  startLabel: string;
+  endLabel: string;
+  title: string;
+  tags: string[];
+  explicitDate: string | null;
+} | null {
+  const match = TIME_BLOCK_BODY_RE.exec(body.trim());
+  if (!match) return null;
+
+  const [, sh, sm, sampm, eh, em, eampm, rawRest] = match;
+  // Require at least one explicit time marker (:MM or am/pm) on the end and overall
+  // so plain number ranges like "1-2: item" are never mistaken for time blocks.
+  const startHasMarker = sm !== undefined || sampm !== undefined;
+  const endHasMarker = em !== undefined || eampm !== undefined;
+  if (!endHasMarker) return null;
+  if (!startHasMarker && !eampm) return null;
+
+  // Inherit end am/pm when writing shorthand like "9-10am"
+  const effectiveStartAmPm = sampm ?? (!startHasMarker && eampm ? eampm : undefined);
+  const startMinutes = parseClockMinutes(sh, sm, effectiveStartAmPm, false);
+  const endMinutes = parseClockMinutes(eh, em, eampm, true);
+  if (startMinutes === null || endMinutes === null || endMinutes <= startMinutes) {
+    return null;
+  }
+
+  const cleanForTokens = stripInlineCode(rawRest);
+  let explicitDate: string | null = null;
+  if (cleanForTokens.includes('@')) {
+    TASK_DATE_RE.lastIndex = 0;
+    const dm = TASK_DATE_RE.exec(cleanForTokens);
+    if (dm && isValidPlainDate(dm[1])) {
+      explicitDate = dm[1];
+    }
+  }
+
+  const tags = extractInlineTags(cleanForTokens);
+  const title = rawRest
+    .replace(/(?:^|[\s([{"'])@\d{4}-\d{2}-\d{2}(?!\.\.)(?=$|[\s.,;:!?)\]}"'])/g, ' ')
+    .replace(/(?:^|[\s([{"'])#[\p{L}\p{N}_][\p{L}\p{N}_\-/]*/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!title) return null;
+
+  return {
+    startMinutes,
+    endMinutes,
+    startLabel: formatMinutesHHMM(startMinutes),
+    endLabel: formatMinutesHHMM(endMinutes),
+    title,
+    tags,
+    explicitDate,
+  };
+}
 
 function statusFromBracket(ch: string): TaskStatus {
   if (ch === 'x' || ch === 'X') return 'done';
@@ -252,7 +378,9 @@ export function extractNoteTokens(note: Note): NoteTokens {
   const tasks: IndexedTask[] = [];
   const spans: CalendarSpan[] = [];
   const targetMarkers: TargetDateMarker[] = [];
+  const timeBlocks: TimeBlock[] = [];
   const flashcards: FlashcardItem[] = [];
+  const dailyDatesList = Array.from(dailyDateSet).sort();
   let projectTargetDate: string | null = null;
   let activeMilestone: ProjectSummary['activeMilestone'] = null;
 
@@ -525,7 +653,61 @@ export function extractNoteTokens(note: Note): NoteTokens {
         dueDate,
         isProjectNote: isProject,
       });
+
+      if (dailyDatesList.length > 0 || taskBody.includes('@')) {
+        const tb = parseTimeBlockCandidate(taskBody);
+        if (tb) {
+          const targetDates = tb.explicitDate ? [tb.explicitDate] : dailyDatesList;
+          for (const d of targetDates) {
+            timeBlocks.push({
+              id: `tb:${note.pathLower}:${i + 1}:${d}`,
+              date: d,
+              startMinutes: tb.startMinutes,
+              endMinutes: tb.endMinutes,
+              startLabel: tb.startLabel,
+              endLabel: tb.endLabel,
+              title: tb.title,
+              tags: tb.tags,
+              status,
+              notePathLower: note.pathLower,
+              notePathDisplay: note.pathDisplay,
+              noteTitle: note.title,
+              noteName: note.name,
+              lineNumber: i + 1,
+            });
+          }
+        }
+      }
       continue;
+    }
+
+    // Plain or bulleted time block line, e.g. "08:00-09:00: Commute" or "- 08:00-09:00: Commute"
+    if (!isCanvas && (dailyDatesList.length > 0 || rawLine.includes('@')) && !HEADING_RE.test(rawLine)) {
+      const strippedBullet = rawLine.replace(/^[ \t]*(?:[-*+]|\d+\.)[ \t]+/, '').trim();
+      if (strippedBullet.length >= 7 && /\d/.test(strippedBullet[0])) {
+        const tb = parseTimeBlockCandidate(strippedBullet);
+        if (tb) {
+          const targetDates = tb.explicitDate ? [tb.explicitDate] : dailyDatesList;
+          for (const d of targetDates) {
+            timeBlocks.push({
+              id: `tb:${note.pathLower}:${i + 1}:${d}`,
+              date: d,
+              startMinutes: tb.startMinutes,
+              endMinutes: tb.endMinutes,
+              startLabel: tb.startLabel,
+              endLabel: tb.endLabel,
+              title: tb.title,
+              tags: tb.tags,
+              status: null,
+              notePathLower: note.pathLower,
+              notePathDisplay: note.pathDisplay,
+              noteTitle: note.title,
+              noteName: note.name,
+              lineNumber: i + 1,
+            });
+          }
+        }
+      }
     }
 
     // Single-line flashcard: Front :: Back (in a #cards note)
@@ -617,10 +799,11 @@ export function extractNoteTokens(note: Note): NoteTokens {
     isProject,
     projectTags,
     projectTargetDate,
-    dailyDates: Array.from(dailyDateSet).sort(),
+    dailyDates: dailyDatesList,
     tasks,
     spans,
     targetMarkers,
+    timeBlocks,
     flashcards,
     activeMilestone,
   };

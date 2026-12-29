@@ -61,7 +61,7 @@ export type ThemeId =
   | 'catppuccin-latte'
   | 'panic-mode';
 
-export type FontId =
+export type BuiltinFontId =
   | 'system'
   | 'inter'
   | 'lexend'
@@ -70,3 +70,5 @@ export type FontId =
   | 'lora'
   | 'jetbrains-mono'
   | 'ibm-plex-mono';
+
+export type FontId = BuiltinFontId | `custom:${string}`;
