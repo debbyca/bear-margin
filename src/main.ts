@@ -2720,6 +2720,7 @@ function openSettingsDialog(): void {
   }
 
   dialog.showModal();
+  dialog.focus({ preventScroll: true });
 }
 
 function setNewFileKind(kind: 'markdown' | 'text' | 'canvas' | 'csv'): void {
