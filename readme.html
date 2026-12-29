@@ -36,6 +36,7 @@
     h2 { border-bottom: 1px solid #eee; padding-bottom: .3em; }
     a { color: #0969da; }
     code { background: #eff1f3; border-radius: 4px; padding: .2em .35em; }
+    mark { background: #fff3b0; color: inherit; border-radius: 3px; padding: 0 .25em; }
     pre { overflow: auto; background: #1f2328; color: #f0f3f6; border-radius: 8px; padding: 16px; }
     pre code { background: transparent; color: inherit; padding: 0; }
     .table-wrapper {
@@ -97,6 +98,7 @@
       article { background: #1f1f1f; border-color: #3a3a3a; }
       nav a, a { color: #58a6ff; }
       code { background: #303030; }
+      mark { background: rgba(255, 224, 102, 0.25); }
       h1 { border-bottom-color: #444; }
       h2 { border-bottom-color: #333; }
     }
@@ -124,6 +126,7 @@
       out = out.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, '<img src="$2" alt="$1">');
       out = out.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>');
       out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+      out = out.replace(/==([^=]+)==/g, '<mark>$1</mark>');
       out = out.replace(/~~([^~]+)~~/g, '<s>$1</s>');
       out = out.replace(/(^|[^*])\*([^*]+)\*(?!\*)/g, '$1<em>$2</em>');
       return out.replace(/\u0000CODE(\d+)\u0000/g, (_, index) => codeSpans[Number(index)]);

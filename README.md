@@ -6,15 +6,16 @@ A private Markdown, plain text, and JSON Canvas workspace for the web and deskto
 
 ## Features
 
-- **3-Pane Bear Workspace** — Collapsible nested `#parent/child` tag tree, virtualized note list built for thousands of notes, and a distraction-free writing canvas with Focus Mode.
-- **Live, Source & Read Modes** — Powered by CodeMirror 6 with Bear-style inline Markdown rendering: headings, `==highlights==`, `~~strikethrough~~`, interactive task checkboxes, callouts, footnotes, collapsible YAML frontmatter, `[[wikilinks]]`, backlinks, nested subnotes/breadcrumbs, inline images, and Mermaid diagrams.
+- **3-Pane Bear Workspace** — Resizable collapsible nested `#parent/child` tag tree, resizable virtualized note list built for thousands of notes, right-click note actions (side view, nested notes/folders, duplicate, delete), and a distraction-free writing canvas with Focus Mode.
+- **Live, Source & Read Modes** — Powered by CodeMirror 6 with Bear-style inline Markdown rendering: headings, GFM tables, `==highlights==`, `~~strikethrough~~`, interactive 4-state task checkboxes (`[ ]`, `[/]`, `[!]`, `[x]`), inline `#tags`, `@YYYY-MM-DD` / `@due:` / `@start..end` date markers, callouts, footnotes, collapsible YAML frontmatter, `[[wikilinks]]`, backlinks, nested subnotes/breadcrumbs, inline images, and Mermaid diagrams.
+- **Productivity Views & Time Blocking** — Optional sidebar views for **Projects**, **Tasks** (with inline Markdown formatting), **Flashcards**, and **Calendar** (Month grid + Day view with live **Time Blocking** schedules like `08:00-09:00: Commute` synced directly with your daily Markdown notes).
 - **Visual Canvas Editor (`.canvas`)** — JSON Canvas compatible infinite canvas with drag-and-drop cards, groups, connecting edges, color coding, zoom/pan, fullscreen mode, and a raw JSON view.
 - **Flexible Storage Backends**
   - **Dropbox** — Browser OAuth 2.0 PKCE sync, IndexedDB offline cache, conflict resolution, and automatic sync on window focus.
   - **Google Drive** — Direct browser OAuth sync with your chosen Drive folder.
   - **Local Folder** — Direct read/write access via Tauri filesystem plugins on desktop (or browser File System Access API on web).
   - **Demo Mode** — Try the workspace immediately with built-in sample notes.
-- **15 Curated Themes & Typography** — System, Red Graphite, Dark Graphite, Sepia Paper, Solarized Light/Dark, Nord, Dracula, Tokyo Night, Gruvbox Dark, Rosé Pine / Dawn, Catppuccin Mocha / Latte, and Panic Mode, plus selectable editor fonts and font sizes (`12px–24px`).
+- **15 Curated Themes & Typography** — System, Red Graphite, Dark Graphite, Sepia Paper, Solarized Light/Dark, Nord, Dracula, Tokyo Night, Gruvbox Dark, Rosé Pine / Dawn, Catppuccin Mocha / Latte, and Panic Mode, plus built-in or custom local fonts and adjustable font size (`12px–24px`), line height, paragraph spacing, and note width.
 - **Local AI Assistant (Desktop)** — Built-in AI panel (`Cmd/Ctrl + Shift + A`) that runs your locally installed **Claude Code (`claude`)**, **Antigravity (`agy`)**, **GitHub Copilot CLI (`copilot`)**, or a custom CLI directly against your open note or workspace — with zero API keys required.
 - **REST API & Remote MCP Server** — Optional Netlify Functions exposing `/api/notes`, `/api/tags`, `/openapi.json`, and a Streamable HTTP MCP endpoint at `/mcp` so AI agents and scripts can search, read, create, and update your Dropbox notes.
 
@@ -202,7 +203,14 @@ brew tap debbyca/antler https://github.com/debbyca/bear-margin.git
 brew install --cask debbyca/antler/antler
 ```
 
-*(Or, if you also mirror `Casks/antler.rb` in a `debbyca/homebrew-tap` repo, users can run `brew install --cask debbyca/tap/antler`.)*
+**Updating to a newer version via Homebrew:**
+
+```bash
+brew update
+brew upgrade --cask debbyca/antler/antler
+```
+
+*(Note: Once installed, use `brew upgrade --cask` rather than `brew install --cask`. If you also mirror `Casks/antler.rb` in a `debbyca/homebrew-tap` repo, users can run `brew upgrade --cask debbyca/tap/antler`.)*
 
 ### Option 2: Direct `.dmg` Download
 
@@ -254,13 +262,17 @@ npx tauri build
 
 `tauri build` automatically runs `npm run build` first, compiles the Rust binary in release mode, and generates native bundles under `src-tauri/target/release/bundle/`:
 - **macOS App Bundle:** `src-tauri/target/release/bundle/macos/Antler.app`
-- **macOS Disk Image:** `src-tauri/target/release/bundle/dmg/Antler_1.4.0_aarch64.dmg` (or `x64` on Intel Macs)
+- **macOS Disk Image:** `src-tauri/target/release/bundle/dmg/Antler_1.5.0_aarch64.dmg` (or `x64` on Intel Macs)
 
-To refresh [Casks/antler.rb](Casks/antler.rb) with the latest version and `.dmg` SHA-256 after a build:
+To publish a new macOS release for Homebrew:
 
-```bash
-npm run cask:update
-```
+1. Bump the version in `package.json`, `src-tauri/tauri.conf.json`, and `src-tauri/Cargo.toml`, then run `npm run build:mac`.
+2. Refresh [Casks/antler.rb](Casks/antler.rb) with the new version and `.dmg` SHA-256:
+   ```bash
+   npm run cask:update
+   ```
+3. Create a GitHub Release tagged `mac-<version>` (e.g., `mac-1.5.0`) and attach `Antler_<version>_aarch64.dmg`.
+4. Commit and push the updated `Casks/antler.rb` to `main` so `brew update && brew upgrade --cask debbyca/antler/antler` picks up the new release.
 
 ### Desktop OAuth Setup (Dropbox & Google Drive)
 
