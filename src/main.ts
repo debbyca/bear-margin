@@ -9508,4 +9508,12 @@ async function init(): Promise<void> {
   }
 }
 
+if (!isTauri() && import.meta.env.PROD && 'serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    void navigator.serviceWorker.register('/sw.js').catch(() => {
+      // Ignore registration failures (e.g. restricted webviews or private browsing)
+    });
+  });
+}
+
 void init();
