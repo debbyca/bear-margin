@@ -9,6 +9,10 @@ A private Markdown, plain text, JSON Canvas, and CSV spreadsheet workspace for t
 - **3-Pane Bear Workspace** — Resizable collapsible nested `#parent/child` tag tree, resizable virtualized note list built for thousands of notes, right-click note actions (side view, nested notes/folders, duplicate, delete), and a distraction-free writing canvas with Focus Mode.
 - **Live, Source & Read Modes** — Powered by CodeMirror 6 with Bear-style inline Markdown rendering: headings, GFM tables, `==highlights==`, `~~strikethrough~~`, interactive 4-state task checkboxes (`[ ]`, `[/]`, `[!]`, `[x]`), inline `#tags`, `@YYYY-MM-DD` / `@due:` / `@start..end` date markers, callouts, footnotes, collapsible YAML frontmatter, `[[wikilinks]]`, backlinks, nested subnotes/breadcrumbs, inline images, and Mermaid diagrams.
 - **Productivity Views & Time Blocking** — Optional sidebar views for **Projects**, **Tasks** (with inline Markdown formatting), **Flashcards**, and **Calendar** (Month grid + Day view with live **Time Blocking** schedules like `08:00-09:00: Commute` synced directly with your daily Markdown notes).
+- **Google Calendar Two-Way Sync & iCal Subscriptions** — Configure in **Settings → Calendar** independently of your note storage backend:
+  - **Two-Way Sync** — Sync **Time Blocks** (timed events), **Dated Tasks** (`@YYYY-MM-DD`, all-day events), and **Multi-Day Project Spans** (`@start..end`) both ways with Google Calendar, with auto-sync on startup, edits, and every 5 minutes.
+  - **Multiple Google Calendars & Routing** — Display multiple calendars, pick separate default target calendars for Time Blocks, Tasks, and Projects/Spans, add `#tag → Calendar` routing rules, and create, edit, reschedule, move between calendars, or delete Google events directly from Antler.
+  - **One-Way iCal (`.ics`) Feeds** — Subscribe to read-only `.ics` / `webcal://` calendars (Outlook / Office 365, Apple iCloud, etc.) with custom names, colors, timezone handling, and recurring event expansion.
 - **Visual Canvas Editor (`.canvas`)** — JSON Canvas compatible infinite canvas with drag-and-drop cards, groups, connecting edges, color coding, zoom/pan, fullscreen mode, and a raw JSON view.
 - **CSV Spreadsheets (`.csv`)** — Minimal Bear-style interactive spreadsheet editor with a **Sheet | CSV** view toggle, backed by standard RFC 4180 `.csv` files compatible with Excel and Numbers:
   - **Column Data Types** — Text, Number, Checkmark, Date (styled to match Antler's Calendar pills), Single Choice, and Multiple Choices with automatic type inference and per-column local preferences.
@@ -278,7 +282,7 @@ npx tauri build
 
 `tauri build` automatically runs `npm run build` first, compiles the Rust binary in release mode, and generates native bundles under `src-tauri/target/release/bundle/`:
 - **macOS App Bundle:** `src-tauri/target/release/bundle/macos/Antler.app`
-- **macOS Disk Image:** `src-tauri/target/release/bundle/dmg/Antler_1.6.0_aarch64.dmg` (or `x64` on Intel Macs)
+- **macOS Disk Image:** `src-tauri/target/release/bundle/dmg/Antler_1.7.0_aarch64.dmg` (or `x64` on Intel Macs)
 
 To publish a new macOS release for Homebrew:
 
@@ -287,15 +291,16 @@ To publish a new macOS release for Homebrew:
    ```bash
    npm run cask:update
    ```
-3. Create a GitHub Release tagged `mac-<version>` (e.g., `mac-1.6.0`) and attach `Antler_<version>_aarch64.dmg`.
+3. Create a GitHub Release tagged `mac-<version>` (e.g., `mac-1.7.0`) and attach `Antler_<version>_aarch64.dmg`.
 4. Commit and push the updated `Casks/antler.rb` to `main` so `brew update && brew upgrade --cask debbyca/antler/antler` picks up the new release.
 
-### Desktop OAuth Setup (Dropbox & Google Drive)
+### Desktop OAuth Setup (Dropbox, Google Drive & Google Calendar)
 
 The desktop app signs in through your system default browser using a local loopback callback (`http://localhost:43821/oauth/callback`):
 
 - **Dropbox:** In the Dropbox App Console under **Settings → OAuth 2 → Redirect URIs**, add `http://localhost:43821/oauth/callback`.
-- **Google Drive:**
+- **Google Drive & Google Calendar:**
+  - Enable the **Google Drive API** (for Drive notes) and/or **Google Calendar API** (for two-way Calendar sync) in Google Cloud Console. Both share the same OAuth Client ID & Secret.
   - **Recommended (Desktop app Client ID):** In **Google Cloud Console → Credentials**, click **+ Create Credentials → OAuth client ID → Desktop app**, and paste both the **Client ID** and **Client Secret** into Antler. No redirect URI configuration is required, and sessions refresh automatically in the background.
   - **Existing Web application Client ID:** Open your Web OAuth client in **Google Cloud Console → Credentials**, scroll to **Authorized redirect URIs** (separate from *Authorized JavaScript origins*), add `http://localhost:43821/oauth/callback`, click **Save**, and wait ~30 seconds before signing in.
 
