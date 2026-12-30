@@ -168,6 +168,63 @@ pub async fn oauth_post_form(url: String, body: String) -> Result<OAuthHttpRespo
   .map_err(|e| format!("Token request task failed: {e}"))?
 }
 
+#[tauri::command]
+pub async fn fetch_ical_feed(url: String) -> Result<OAuthHttpResponse, String> {
+  let normalized = if let Some(rest) = url.trim().strip_prefix("webcal://") {
+    format!("https://{rest}")
+  } else {
+    url.trim().to_string()
+  };
+  validate_http_url(&normalized)?;
+
+  tauri::async_runtime::spawn_blocking(move || {
+    let output = Command::new("curl")
+      .args([
+        "--silent",
+        "--show-error",
+        "--location",
+        "--max-redirs",
+        "5",
+        "--max-time",
+        "30",
+        "-H",
+        "Accept: text/calendar, text/plain, */*",
+        "-w",
+        "\n%{http_code}",
+        &normalized,
+      ])
+      .stdout(Stdio::piped())
+      .stderr(Stdio::piped())
+      .output()
+      .map_err(|e| format!("Failed to fetch iCal feed: {e}"))?;
+
+    if !output.status.success() {
+      let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+      return Err(if stderr.is_empty() {
+        format!("iCal fetch failed with exit code {}", output.status)
+      } else {
+        format!("iCal fetch failed: {stderr}")
+      });
+    }
+
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let (resp_body, status_str) = raw
+      .rsplit_once('\n')
+      .ok_or_else(|| "Unexpected response format from iCal endpoint.".to_string())?;
+    let status = status_str
+      .trim()
+      .parse::<u16>()
+      .map_err(|_| format!("Invalid HTTP status code: {}", status_str.trim()))?;
+
+    Ok(OAuthHttpResponse {
+      status,
+      body: resp_body.to_string(),
+    })
+  })
+  .await
+  .map_err(|e| format!("iCal fetch task failed: {e}"))?
+}
+
 fn generate_hex_nonce() -> String {
   let mut bytes = [0u8; 16];
   let mut filled = false;

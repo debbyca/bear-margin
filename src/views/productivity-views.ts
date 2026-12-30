@@ -673,7 +673,9 @@ export interface CalendarRenderContext {
   timeBlocks: TimeBlock[];
   googleEvents: GcalEvent[];
   gcalConnected: boolean;
+  hasExternalSync: boolean;
   gcalSyncing: boolean;
+  writableCalendars: Array<{ id: string; summary: string; primary: boolean }>;
   dailyNotesMap: Map<string, Note[]>;
 }
 
@@ -949,7 +951,13 @@ export function buildCalendarMainHtml(ctx: CalendarRenderContext): string {
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
                 <span>Event</span>
               </button>
-              <button type="button" id="cal-gcal-sync-btn" class="cal-filters-btn ${ctx.gcalSyncing ? 'is-syncing' : ''}" title="Sync Google Calendar now" ${ctx.gcalSyncing ? 'disabled' : ''}>
+            `
+            : ''
+        }
+        ${
+          ctx.hasExternalSync
+            ? `
+              <button type="button" id="cal-gcal-sync-btn" class="cal-filters-btn ${ctx.gcalSyncing ? 'is-syncing' : ''}" title="Sync Google Calendar &amp; iCal feeds now" ${ctx.gcalSyncing ? 'disabled' : ''}>
                 <svg class="cal-gcal-sync-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
                 <span>${ctx.gcalSyncing ? 'Syncing…' : 'Sync'}</span>
               </button>
@@ -973,7 +981,7 @@ export function buildCalendarMainHtml(ctx: CalendarRenderContext): string {
           <div class="cal-filters-title">Show on Calendar</div>
           <label class="cal-filter-option">
             <input type="checkbox" data-cal-filter="showGoogleEvents" ${ctx.filters.showGoogleEvents ? 'checked' : ''} />
-            <span>Google Calendar</span>
+            <span>Google &amp; iCal Events</span>
           </label>
           <label class="cal-filter-option">
             <input type="checkbox" data-cal-filter="showSpans" ${ctx.filters.showSpans ? 'checked' : ''} />
@@ -1243,21 +1251,27 @@ export function buildCalendarDayPillsHtml(ctx: CalendarRenderContext, dateIso: s
   if (daySpans.length === 0 && dayTargets.length === 0 && dayAllDayGcal.length === 0) return '';
 
   const gcalPills = dayAllDayGcal
-    .map(
-      (ev) => `
+    .map((ev) => {
+      const isMultiDay = comparePlainDates(ev.endDate, ev.date) > 0;
+      return `
         <button
           type="button"
           class="cal-day-gcal-pill"
           style="--gcal-color: ${escapeHtml(ev.calendarColor)};"
           data-gcal-event-id="${escapeHtml(ev.id)}"
           data-gcal-cal-id="${escapeHtml(ev.calendarId)}"
-          title="${escapeHtml(`${ev.summary} · ${ev.calendarSummary} (All day)`)}"
+          title="${escapeHtml(`${ev.summary} · ${ev.calendarSummary}${isMultiDay ? ` (${formatRangeShort(ev.date, ev.endDate)})` : ' (All day)'}`)}"
         >
           <span class="cal-gcal-dot" style="background: ${escapeHtml(ev.calendarColor)};" aria-hidden="true"></span>
           <span class="cal-day-gcal-name">${escapeHtml(ev.summary)}</span>
+          ${
+            isMultiDay
+              ? `<span class="cal-day-span-sep" aria-hidden="true">&middot;</span><span class="cal-day-span-range">${escapeHtml(formatRangeShort(ev.date, ev.endDate))}</span>`
+              : ''
+          }
         </button>
-      `,
-    )
+      `;
+    })
     .join('');
 
   const spanPills = daySpans
@@ -1721,6 +1735,21 @@ export function buildCalendarDayScheduleHtml(
         enterkeyhint="done"
         required
       />
+      ${
+        ctx.gcalConnected && ctx.writableCalendars.length > 1
+          ? `
+            <select id="cal-day-block-calendar" name="calendarId" class="select-input cal-day-block-cal-select" aria-label="Sync to Google Calendar">
+              <option value="">Auto calendar (by tag/default)</option>
+              ${ctx.writableCalendars
+                .map(
+                  (c) =>
+                    `<option value="${escapeHtml(c.id)}">${escapeHtml(c.summary)}${c.primary ? ' (Primary)' : ''}</option>`,
+                )
+                .join('')}
+            </select>
+          `
+          : ''
+      }
       <p class="cal-day-block-error" id="cal-day-block-error" hidden></p>
       <div class="cal-day-block-actions">
         <button type="submit" class="cal-day-add-task-submit">Add</button>

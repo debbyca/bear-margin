@@ -17,7 +17,7 @@ export interface GcalCalendarInfo {
 }
 
 export interface GcalAntlerMeta {
-  kind: 'task' | 'timeblock';
+  kind: 'task' | 'timeblock' | 'span';
   key: string;
   notePath: string;
   done?: boolean;
@@ -42,6 +42,7 @@ export interface GcalEvent {
   updated: string; // RFC3339
   status: 'confirmed' | 'tentative' | 'cancelled';
   canEdit: boolean;
+  source?: 'google' | 'ical';
   antlerMeta?: GcalAntlerMeta;
 }
 
@@ -179,7 +180,11 @@ function parseRawEvent(
 
   const priv = raw.extendedProperties?.private;
   let antlerMeta: GcalAntlerMeta | undefined;
-  if (priv && (priv.antlerKind === 'task' || priv.antlerKind === 'timeblock') && priv.antlerKey) {
+  if (
+    priv &&
+    (priv.antlerKind === 'task' || priv.antlerKind === 'timeblock' || priv.antlerKind === 'span') &&
+    priv.antlerKey
+  ) {
     antlerMeta = {
       kind: priv.antlerKind,
       key: priv.antlerKey,
@@ -209,6 +214,7 @@ function parseRawEvent(
     updated: raw.updated || new Date().toISOString(),
     status,
     canEdit,
+    source: 'google',
     antlerMeta,
   };
 }
@@ -413,6 +419,26 @@ export async function updateGcalEvent(
   const parsed = parseRawEvent(raw, cal);
   if (!parsed) {
     throw new Error('Google Calendar returned an invalid event after update.');
+  }
+  return parsed;
+}
+
+export async function moveGcalEvent(
+  sourceCalendarId: string,
+  eventId: string,
+  destinationCal: GcalCalendarInfo,
+): Promise<GcalEvent> {
+  const params = new URLSearchParams({ destination: destinationCal.id });
+  const url = `${GCAL_API_BASE}/calendars/${encodeURIComponent(sourceCalendarId)}/events/${encodeURIComponent(eventId)}/move?${params.toString()}`;
+  const res = await gcalFetch(url, { method: 'POST' });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Failed to move Google Calendar event (${res.status}): ${errText}`);
+  }
+  const raw = (await res.json()) as RawGcalEvent;
+  const parsed = parseRawEvent(raw, destinationCal);
+  if (!parsed) {
+    throw new Error('Google Calendar returned an invalid event after move.');
   }
   return parsed;
 }

@@ -985,3 +985,27 @@ export function updateTimeBlockLineInContent(
   lines[idx] = updatedLine;
   return lines.join(eol);
 }
+
+/**
+ * Update a multi-day span token (`@YYYY-MM-DD..YYYY-MM-DD`) at the given 1-based line number.
+ */
+export function updateSpanLineInContent(
+  content: string,
+  lineNumber: number,
+  patch: { startDate: string; endDate: string },
+): string | null {
+  const eol = content.includes('\r\n') ? '\r\n' : '\n';
+  const lines = content.split(/\r?\n/);
+  const idx = lineNumber - 1;
+  if (idx < 0 || idx >= lines.length) return null;
+
+  const line = lines[idx];
+  const replaced = line.replace(
+    /@\d{4}-\d{2}-\d{2}\.\.\d{4}-\d{2}-\d{2}/,
+    `@${patch.startDate}..${patch.endDate}`,
+  );
+  if (replaced === line) return null;
+
+  lines[idx] = replaced;
+  return lines.join(eol);
+}

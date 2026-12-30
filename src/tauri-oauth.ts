@@ -116,3 +116,41 @@ export async function postOAuthForm(
   const text = await resp.text();
   return { ok: resp.ok, status: resp.status, text };
 }
+
+export async function fetchIcalFeedText(rawUrl: string): Promise<string> {
+  const normalized = rawUrl.trim().replace(/^webcal:\/\//i, 'https://');
+  if (!/^https?:\/\//i.test(normalized)) {
+    throw new Error('iCal feed URL must start with https://, http://, or webcal://');
+  }
+
+  if (isTauri()) {
+    const resp = await invoke<NativeHttpResponse>('fetch_ical_feed', { url: normalized });
+    if (resp.status < 200 || resp.status >= 300) {
+      throw new Error(`iCal feed returned HTTP ${resp.status}`);
+    }
+    return resp.body;
+  }
+
+  // On web, try direct fetch first; fall back to Netlify proxy if blocked by CORS.
+  try {
+    const direct = await fetch(normalized, {
+      headers: { Accept: 'text/calendar, text/plain, */*' },
+    });
+    if (direct.ok) {
+      return await direct.text();
+    }
+  } catch {
+    // Likely CORS — try proxy
+  }
+
+  const proxyResp = await fetch(
+    `/.netlify/functions/ical-proxy?url=${encodeURIComponent(normalized)}`,
+  );
+  if (!proxyResp.ok) {
+    const errText = await proxyResp.text().catch(() => '');
+    throw new Error(
+      `Failed to fetch iCal feed (${proxyResp.status})${errText ? `: ${errText}` : ''}. In web mode, CORS-restricted feeds require the Desktop app or Netlify proxy.`,
+    );
+  }
+  return await proxyResp.text();
+}

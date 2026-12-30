@@ -3,6 +3,7 @@ import {
   deleteGcalEvent,
   fetchGcalCalendarList,
   fetchGcalEventsForCalendar,
+  moveGcalEvent,
   updateGcalEvent,
   type GcalCalendarInfo,
   type GcalEvent,
@@ -12,6 +13,7 @@ import { clearGcalToken, isGcalConnected } from './gcal-auth';
 import { addDays, comparePlainDates, todayPlainDate } from './plain-date';
 import {
   formatMinutesHHMM,
+  type CalendarSpan,
   type IndexedTask,
   type TimeBlock,
 } from './workspace-tokens';
@@ -19,19 +21,30 @@ import {
 const GCAL_SETTINGS_KEY = 'dropbox_bear_gcal_settings';
 const GCAL_CACHE_KEY = 'dropbox_bear_gcal_cache';
 
+export interface TagCalendarRule {
+  tag: string; // normalized without leading #, e.g. "work" or "project/alpha"
+  calendarId: string;
+}
+
 export interface GcalSyncSettings {
   enabled: boolean;
   accountEmail: string;
   selectedCalendarIds: string[];
-  targetCalendarId: string;
+  targetCalendarId: string; // fallback default
+  timeBlockCalendarId: string; // "" = use targetCalendarId
+  taskCalendarId: string; // "" = use targetCalendarId
+  spanCalendarId: string; // "" = use targetCalendarId
+  tagCalendarRules: TagCalendarRule[];
+  itemCalendarOverrides: Record<string, string>; // localKey -> calendarId
   syncTimeBlocks: boolean;
   syncTasks: boolean;
+  syncSpans: boolean;
   autoSyncEnabled: boolean;
 }
 
 export interface GcalSyncMapping {
   localKey: string;
-  kind: 'task' | 'timeblock';
+  kind: 'task' | 'timeblock' | 'span';
   notePathLower: string;
   lineNumber: number;
   calendarId: string;
@@ -51,11 +64,12 @@ export interface GcalCacheState {
 }
 
 export interface RemoteNoteUpdate {
-  kind: 'task' | 'timeblock';
+  kind: 'task' | 'timeblock' | 'span';
   notePathLower: string;
   lineNumber: number;
   title: string;
   date: string;
+  endDate?: string;
   startLabel?: string;
   endLabel?: string;
   done?: boolean;
@@ -75,8 +89,14 @@ const DEFAULT_SETTINGS: GcalSyncSettings = {
   accountEmail: '',
   selectedCalendarIds: [],
   targetCalendarId: 'primary',
+  timeBlockCalendarId: '',
+  taskCalendarId: '',
+  spanCalendarId: '',
+  tagCalendarRules: [],
+  itemCalendarOverrides: {},
   syncTimeBlocks: true,
   syncTasks: true,
+  syncSpans: true,
   autoSyncEnabled: true,
 };
 
@@ -104,6 +124,13 @@ export function getGcalSettings(): GcalSyncSettings {
         selectedCalendarIds: Array.isArray(parsed.selectedCalendarIds)
           ? parsed.selectedCalendarIds
           : [],
+        tagCalendarRules: Array.isArray(parsed.tagCalendarRules)
+          ? parsed.tagCalendarRules
+          : [],
+        itemCalendarOverrides:
+          parsed.itemCalendarOverrides && typeof parsed.itemCalendarOverrides === 'object'
+            ? parsed.itemCalendarOverrides
+            : {},
       };
       return cachedSettings;
     }
@@ -126,6 +153,17 @@ export function saveGcalSettings(patch: Partial<GcalSyncSettings>): GcalSyncSett
     // ignore quota errors
   }
   return next;
+}
+
+export function setItemCalendarOverride(localKey: string, calendarId: string): void {
+  const settings = getGcalSettings();
+  const next = { ...settings.itemCalendarOverrides };
+  if (calendarId) {
+    next[localKey] = calendarId;
+  } else {
+    delete next[localKey];
+  }
+  saveGcalSettings({ itemCalendarOverrides: next });
 }
 
 export function getGcalCache(): GcalCacheState {
@@ -184,7 +222,7 @@ export function getCachedGcalEvents(): GcalEvent[] {
 
 /**
  * Return Google Calendar events that are NOT duplicates of already-rendered
- * Antler local tasks or time blocks.
+ * Antler local tasks, time blocks, or project spans.
  */
 export function getVisibleGoogleCalendarEvents(): GcalEvent[] {
   const all = getCachedGcalEvents();
@@ -197,12 +235,16 @@ export function getVisibleGoogleCalendarEvents(): GcalEvent[] {
   });
 }
 
-function buildLocalTaskKey(task: IndexedTask): string {
+export function buildLocalTaskKey(task: IndexedTask): string {
   return `task:${task.notePathLower}:${task.lineNumber}`;
 }
 
-function buildLocalTimeBlockKey(block: TimeBlock): string {
+export function buildLocalTimeBlockKey(block: TimeBlock): string {
   return `tb:${block.notePathLower}:${block.lineNumber}`;
+}
+
+export function buildLocalSpanKey(span: CalendarSpan): string {
+  return `span:${span.notePathLower}:${span.lineNumber}`;
 }
 
 function hashTask(task: IndexedTask): string {
@@ -223,6 +265,14 @@ function hashTimeBlock(block: TimeBlock): string {
   });
 }
 
+function hashSpan(span: CalendarSpan): string {
+  return JSON.stringify({
+    l: span.label,
+    s: span.startDate,
+    e: span.endDate,
+  });
+}
+
 function stripDonePrefix(summary: string): { cleanTitle: string; hasDonePrefix: boolean } {
   const trimmed = summary.trim();
   if (trimmed.startsWith('✓ ')) {
@@ -237,6 +287,62 @@ function stripDonePrefix(summary: string): { cleanTitle: string; hasDonePrefix: 
 function formatDoneTitle(title: string, done: boolean): string {
   const { cleanTitle } = stripDonePrefix(title);
   return done ? `✓ ${cleanTitle}` : cleanTitle;
+}
+
+function isWritableCal(cal: GcalCalendarInfo | undefined): cal is GcalCalendarInfo {
+  return Boolean(cal && (cal.accessRole === 'owner' || cal.accessRole === 'writer'));
+}
+
+function resolveTargetCalendar(
+  kind: 'task' | 'timeblock' | 'span',
+  localKey: string,
+  tags: string[],
+  settings: GcalSyncSettings,
+  calById: Map<string, GcalCalendarInfo>,
+  fallbackCal: GcalCalendarInfo | undefined,
+): GcalCalendarInfo | undefined {
+  // 1. Explicit per-item override
+  const overrideId = settings.itemCalendarOverrides[localKey];
+  if (overrideId) {
+    const c = calById.get(overrideId);
+    if (isWritableCal(c)) return c;
+  }
+
+  // 2. Tag routing rules (longest/most specific matching tag wins)
+  if (tags.length > 0 && settings.tagCalendarRules.length > 0) {
+    const lowerTags = tags.map((t) => t.toLowerCase().replace(/^#/, ''));
+    let bestRule: TagCalendarRule | null = null;
+    for (const rule of settings.tagCalendarRules) {
+      const ruleTag = rule.tag.toLowerCase().replace(/^#/, '').trim();
+      if (!ruleTag) continue;
+      const matches = lowerTags.some(
+        (t) => t === ruleTag || t.startsWith(`${ruleTag}/`),
+      );
+      if (matches && (!bestRule || ruleTag.length > bestRule.tag.length)) {
+        const c = calById.get(rule.calendarId);
+        if (isWritableCal(c)) bestRule = rule;
+      }
+    }
+    if (bestRule) {
+      const c = calById.get(bestRule.calendarId);
+      if (isWritableCal(c)) return c;
+    }
+  }
+
+  // 3. Per-kind default target calendar
+  const kindCalId =
+    kind === 'timeblock'
+      ? settings.timeBlockCalendarId
+      : kind === 'task'
+        ? settings.taskCalendarId
+        : settings.spanCalendarId;
+  if (kindCalId) {
+    const c = calById.get(kindCalId);
+    if (isWritableCal(c)) return c;
+  }
+
+  // 4. Global fallback
+  return fallbackCal;
 }
 
 export async function refreshGcalCalendars(allowInteractive = false): Promise<GcalCalendarInfo[]> {
@@ -269,11 +375,14 @@ export async function refreshGcalCalendars(allowInteractive = false): Promise<Gc
 }
 
 /**
- * Perform a full two-way sync between Antler tasks/time blocks and Google Calendar.
+ * Perform a full two-way sync between Antler time blocks, dated tasks, project spans,
+ * and all configured Google Calendars.
  */
 export async function runGcalTwoWaySync(opts: {
   tasks: IndexedTask[];
   timeBlocks: TimeBlock[];
+  spans: CalendarSpan[];
+  noteTagsByPath: Map<string, string[]>;
   loadedNotePaths: Set<string>;
   focusDateIso?: string;
   allowInteractive?: boolean;
@@ -297,12 +406,14 @@ export async function runGcalTwoWaySync(opts: {
   const calById = new Map<string, GcalCalendarInfo>();
   for (const c of calendars) calById.set(c.id, c);
 
-  const targetCal =
-    calById.get(refreshedSettings.targetCalendarId) ??
-    calendars.find((c) => c.primary) ??
-    calendars.find((c) => c.accessRole === 'owner' || c.accessRole === 'writer');
+  const defaultTargetCal =
+    (isWritableCal(calById.get(refreshedSettings.targetCalendarId))
+      ? calById.get(refreshedSettings.targetCalendarId)
+      : undefined) ??
+    calendars.find((c) => c.primary && isWritableCal(c)) ??
+    calendars.find((c) => isWritableCal(c));
 
-  // Determine sync window: -60d..+180d around today, expanded to cover focusDateIso if needed
+  // Determine sync window: -60d..+180d around today, expanded to cover focusDateIso
   const todayIso = todayPlainDate();
   let windowStart = addDays(todayIso, -60);
   let windowEnd = addDays(todayIso, 180);
@@ -316,9 +427,18 @@ export async function runGcalTwoWaySync(opts: {
   const timeMinIso = new Date(`${windowStart}T00:00:00`).toISOString();
   const timeMaxIso = new Date(`${windowEnd}T23:59:59`).toISOString();
 
-  // Which calendars to fetch: all selected + targetCal
+  // Fetch all selected calendars + all target/routed calendars
   const fetchCalIds = new Set<string>(refreshedSettings.selectedCalendarIds);
-  if (targetCal) fetchCalIds.add(targetCal.id);
+  if (defaultTargetCal) fetchCalIds.add(defaultTargetCal.id);
+  if (refreshedSettings.timeBlockCalendarId) fetchCalIds.add(refreshedSettings.timeBlockCalendarId);
+  if (refreshedSettings.taskCalendarId) fetchCalIds.add(refreshedSettings.taskCalendarId);
+  if (refreshedSettings.spanCalendarId) fetchCalIds.add(refreshedSettings.spanCalendarId);
+  for (const r of refreshedSettings.tagCalendarRules) {
+    if (r.calendarId) fetchCalIds.add(r.calendarId);
+  }
+  for (const cid of Object.values(refreshedSettings.itemCalendarOverrides)) {
+    if (cid) fetchCalIds.add(cid);
+  }
 
   const fetchedEvents: GcalEvent[] = [];
   const remoteByEventId = new Map<string, GcalEvent>();
@@ -327,10 +447,7 @@ export async function runGcalTwoWaySync(opts: {
   const fetchPromises = Array.from(fetchCalIds)
     .map((id) => calById.get(id))
     .filter((c): c is GcalCalendarInfo => Boolean(c))
-    .map(async (cal) => {
-      const evs = await fetchGcalEventsForCalendar(cal, timeMinIso, timeMaxIso);
-      return evs;
-    });
+    .map(async (cal) => await fetchGcalEventsForCalendar(cal, timeMinIso, timeMaxIso));
 
   const results = await Promise.all(fetchPromises);
   for (const evList of results) {
@@ -343,7 +460,7 @@ export async function runGcalTwoWaySync(opts: {
     }
   }
 
-  // Index local tasks & time blocks within window
+  // Index local tasks, time blocks, and spans within window
   const localTasksByKey = new Map<string, IndexedTask>();
   if (refreshedSettings.syncTasks) {
     for (const t of opts.tasks) {
@@ -365,23 +482,40 @@ export async function runGcalTwoWaySync(opts: {
     }
   }
 
+  const localSpansByKey = new Map<string, CalendarSpan>();
+  if (refreshedSettings.syncSpans) {
+    for (const s of opts.spans) {
+      if (comparePlainDates(s.endDate, windowStart) < 0 || comparePlainDates(s.startDate, windowEnd) > 0) {
+        continue;
+      }
+      localSpansByKey.set(buildLocalSpanKey(s), s);
+    }
+  }
+
   const mappings: Record<string, GcalSyncMapping> = { ...cache.mappings };
   const remoteNoteUpdates: RemoteNoteUpdate[] = [];
   let pushedCreates = 0;
   let pushedUpdates = 0;
   let pushedDeletes = 0;
 
-  const canWriteTarget = Boolean(
-    targetCal && (targetCal.accessRole === 'owner' || targetCal.accessRole === 'writer'),
-  );
-
   // 1. Sync Time Blocks (two-way)
-  if (refreshedSettings.syncTimeBlocks && canWriteTarget && targetCal) {
+  if (refreshedSettings.syncTimeBlocks) {
     for (const [key, block] of localBlocksByKey.entries()) {
+      const noteTags = opts.noteTagsByPath.get(block.notePathLower) ?? [];
+      const combinedTags = [...block.tags, ...noteTags];
+      const desiredCal = resolveTargetCalendar(
+        'timeblock',
+        key,
+        combinedTags,
+        refreshedSettings,
+        calById,
+        defaultTargetCal,
+      );
+      if (!desiredCal) continue;
+
       const localHash = hashTimeBlock(block);
       let mapping = mappings[key];
 
-      // Recover mapping from Google Calendar extendedProperties if cache was cleared
       if (!mapping) {
         const matchedRemote = remoteByAntlerKey.get(key);
         if (matchedRemote) {
@@ -403,16 +537,33 @@ export async function runGcalTwoWaySync(opts: {
       if (mapping) {
         const remote = remoteByEventId.get(mapping.eventId);
         if (!remote) {
-          // Remote event was deleted on Google Calendar -> unlink mapping (preserve user note)
           delete mappings[key];
           continue;
+        }
+
+        // Move event if target calendar changed via rule/override
+        if (mapping.calendarId !== desiredCal.id) {
+          try {
+            const moved = await moveGcalEvent(mapping.calendarId, mapping.eventId, desiredCal);
+            mapping.calendarId = desiredCal.id;
+            mapping.lastRemoteUpdated = moved.updated;
+            remoteByEventId.set(moved.id, moved);
+            pushedUpdates++;
+          } catch {
+            // keep current calendar if move fails
+          }
         }
 
         const localChanged = localHash !== mapping.lastSyncedHash;
         const remoteChanged = Boolean(remote.updated && remote.updated > mapping.lastRemoteUpdated);
 
-        if (remoteChanged && !localChanged && !remote.isAllDay && remote.startMinutes !== undefined && remote.endMinutes !== undefined) {
-          // Pull remote edit back into Antler Markdown note
+        if (
+          remoteChanged &&
+          !localChanged &&
+          !remote.isAllDay &&
+          remote.startMinutes !== undefined &&
+          remote.endMinutes !== undefined
+        ) {
           const { cleanTitle, hasDonePrefix } = stripDonePrefix(remote.summary);
           const startLabel = formatMinutesHHMM(remote.startMinutes);
           const endLabel = formatMinutesHHMM(remote.endMinutes);
@@ -443,8 +594,7 @@ export async function runGcalTwoWaySync(opts: {
           mapping.lastRemoteUpdated = remote.updated;
           mapping.lastSyncedAt = Date.now();
         } else if (localChanged) {
-          // Push local edit to Google Calendar
-          const cal = calById.get(mapping.calendarId) ?? targetCal;
+          const cal = calById.get(mapping.calendarId) ?? desiredCal;
           const updatedEv = await updateGcalEvent(cal, mapping.eventId, {
             summary: formatDoneTitle(block.title, block.status === 'done'),
             description: `Synced from Antler (${block.noteTitle})`,
@@ -466,8 +616,7 @@ export async function runGcalTwoWaySync(opts: {
           pushedUpdates++;
         }
       } else {
-        // Create new event on Google Calendar
-        const created = await createGcalEvent(targetCal, {
+        const created = await createGcalEvent(desiredCal, {
           summary: formatDoneTitle(block.title, block.status === 'done'),
           description: `Synced from Antler (${block.noteTitle})`,
           isAllDay: false,
@@ -486,7 +635,7 @@ export async function runGcalTwoWaySync(opts: {
           kind: 'timeblock',
           notePathLower: block.notePathLower,
           lineNumber: block.lineNumber,
-          calendarId: targetCal.id,
+          calendarId: desiredCal.id,
           eventId: created.id,
           lastSyncedHash: localHash,
           lastRemoteUpdated: created.updated,
@@ -500,9 +649,21 @@ export async function runGcalTwoWaySync(opts: {
   }
 
   // 2. Sync Dated Tasks (two-way as all-day events)
-  if (refreshedSettings.syncTasks && canWriteTarget && targetCal) {
+  if (refreshedSettings.syncTasks) {
     for (const [key, task] of localTasksByKey.entries()) {
       if (!task.dueDate) continue;
+      const noteTags = opts.noteTagsByPath.get(task.notePathLower) ?? [];
+      const combinedTags = [...task.tags, ...noteTags];
+      const desiredCal = resolveTargetCalendar(
+        'task',
+        key,
+        combinedTags,
+        refreshedSettings,
+        calById,
+        defaultTargetCal,
+      );
+      if (!desiredCal) continue;
+
       const localHash = hashTask(task);
       let mapping = mappings[key];
 
@@ -531,13 +692,29 @@ export async function runGcalTwoWaySync(opts: {
           continue;
         }
 
+        if (mapping.calendarId !== desiredCal.id) {
+          try {
+            const moved = await moveGcalEvent(mapping.calendarId, mapping.eventId, desiredCal);
+            mapping.calendarId = desiredCal.id;
+            mapping.lastRemoteUpdated = moved.updated;
+            remoteByEventId.set(moved.id, moved);
+            pushedUpdates++;
+          } catch {
+            // keep current calendar
+          }
+        }
+
         const localChanged = localHash !== mapping.lastSyncedHash;
         const remoteChanged = Boolean(remote.updated && remote.updated > mapping.lastRemoteUpdated);
 
         if (remoteChanged && !localChanged) {
           const { cleanTitle, hasDonePrefix } = stripDonePrefix(remote.summary);
           const nextDone = hasDonePrefix ? true : task.status === 'done';
-          if (cleanTitle !== task.cleanText || remote.date !== task.dueDate || nextDone !== (task.status === 'done')) {
+          if (
+            cleanTitle !== task.cleanText ||
+            remote.date !== task.dueDate ||
+            nextDone !== (task.status === 'done')
+          ) {
             remoteNoteUpdates.push({
               kind: 'task',
               notePathLower: task.notePathLower,
@@ -555,7 +732,7 @@ export async function runGcalTwoWaySync(opts: {
           mapping.lastRemoteUpdated = remote.updated;
           mapping.lastSyncedAt = Date.now();
         } else if (localChanged) {
-          const cal = calById.get(mapping.calendarId) ?? targetCal;
+          const cal = calById.get(mapping.calendarId) ?? desiredCal;
           const updatedEv = await updateGcalEvent(cal, mapping.eventId, {
             summary: formatDoneTitle(task.cleanText, task.status === 'done'),
             description: `Antler task from "${task.noteTitle}"`,
@@ -576,7 +753,7 @@ export async function runGcalTwoWaySync(opts: {
           pushedUpdates++;
         }
       } else {
-        const created = await createGcalEvent(targetCal, {
+        const created = await createGcalEvent(desiredCal, {
           summary: formatDoneTitle(task.cleanText, task.status === 'done'),
           description: `Antler task from "${task.noteTitle}"`,
           isAllDay: true,
@@ -594,7 +771,7 @@ export async function runGcalTwoWaySync(opts: {
           kind: 'task',
           notePathLower: task.notePathLower,
           lineNumber: task.lineNumber,
-          calendarId: targetCal.id,
+          calendarId: desiredCal.id,
           eventId: created.id,
           lastSyncedHash: localHash,
           lastRemoteUpdated: created.updated,
@@ -607,22 +784,154 @@ export async function runGcalTwoWaySync(opts: {
     }
   }
 
-  // 3. Clean up Google Calendar events whose local Antler task/timeblock was deleted
+  // 3. Sync Multi-Day Project Spans (two-way as multi-day all-day events)
+  if (refreshedSettings.syncSpans) {
+    for (const [key, span] of localSpansByKey.entries()) {
+      const noteTags = opts.noteTagsByPath.get(span.notePathLower) ?? [];
+      const combinedTags = span.sourceTag ? [span.sourceTag, ...noteTags] : noteTags;
+      const desiredCal = resolveTargetCalendar(
+        'span',
+        key,
+        combinedTags,
+        refreshedSettings,
+        calById,
+        defaultTargetCal,
+      );
+      if (!desiredCal) continue;
+
+      const localHash = hashSpan(span);
+      let mapping = mappings[key];
+
+      if (!mapping) {
+        const matchedRemote = remoteByAntlerKey.get(key);
+        if (matchedRemote) {
+          mapping = {
+            localKey: key,
+            kind: 'span',
+            notePathLower: span.notePathLower,
+            lineNumber: span.lineNumber,
+            calendarId: matchedRemote.calendarId,
+            eventId: matchedRemote.id,
+            lastSyncedHash: localHash,
+            lastRemoteUpdated: matchedRemote.updated,
+            lastSyncedAt: Date.now(),
+          };
+          mappings[key] = mapping;
+        }
+      }
+
+      if (mapping) {
+        const remote = remoteByEventId.get(mapping.eventId);
+        if (!remote) {
+          delete mappings[key];
+          continue;
+        }
+
+        if (mapping.calendarId !== desiredCal.id) {
+          try {
+            const moved = await moveGcalEvent(mapping.calendarId, mapping.eventId, desiredCal);
+            mapping.calendarId = desiredCal.id;
+            mapping.lastRemoteUpdated = moved.updated;
+            remoteByEventId.set(moved.id, moved);
+            pushedUpdates++;
+          } catch {
+            // keep current calendar
+          }
+        }
+
+        const localChanged = localHash !== mapping.lastSyncedHash;
+        const remoteChanged = Boolean(remote.updated && remote.updated > mapping.lastRemoteUpdated);
+
+        if (remoteChanged && !localChanged && span.sourceKind === 'token') {
+          if (remote.date !== span.startDate || remote.endDate !== span.endDate) {
+            remoteNoteUpdates.push({
+              kind: 'span',
+              notePathLower: span.notePathLower,
+              lineNumber: span.lineNumber,
+              title: span.label,
+              date: remote.date,
+              endDate: remote.endDate,
+            });
+            mapping.lastSyncedHash = JSON.stringify({
+              l: span.label,
+              s: remote.date,
+              e: remote.endDate,
+            });
+          }
+          mapping.lastRemoteUpdated = remote.updated;
+          mapping.lastSyncedAt = Date.now();
+        } else if (localChanged) {
+          const cal = calById.get(mapping.calendarId) ?? desiredCal;
+          const updatedEv = await updateGcalEvent(cal, mapping.eventId, {
+            summary: span.label,
+            description: `Antler project span from "${span.noteTitle}"${span.status ? ` (${span.status})` : ''}`,
+            isAllDay: true,
+            date: span.startDate,
+            endDate: span.endDate,
+            antlerMeta: {
+              kind: 'span',
+              key,
+              notePath: span.notePathLower,
+            },
+          });
+          mapping.lastSyncedHash = localHash;
+          mapping.lastRemoteUpdated = updatedEv.updated;
+          mapping.lastSyncedAt = Date.now();
+          remoteByEventId.set(updatedEv.id, updatedEv);
+          pushedUpdates++;
+        }
+      } else {
+        const created = await createGcalEvent(desiredCal, {
+          summary: span.label,
+          description: `Antler project span from "${span.noteTitle}"${span.status ? ` (${span.status})` : ''}`,
+          isAllDay: true,
+          date: span.startDate,
+          endDate: span.endDate,
+          antlerMeta: {
+            kind: 'span',
+            key,
+            notePath: span.notePathLower,
+          },
+        });
+        mappings[key] = {
+          localKey: key,
+          kind: 'span',
+          notePathLower: span.notePathLower,
+          lineNumber: span.lineNumber,
+          calendarId: desiredCal.id,
+          eventId: created.id,
+          lastSyncedHash: localHash,
+          lastRemoteUpdated: created.updated,
+          lastSyncedAt: Date.now(),
+        };
+        fetchedEvents.push(created);
+        remoteByEventId.set(created.id, created);
+        pushedCreates++;
+      }
+    }
+  }
+
+  // 4. Clean up Google Calendar events whose local Antler item was deleted
   for (const [key, mapping] of Object.entries(mappings)) {
     const stillExists =
       mapping.kind === 'task'
         ? localTasksByKey.has(key)
-        : localBlocksByKey.has(key);
+        : mapping.kind === 'span'
+          ? localSpansByKey.has(key)
+          : localBlocksByKey.has(key);
 
     if (stillExists) continue;
 
-    // Only delete remotely if the corresponding sync toggle is enabled and the remote event is in our window
     const toggleOn =
-      mapping.kind === 'task' ? refreshedSettings.syncTasks : refreshedSettings.syncTimeBlocks;
+      mapping.kind === 'task'
+        ? refreshedSettings.syncTasks
+        : mapping.kind === 'span'
+          ? refreshedSettings.syncSpans
+          : refreshedSettings.syncTimeBlocks;
     if (!toggleOn) continue;
 
     const remoteExistsInWindow = remoteByEventId.has(mapping.eventId);
-    if (remoteExistsInWindow && (opts.loadedNotePaths.size > 0)) {
+    if (remoteExistsInWindow && opts.loadedNotePaths.size > 0) {
       try {
         await deleteGcalEvent(mapping.calendarId, mapping.eventId);
         remoteByEventId.delete(mapping.eventId);
@@ -634,7 +943,6 @@ export async function runGcalTwoWaySync(opts: {
     }
   }
 
-  // Deduplicate final event list by eventId
   const finalEvents = Array.from(remoteByEventId.values()).sort((a, b) => {
     const cmpDate = comparePlainDates(a.date, b.date);
     if (cmpDate !== 0) return cmpDate;
@@ -684,16 +992,28 @@ export async function createEventInGcal(
 }
 
 export async function updateEventInGcal(
-  calendarId: string,
+  sourceCalendarId: string,
   eventId: string,
   input: GcalEventWriteInput,
+  destinationCalendarId?: string,
 ): Promise<GcalEvent> {
   const cache = getGcalCache();
-  const cal = cache.calendars.find((c) => c.id === calendarId);
-  if (!cal) {
+  let activeCal = cache.calendars.find((c) => c.id === sourceCalendarId);
+  if (!activeCal) {
     throw new Error('Google Calendar not found.');
   }
-  const updated = await updateGcalEvent(cal, eventId, input);
+
+  let currentEventId = eventId;
+  if (destinationCalendarId && destinationCalendarId !== sourceCalendarId) {
+    const destCal = cache.calendars.find((c) => c.id === destinationCalendarId);
+    if (destCal && isWritableCal(destCal)) {
+      const moved = await moveGcalEvent(sourceCalendarId, eventId, destCal);
+      activeCal = destCal;
+      currentEventId = moved.id;
+    }
+  }
+
+  const updated = await updateGcalEvent(activeCal, currentEventId, input);
   const nextEvents = cache.events.map((e) => (e.id === eventId ? updated : e));
   saveGcalCache({ ...cache, events: nextEvents });
   return updated;

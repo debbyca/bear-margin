@@ -2902,6 +2902,9 @@ body {
 
 input[type="text"],
 input[type="password"],
+input[type="url"],
+input[type="date"],
+input[type="time"],
 input[type="search"]:not(.search-input):not(.in-note-find-input),
 .select-input {
   width: 100%;
@@ -2915,6 +2918,9 @@ input[type="search"]:not(.search-input):not(.in-note-find-input),
 
 input[type="text"]:focus,
 input[type="password"]:focus,
+input[type="url"]:focus,
+input[type="date"]:focus,
+input[type="time"]:focus,
 .select-input:focus {
   outline: 2px solid var(--accent);
   outline-offset: -1px;
@@ -8730,8 +8736,8 @@ body.canvas-resizing * {
   gap: 12px;
   padding: 12px 14px;
   border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--bg-secondary);
+  border-radius: var(--radius-md);
+  background: var(--bg-list);
 }
 
 .gcal-connection-meta {
@@ -8764,9 +8770,9 @@ body.canvas-resizing * {
 .gcal-oauth-details {
   margin-top: 12px;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   padding: 8px 12px;
-  background: var(--bg-secondary);
+  background: var(--bg-list);
 }
 
 .gcal-oauth-details summary {
@@ -8789,9 +8795,9 @@ body.canvas-resizing * {
   gap: 2px;
   margin-top: 6px;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   padding: 4px;
-  background: var(--bg-secondary);
+  background: var(--bg-list);
   max-height: 200px;
   overflow-y: auto;
 }
@@ -8921,14 +8927,14 @@ body.canvas-resizing * {
 
 /* Day Timeline Google Calendar Event Card */
 .cal-time-block.is-gcal {
-  background: color-mix(in srgb, var(--gcal-color, #4285f4) 15%, var(--bg-primary));
+  background: color-mix(in srgb, var(--gcal-color, #4285f4) 15%, var(--bg-editor));
   border-left: 3px solid var(--gcal-color, #4285f4);
   border-color: color-mix(in srgb, var(--gcal-color, #4285f4) 35%, transparent);
   border-left-color: var(--gcal-color, #4285f4);
 }
 
 .cal-time-block.is-gcal:hover {
-  background: color-mix(in srgb, var(--gcal-color, #4285f4) 24%, var(--bg-primary));
+  background: color-mix(in srgb, var(--gcal-color, #4285f4) 24%, var(--bg-editor));
 }
 
 .cal-schedule-header-actions {
@@ -8995,19 +9001,19 @@ body.canvas-resizing * {
 
 .gcal-ev-textarea {
   width: 100%;
-  padding: 8px 10px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--bg-primary);
+  padding: 8px 11px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-editor);
   color: var(--text-primary);
-  font-family: inherit;
-  font-size: 13px;
+  font: inherit;
   resize: vertical;
 }
 
 .gcal-ev-textarea:focus {
-  outline: none;
-  border-color: var(--accent);
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+  border-color: transparent;
 }
 
 .gcal-ev-footer {
@@ -9026,4 +9032,141 @@ body.canvas-resizing * {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+
+/* Multi-Calendar Routing & iCal Subscriptions */
+.gcal-routing-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-list);
+}
+
+.gcal-routing-row {
+  display: grid;
+  grid-template-columns: 120px 1fr;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.gcal-tag-rules-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.gcal-tag-rules-list:empty {
+  display: none;
+}
+
+.gcal-tag-rule-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-list);
+  font-size: 12px;
+}
+
+.gcal-tag-rule-tag {
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.gcal-tag-rule-arrow {
+  color: var(--text-muted);
+}
+
+.gcal-rule-remove-btn {
+  padding: 0 3px;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.gcal-rule-add-row {
+  display: grid;
+  grid-template-columns: 110px 1fr auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.ical-add-box {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-list);
+}
+
+.ical-add-row-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ical-add-row-top input[type="text"] {
+  flex: 1;
+}
+
+.ical-color-input {
+  width: 36px;
+  height: 36px;
+  padding: 3px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-editor);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.ical-feed-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+}
+
+.ical-feed-row:hover {
+  background: var(--bg-hover);
+}
+
+.ical-feed-row-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  cursor: pointer;
+}
+
+.ical-feed-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.ical-feed-err {
+  font-size: 11px;
+  color: var(--accent);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cal-day-block-cal-select {
+  margin-top: 6px;
+  font-size: 12px;
+  padding: 5px 8px;
 }

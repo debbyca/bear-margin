@@ -69,6 +69,7 @@ pub fn run() {
       oauth::oauth_loopback_login,
       oauth::cancel_oauth_loopback,
       oauth::oauth_post_form,
+      oauth::fetch_ical_feed,
       local_ai::detect_local_ai_clis,
       local_ai::run_local_ai_prompt,
       local_ai::cancel_local_ai_run,

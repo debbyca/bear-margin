@@ -195,13 +195,24 @@ import {
   refreshGcalCalendars,
   runGcalTwoWaySync,
   saveGcalSettings,
+  setItemCalendarOverride,
   updateEventInGcal,
 } from './gcal-sync';
+import {
+  addIcalFeed,
+  getCachedIcalEvents,
+  getIcalFeeds,
+  hasEnabledIcalFeeds,
+  removeIcalFeed,
+  syncAllIcalFeeds,
+  updateIcalFeed,
+} from './ical-sync';
 import {
   formatMinutesHHMM,
   type FlashcardDeck,
   type FlashcardItem,
   type TaskStatus,
+  updateSpanLineInContent,
   updateTaskLineInContent,
   updateTaskStatusInContent,
   updateTimeBlockLineInContent,
@@ -2066,6 +2077,7 @@ async function addTimeBlockForDate(
   startTime: string,
   endTime: string,
   rawTitle: string,
+  targetCalendarId?: string,
 ): Promise<void> {
   const title = rawTitle.trim();
   if (!title) return;
@@ -2083,6 +2095,10 @@ async function addTimeBlockForDate(
     const base = targetNote.content;
     const prefix = base.length === 0 ? '' : base.endsWith('\n') ? '' : '\n';
     const nextContent = `${base}${prefix}${blockLine}\n`;
+    const addedLineNumber = `${base}${prefix}`.split(/\r?\n/).length;
+    if (targetCalendarId) {
+      setItemCalendarOverride(`tb:${targetNote.pathLower}:${addedLineNumber}`, targetCalendarId);
+    }
     targetNote.content = nextContent;
     targetNote.title = extractNoteTitle(nextContent, targetNote.name);
     targetNote.snippet = extractNoteSnippet(nextContent, targetNote.title, targetNote.name);
@@ -2109,6 +2125,13 @@ async function addTimeBlockForDate(
   } else {
     const created = await ensureDailyNoteExistsInPlace(dateIso, `${blockLine}\n`);
     if (!created) return;
+    if (targetCalendarId) {
+      const lines = created.content.split(/\r?\n/);
+      const idx = lines.findIndex((l) => l.trim() === blockLine);
+      if (idx >= 0) {
+        setItemCalendarOverride(`tb:${created.pathLower}:${idx + 1}`, targetCalendarId);
+      }
+    }
     if (activeDailySession && activeDailySession.dateIso === dateIso) {
       activeDailySession.notePathLower = created.pathLower;
       activeDailySession.latestContent = created.content;
@@ -2803,10 +2826,53 @@ function refreshCalendarViewsAfterGcalChange(): void {
   }
 }
 
+function getAllExternalCalendarEvents(): GcalEvent[] {
+  return [...getVisibleGoogleCalendarEvents(), ...getCachedIcalEvents()];
+}
+
+function renderIcalFeedsSettingsList(): void {
+  const listEl = document.getElementById('ical-feeds-list');
+  const syncBtn = document.getElementById('ical-sync-btn') as HTMLButtonElement | null;
+  if (!listEl) return;
+
+  const feeds = getIcalFeeds();
+  if (syncBtn) {
+    syncBtn.disabled = gcalSyncing || feeds.length === 0;
+  }
+
+  if (feeds.length === 0) {
+    listEl.innerHTML = '<p class="field-hint" style="padding: 6px 8px; margin: 0;">No iCal subscriptions yet. Paste any <code>.ics</code> URL below.</p>';
+    return;
+  }
+
+  listEl.innerHTML = feeds
+    .map((f) => {
+      const subText = f.lastError
+        ? `<span class="ical-feed-err" title="${escapeHtml(f.lastError)}">${escapeHtml(f.lastError)}</span>`
+        : `<span class="gcal-cal-role">${escapeHtml(formatGcalRelativeTime(f.lastSyncAt))}</span>`;
+      return `
+        <div class="ical-feed-row">
+          <label class="ical-feed-row-main">
+            <input type="checkbox" data-ical-toggle="${escapeHtml(f.id)}" ${f.enabled ? 'checked' : ''} />
+            <span class="cal-gcal-dot" style="background: ${escapeHtml(f.color)};" aria-hidden="true"></span>
+            <span class="ical-feed-meta">
+              <span class="gcal-calendar-row-name">${escapeHtml(f.name)}</span>
+              ${subText}
+            </span>
+          </label>
+          <button type="button" class="icon-btn ical-remove-btn" data-ical-remove="${escapeHtml(f.id)}" title="Remove feed" aria-label="Remove ${escapeHtml(f.name)}">&times;</button>
+        </div>
+      `;
+    })
+    .join('');
+}
+
 function renderGcalSettingsSection(): void {
   const connected = isGcalConnected();
   const settings = getGcalSettings();
   const cache = getGcalCache();
+
+  renderIcalFeedsSettingsList();
 
   const statusBadge = document.getElementById('gcal-status-badge');
   const emailEl = document.getElementById('gcal-account-email');
@@ -2887,26 +2953,61 @@ function renderGcalSettingsSection(): void {
   const enabledChk = document.getElementById('gcal-sync-enabled') as HTMLInputElement | null;
   const tbChk = document.getElementById('gcal-sync-timeblocks') as HTMLInputElement | null;
   const tasksChk = document.getElementById('gcal-sync-tasks') as HTMLInputElement | null;
+  const spansChk = document.getElementById('gcal-sync-spans') as HTMLInputElement | null;
   const autoChk = document.getElementById('gcal-sync-auto') as HTMLInputElement | null;
   if (enabledChk) enabledChk.checked = settings.enabled;
   if (tbChk) tbChk.checked = settings.syncTimeBlocks;
   if (tasksChk) tasksChk.checked = settings.syncTasks;
+  if (spansChk) spansChk.checked = settings.syncSpans;
   if (autoChk) autoChk.checked = settings.autoSyncEnabled;
 
-  // Populate Target Calendar select (writable calendars only)
-  const targetSelect = document.getElementById('gcal-target-calendar-select') as HTMLSelectElement | null;
-  if (targetSelect) {
-    const writable = cache.calendars.filter(
-      (c) => c.accessRole === 'owner' || c.accessRole === 'writer',
-    );
+  // Populate per-category Target Calendar selects (writable calendars only)
+  const writable = cache.calendars.filter(
+    (c) => c.accessRole === 'owner' || c.accessRole === 'writer',
+  );
+  const buildWritableOptions = (selectedId: string) => {
     if (writable.length === 0) {
-      targetSelect.innerHTML = '<option value="primary">Primary Calendar</option>';
+      return '<option value="primary">Primary Calendar</option>';
+    }
+    const effectiveId = selectedId || settings.targetCalendarId || writable[0].id;
+    return writable
+      .map(
+        (c) =>
+          `<option value="${escapeHtml(c.id)}" ${c.id === effectiveId ? 'selected' : ''}>${escapeHtml(c.summary)}${c.primary ? ' (Primary)' : ''}</option>`,
+      )
+      .join('');
+  };
+
+  const tbCalSelect = document.getElementById('gcal-timeblock-calendar-select') as HTMLSelectElement | null;
+  const taskCalSelect = document.getElementById('gcal-task-calendar-select') as HTMLSelectElement | null;
+  const spanCalSelect = document.getElementById('gcal-span-calendar-select') as HTMLSelectElement | null;
+  const ruleCalSelect = document.getElementById('gcal-rule-cal-select') as HTMLSelectElement | null;
+
+  if (tbCalSelect) tbCalSelect.innerHTML = buildWritableOptions(settings.timeBlockCalendarId);
+  if (taskCalSelect) taskCalSelect.innerHTML = buildWritableOptions(settings.taskCalendarId);
+  if (spanCalSelect) spanCalSelect.innerHTML = buildWritableOptions(settings.spanCalendarId);
+  if (ruleCalSelect) ruleCalSelect.innerHTML = buildWritableOptions(settings.targetCalendarId);
+
+  // Render Tag-Based Routing Rules
+  const rulesListEl = document.getElementById('gcal-tag-rules-list');
+  if (rulesListEl) {
+    if (settings.tagCalendarRules.length === 0) {
+      rulesListEl.innerHTML = '';
     } else {
-      targetSelect.innerHTML = writable
-        .map(
-          (c) =>
-            `<option value="${escapeHtml(c.id)}" ${c.id === settings.targetCalendarId ? 'selected' : ''}>${escapeHtml(c.summary)}${c.primary ? ' (Primary)' : ''}</option>`,
-        )
+      const calMap = new Map(cache.calendars.map((c) => [c.id, c]));
+      rulesListEl.innerHTML = settings.tagCalendarRules
+        .map((r, idx) => {
+          const cal = calMap.get(r.calendarId);
+          return `
+            <div class="gcal-tag-rule-chip">
+              <span class="gcal-tag-rule-tag">#${escapeHtml(r.tag)}</span>
+              <span class="gcal-tag-rule-arrow" aria-hidden="true">&rarr;</span>
+              <span class="cal-gcal-dot" style="background: ${escapeHtml(cal?.backgroundColor || '#4285f4')};" aria-hidden="true"></span>
+              <span class="gcal-tag-rule-cal">${escapeHtml(cal?.summary || r.calendarId)}</span>
+              <button type="button" class="icon-btn gcal-rule-remove-btn" data-gcal-rule-remove="${idx}" aria-label="Remove rule">&times;</button>
+            </div>
+          `;
+        })
         .join('');
     }
   }
@@ -2940,28 +3041,44 @@ function renderGcalSettingsSection(): void {
 
 async function triggerGcalSync(opts?: { force?: boolean; allowInteractive?: boolean }): Promise<void> {
   if (gcalSyncing) return;
-  if (!isGcalSyncActive() && !opts?.force) return;
-  if (!isGcalConnected()) return;
+  const gcalActive = isGcalSyncActive() || (Boolean(opts?.force) && isGcalConnected());
+  const icalActive = hasEnabledIcalFeeds();
+  if (!gcalActive && !icalActive) return;
 
   gcalSyncing = true;
   gcalSyncError = null;
   refreshCalendarViewsAfterGcalChange();
 
   try {
-    const result = await runGcalTwoWaySync({
-      tasks: noteIndex.getAllTasks(),
-      timeBlocks: noteIndex.getAllTimeBlocks(),
-      loadedNotePaths: new Set(state.notes.map((n) => n.pathLower)),
-      focusDateIso: state.calendarSelectedDate,
-      allowInteractive: opts?.allowInteractive,
-    });
+    const icalPromise = icalActive
+      ? syncAllIcalFeeds(state.calendarSelectedDate)
+      : Promise.resolve({ syncedCount: 0, errors: [] });
+
+    let gcalResult: Awaited<ReturnType<typeof runGcalTwoWaySync>> | null = null;
+    if (gcalActive) {
+      const noteTagsByPath = new Map<string, string[]>();
+      for (const n of state.notes) {
+        noteTagsByPath.set(n.pathLower, n.tags);
+      }
+      gcalResult = await runGcalTwoWaySync({
+        tasks: noteIndex.getAllTasks(),
+        timeBlocks: noteIndex.getAllTimeBlocks(),
+        spans: noteIndex.getAllSpans(),
+        noteTagsByPath,
+        loadedNotePaths: new Set(state.notes.map((n) => n.pathLower)),
+        focusDateIso: state.calendarSelectedDate,
+        allowInteractive: opts?.allowInteractive,
+      });
+    }
+
+    await icalPromise;
 
     // Apply any edits pulled back from Google Calendar to local Markdown notes
-    if (result.remoteNoteUpdates.length > 0) {
+    if (gcalResult && gcalResult.remoteNoteUpdates.length > 0) {
       gcalApplyingRemoteUpdates = true;
       try {
         const touchedNotes = new Map<string, Note>();
-        for (const upd of result.remoteNoteUpdates) {
+        for (const upd of gcalResult.remoteNoteUpdates) {
           const note = noteIndex.getByPath(upd.notePathLower);
           if (!note) continue;
           let nextContent: string | null = null;
@@ -2979,6 +3096,11 @@ async function triggerGcalSync(opts?: { force?: boolean; allowInteractive?: bool
               title: upd.title,
               dueDate: upd.date,
               status: upd.done ? 'done' : undefined,
+            });
+          } else if (upd.kind === 'span' && upd.endDate) {
+            nextContent = updateSpanLineInContent(note.content, upd.lineNumber, {
+              startDate: upd.date,
+              endDate: upd.endDate,
             });
           }
           if (nextContent !== null && nextContent !== note.content) {
@@ -3030,15 +3152,18 @@ function startGcalAutoSyncLoop(): void {
     gcalPollTimer = null;
   }
   gcalPollTimer = window.setInterval(() => {
-    if (isGcalSyncActive() && getGcalSettings().autoSyncEnabled && document.visibilityState === 'visible') {
+    const shouldSync =
+      (isGcalSyncActive() && getGcalSettings().autoSyncEnabled) || hasEnabledIcalFeeds();
+    if (shouldSync && document.visibilityState === 'visible') {
       void triggerGcalSync();
     }
   }, 5 * 60 * 1000);
 }
 
 function findGcalEventById(eventId: string): GcalEvent | null {
-  const cache = getGcalCache();
-  return cache.events.find((e) => e.id === eventId) ?? null;
+  const gcal = getGcalCache().events.find((e) => e.id === eventId);
+  if (gcal) return gcal;
+  return getCachedIcalEvents().find((e) => e.id === eventId) ?? null;
 }
 
 function openGcalEventDialog(existing: GcalEvent | null, defaultDateIso?: string, defaultStartHour?: number): void {
@@ -3054,6 +3179,8 @@ function openGcalEventDialog(existing: GcalEvent | null, defaultDateIso?: string
   const calSelect = document.getElementById('gcal-ev-calendar') as HTMLSelectElement;
   const dateInput = document.getElementById('gcal-ev-date') as HTMLInputElement;
   const allDayChk = document.getElementById('gcal-ev-allday') as HTMLInputElement;
+  const endDateRow = document.getElementById('gcal-ev-enddate-row') as HTMLDivElement;
+  const endDateInput = document.getElementById('gcal-ev-end-date') as HTMLInputElement;
   const timeRow = document.getElementById('gcal-ev-time-row') as HTMLDivElement;
   const startInput = document.getElementById('gcal-ev-start') as HTMLInputElement;
   const endInput = document.getElementById('gcal-ev-end') as HTMLInputElement;
@@ -3072,7 +3199,14 @@ function openGcalEventDialog(existing: GcalEvent | null, defaultDateIso?: string
   const writableCals = cache.calendars.filter(
     (c) => c.accessRole === 'owner' || c.accessRole === 'writer',
   );
-  const calsToList = existing && !existing.canEdit ? cache.calendars : writableCals.length > 0 ? writableCals : cache.calendars;
+  const isIcal = existing?.source === 'ical';
+  const calsToList = isIcal
+    ? [{ id: existing.calendarId, summary: existing.calendarSummary }]
+    : existing && !existing.canEdit
+      ? cache.calendars
+      : writableCals.length > 0
+        ? writableCals
+        : cache.calendars;
   const selectedCalId = existing?.calendarId || settings.targetCalendarId || calsToList[0]?.id || 'primary';
 
   calSelect.innerHTML = calsToList
@@ -3083,37 +3217,53 @@ function openGcalEventDialog(existing: GcalEvent | null, defaultDateIso?: string
     .join('');
 
   if (existing) {
-    if (titleHeading) titleHeading.textContent = existing.canEdit ? 'Edit Calendar Event' : 'Calendar Event';
+    if (titleHeading) {
+      titleHeading.textContent = isIcal
+        ? 'iCal Event (Read-only)'
+        : existing.canEdit
+          ? 'Edit Calendar Event'
+          : 'Calendar Event';
+    }
     titleInput.value = existing.summary;
     dateInput.value = existing.date;
     allDayChk.checked = existing.isAllDay;
     timeRow.hidden = existing.isAllDay;
+    endDateRow.hidden = !existing.isAllDay;
+    endDateInput.value = existing.endDate || existing.date;
     startInput.value = formatMinutesHHMM(existing.startMinutes ?? 9 * 60);
     endInput.value = formatMinutesHHMM(existing.endMinutes ?? 10 * 60);
     locInput.value = existing.location;
     descInput.value = existing.description;
 
-    const readOnly = !existing.canEdit;
+    const readOnly = !existing.canEdit || isIcal;
     titleInput.disabled = readOnly;
-    calSelect.disabled = true; // Google Calendar PATCH stays on the same calendar
+    calSelect.disabled = readOnly; // Editable Google events can be moved across writable calendars!
     dateInput.disabled = readOnly;
+    endDateInput.disabled = readOnly;
     allDayChk.disabled = readOnly;
     startInput.disabled = readOnly;
     endInput.disabled = readOnly;
     locInput.disabled = readOnly;
     descInput.disabled = readOnly;
     readonlyHint.hidden = !readOnly;
+    readonlyHint.textContent = isIcal
+      ? `Synced one-way from iCal subscription "${existing.calendarSummary}".`
+      : 'This event is on a read-only calendar and cannot be edited.';
     deleteBtn.hidden = readOnly;
     saveBtn.hidden = readOnly;
     saveBtn.textContent = 'Save Changes';
     copyNoteBtn.hidden = false;
     openLinkBtn.hidden = !existing.htmlLink;
+    openLinkBtn.textContent = isIcal ? 'Open Link' : 'Open in Google';
   } else {
     if (titleHeading) titleHeading.textContent = 'New Google Calendar Event';
+    const dIso = defaultDateIso || state.calendarSelectedDate || todayPlainDate();
     titleInput.value = '';
-    dateInput.value = defaultDateIso || state.calendarSelectedDate || todayPlainDate();
+    dateInput.value = dIso;
+    endDateInput.value = dIso;
     allDayChk.checked = false;
     timeRow.hidden = false;
+    endDateRow.hidden = true;
     const h = defaultStartHour ?? Math.min(22, Math.max(8, new Date().getHours() + 1));
     startInput.value = formatMinutesHHMM(h * 60);
     endInput.value = formatMinutesHHMM(Math.min(24 * 60, (h + 1) * 60));
@@ -3123,6 +3273,7 @@ function openGcalEventDialog(existing: GcalEvent | null, defaultDateIso?: string
     titleInput.disabled = false;
     calSelect.disabled = false;
     dateInput.disabled = false;
+    endDateInput.disabled = false;
     allDayChk.disabled = false;
     startInput.disabled = false;
     endInput.disabled = false;
@@ -3152,9 +3303,77 @@ function wireGcalControls(): void {
   const enabledChk = document.getElementById('gcal-sync-enabled') as HTMLInputElement | null;
   const tbChk = document.getElementById('gcal-sync-timeblocks') as HTMLInputElement | null;
   const tasksChk = document.getElementById('gcal-sync-tasks') as HTMLInputElement | null;
+  const spansChk = document.getElementById('gcal-sync-spans') as HTMLInputElement | null;
   const autoChk = document.getElementById('gcal-sync-auto') as HTMLInputElement | null;
-  const targetSelect = document.getElementById('gcal-target-calendar-select') as HTMLSelectElement | null;
+  const tbCalSelect = document.getElementById('gcal-timeblock-calendar-select') as HTMLSelectElement | null;
+  const taskCalSelect = document.getElementById('gcal-task-calendar-select') as HTMLSelectElement | null;
+  const spanCalSelect = document.getElementById('gcal-span-calendar-select') as HTMLSelectElement | null;
+  const ruleTagInput = document.getElementById('gcal-rule-tag-input') as HTMLInputElement | null;
+  const ruleCalSelect = document.getElementById('gcal-rule-cal-select') as HTMLSelectElement | null;
+  const ruleAddBtn = document.getElementById('gcal-rule-add-btn') as HTMLButtonElement | null;
+  const rulesListEl = document.getElementById('gcal-tag-rules-list');
   const calListEl = document.getElementById('gcal-calendars-list');
+
+  // iCal controls
+  const icalNameInput = document.getElementById('ical-name-input') as HTMLInputElement | null;
+  const icalColorInput = document.getElementById('ical-color-input') as HTMLInputElement | null;
+  const icalUrlInput = document.getElementById('ical-url-input') as HTMLInputElement | null;
+  const icalAddBtn = document.getElementById('ical-add-btn') as HTMLButtonElement | null;
+  const icalSyncBtn = document.getElementById('ical-sync-btn') as HTMLButtonElement | null;
+  const icalErrEl = document.getElementById('ical-settings-error') as HTMLParagraphElement | null;
+  const icalListEl = document.getElementById('ical-feeds-list');
+
+  const showIcalError = (msg: string | null) => {
+    if (!icalErrEl) return;
+    icalErrEl.hidden = !msg;
+    icalErrEl.textContent = msg ?? '';
+  };
+
+  icalAddBtn?.addEventListener('click', async () => {
+    showIcalError(null);
+    const url = icalUrlInput?.value.trim() ?? '';
+    if (!url) {
+      showIcalError('Enter an iCal (.ics) URL first.');
+      icalUrlInput?.focus();
+      return;
+    }
+    try {
+      addIcalFeed({
+        name: icalNameInput?.value.trim() || undefined,
+        url,
+        color: icalColorInput?.value || '#0078d4',
+      });
+      if (icalNameInput) icalNameInput.value = '';
+      if (icalUrlInput) icalUrlInput.value = '';
+      startGcalAutoSyncLoop();
+      renderIcalFeedsSettingsList();
+      await triggerGcalSync({ force: true });
+    } catch (err) {
+      showIcalError(err instanceof Error ? err.message : String(err));
+    }
+  });
+
+  icalSyncBtn?.addEventListener('click', () => {
+    showIcalError(null);
+    void triggerGcalSync({ force: true });
+  });
+
+  icalListEl?.addEventListener('change', (e) => {
+    const chk = (e.target as HTMLElement | null)?.closest<HTMLInputElement>('[data-ical-toggle]');
+    if (!chk) return;
+    updateIcalFeed(chk.dataset.icalToggle!, { enabled: chk.checked });
+    refreshCalendarViewsAfterGcalChange();
+    if (chk.checked) {
+      void triggerGcalSync({ force: true });
+    }
+  });
+
+  icalListEl?.addEventListener('click', (e) => {
+    const rmBtn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-ical-remove]');
+    if (!rmBtn) return;
+    removeIcalFeed(rmBtn.dataset.icalRemove!);
+    refreshCalendarViewsAfterGcalChange();
+  });
 
   clientIdInput?.addEventListener('change', () => {
     setGcalClientId(clientIdInput.value);
@@ -3231,12 +3450,52 @@ function wireGcalControls(): void {
     scheduleGcalSync(800);
   });
 
+  spansChk?.addEventListener('change', () => {
+    saveGcalSettings({ syncSpans: spansChk.checked });
+    scheduleGcalSync(800);
+  });
+
   autoChk?.addEventListener('change', () => {
     saveGcalSettings({ autoSyncEnabled: autoChk.checked });
   });
 
-  targetSelect?.addEventListener('change', () => {
-    saveGcalSettings({ targetCalendarId: targetSelect.value });
+  tbCalSelect?.addEventListener('change', () => {
+    saveGcalSettings({ timeBlockCalendarId: tbCalSelect.value });
+    scheduleGcalSync(800);
+  });
+
+  taskCalSelect?.addEventListener('change', () => {
+    saveGcalSettings({ taskCalendarId: taskCalSelect.value });
+    scheduleGcalSync(800);
+  });
+
+  spanCalSelect?.addEventListener('change', () => {
+    saveGcalSettings({ spanCalendarId: spanCalSelect.value });
+    scheduleGcalSync(800);
+  });
+
+  ruleAddBtn?.addEventListener('click', () => {
+    const rawTag = (ruleTagInput?.value ?? '').trim().replace(/^#/, '');
+    const calId = ruleCalSelect?.value ?? '';
+    if (!rawTag || !calId) return;
+    const current = getGcalSettings().tagCalendarRules.filter(
+      (r) => r.tag.toLowerCase() !== rawTag.toLowerCase(),
+    );
+    saveGcalSettings({ tagCalendarRules: [...current, { tag: rawTag, calendarId: calId }] });
+    if (ruleTagInput) ruleTagInput.value = '';
+    renderGcalSettingsSection();
+    scheduleGcalSync(800);
+  });
+
+  rulesListEl?.addEventListener('click', (e) => {
+    const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-gcal-rule-remove]');
+    if (!btn) return;
+    const idx = Number(btn.dataset.gcalRuleRemove);
+    if (!Number.isInteger(idx)) return;
+    const next = getGcalSettings().tagCalendarRules.filter((_, i) => i !== idx);
+    saveGcalSettings({ tagCalendarRules: next });
+    renderGcalSettingsSection();
+    scheduleGcalSync(800);
   });
 
   calListEl?.addEventListener('change', (e) => {
@@ -3259,6 +3518,9 @@ function wireGcalControls(): void {
   const evForm = document.getElementById('gcal-event-form') as HTMLFormElement | null;
   const allDayChk = document.getElementById('gcal-ev-allday') as HTMLInputElement | null;
   const timeRow = document.getElementById('gcal-ev-time-row') as HTMLDivElement | null;
+  const endDateRow = document.getElementById('gcal-ev-enddate-row') as HTMLDivElement | null;
+  const dateInputRef = document.getElementById('gcal-ev-date') as HTMLInputElement | null;
+  const endDateInputRef = document.getElementById('gcal-ev-end-date') as HTMLInputElement | null;
   const cancelBtn = document.getElementById('gcal-ev-cancel-btn') as HTMLButtonElement | null;
   const deleteBtn = document.getElementById('gcal-ev-delete-btn') as HTMLButtonElement | null;
   const copyNoteBtn = document.getElementById('gcal-ev-copy-note-btn') as HTMLButtonElement | null;
@@ -3266,6 +3528,16 @@ function wireGcalControls(): void {
 
   allDayChk?.addEventListener('change', () => {
     if (timeRow) timeRow.hidden = allDayChk.checked;
+    if (endDateRow) endDateRow.hidden = !allDayChk.checked;
+    if (allDayChk.checked && endDateInputRef && dateInputRef && !endDateInputRef.value) {
+      endDateInputRef.value = dateInputRef.value;
+    }
+  });
+
+  dateInputRef?.addEventListener('change', () => {
+    if (endDateInputRef && (!endDateInputRef.value || endDateInputRef.value < dateInputRef.value)) {
+      endDateInputRef.value = dateInputRef.value;
+    }
   });
 
   cancelBtn?.addEventListener('click', () => evDialog?.close());
@@ -3287,6 +3559,8 @@ function wireGcalControls(): void {
         formatMinutesHHMM(ev.endMinutes),
         ev.summary,
       );
+    } else if (ev.endDate && ev.endDate > ev.date) {
+      await addTaskForDate(ev.date, `${ev.summary} @${ev.date}..${ev.endDate}`);
     } else {
       await addTaskForDate(ev.date, ev.summary);
     }
@@ -3316,6 +3590,7 @@ function wireGcalControls(): void {
     const titleInput = document.getElementById('gcal-ev-title') as HTMLInputElement;
     const calSelect = document.getElementById('gcal-ev-calendar') as HTMLSelectElement;
     const dateInput = document.getElementById('gcal-ev-date') as HTMLInputElement;
+    const endDateInput = document.getElementById('gcal-ev-end-date') as HTMLInputElement;
     const startInput = document.getElementById('gcal-ev-start') as HTMLInputElement;
     const endInput = document.getElementById('gcal-ev-end') as HTMLInputElement;
     const locInput = document.getElementById('gcal-ev-location') as HTMLInputElement;
@@ -3326,10 +3601,17 @@ function wireGcalControls(): void {
     const summary = titleInput.value.trim();
     const date = dateInput.value.trim();
     const isAllDay = Boolean(allDayChk?.checked);
+    const endDate = isAllDay ? (endDateInput.value.trim() || date) : date;
 
     if (!summary || !date) {
       errEl.hidden = false;
       errEl.textContent = 'Please enter a title and date.';
+      return;
+    }
+
+    if (isAllDay && endDate < date) {
+      errEl.hidden = false;
+      errEl.textContent = 'End date cannot be before start date.';
       return;
     }
 
@@ -3353,7 +3635,7 @@ function wireGcalControls(): void {
       const input = {
         summary,
         date,
-        endDate: date,
+        endDate,
         isAllDay,
         startMinutes,
         endMinutes,
@@ -3362,7 +3644,12 @@ function wireGcalControls(): void {
         antlerMeta: gcalEditingEvent?.antlerMeta,
       };
       if (gcalEditingEvent) {
-        await updateEventInGcal(gcalEditingEvent.calendarId, gcalEditingEvent.id, input);
+        await updateEventInGcal(
+          gcalEditingEvent.calendarId,
+          gcalEditingEvent.id,
+          input,
+          calSelect.value,
+        );
       } else {
         await createEventInGcal(calSelect.value, input);
       }
@@ -5393,7 +5680,7 @@ function renderMiniCalendarOnly(): void {
   host.hidden = false;
   const activeDates = new Set(noteIndex.getCalendarActiveDates());
   if (state.calendarFilters.showGoogleEvents) {
-    for (const ev of getVisibleGoogleCalendarEvents()) {
+    for (const ev of getAllExternalCalendarEvents()) {
       activeDates.add(ev.date);
     }
   }
@@ -5460,6 +5747,12 @@ function renderMiniCalendarOnly(): void {
 }
 
 function getCalendarContext(): CalendarRenderContext {
+  const gcalActive = isGcalSyncActive();
+  const writableCalendars = gcalActive
+    ? getGcalCache()
+        .calendars.filter((c) => c.accessRole === 'owner' || c.accessRole === 'writer')
+        .map((c) => ({ id: c.id, summary: c.summary, primary: c.primary }))
+    : [];
   return {
     year: state.calendarYear,
     month: state.calendarMonth,
@@ -5470,9 +5763,11 @@ function getCalendarContext(): CalendarRenderContext {
     tasks: noteIndex.getAllTasks(),
     targetMarkers: noteIndex.getAllTargetMarkers(),
     timeBlocks: noteIndex.getAllTimeBlocks(),
-    googleEvents: getVisibleGoogleCalendarEvents(),
-    gcalConnected: isGcalSyncActive(),
+    googleEvents: getAllExternalCalendarEvents(),
+    gcalConnected: gcalActive,
+    hasExternalSync: gcalActive || hasEnabledIcalFeeds(),
     gcalSyncing,
+    writableCalendars,
     dailyNotesMap: noteIndex.getAllDailyNotesMap(),
   };
 }
@@ -6805,7 +7100,11 @@ function applyFilter(nextFilter: FilterSelection, ensureSelection = false): void
   if (prevKind === 'calendar' && resolvedFilter.kind !== 'calendar' && activeDailySession) {
     void flushDailyInlineSave(activeDailySession);
   }
-  if (prevKind !== 'calendar' && resolvedFilter.kind === 'calendar' && isGcalSyncActive() && getGcalSettings().autoSyncEnabled) {
+  if (
+    prevKind !== 'calendar' &&
+    resolvedFilter.kind === 'calendar' &&
+    ((isGcalSyncActive() && getGcalSettings().autoSyncEnabled) || hasEnabledIcalFeeds())
+  ) {
     void triggerGcalSync();
   }
   state.filter = resolvedFilter;
@@ -7862,8 +8161,10 @@ function wireCalendarDayScheduleSection(sectionEl: HTMLElement, dateIso: string)
       titleInput?.focus();
       return;
     }
+    const calSelect = sectionEl.querySelector<HTMLSelectElement>('#cal-day-block-calendar');
+    const chosenCalId = calSelect?.value || undefined;
     closeForm(false);
-    void addTimeBlockForDate(dateIso, startVal, endVal, titleVal);
+    void addTimeBlockForDate(dateIso, startVal, endVal, titleVal, chosenCalId);
   });
 
   for (const slotBtn of sectionEl.querySelectorAll<HTMLButtonElement>('[data-cal-slot-hour]')) {
@@ -9200,8 +9501,8 @@ async function init(): Promise<void> {
     }
   }
 
-  // Start Google Calendar two-way auto-sync if configured
-  if (isGcalSyncActive() && getGcalSettings().autoSyncEnabled) {
+  // Start Google Calendar & iCal auto-sync if configured
+  if ((isGcalSyncActive() && getGcalSettings().autoSyncEnabled) || hasEnabledIcalFeeds()) {
     startGcalAutoSyncLoop();
     void triggerGcalSync();
   }

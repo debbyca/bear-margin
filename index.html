@@ -274,6 +274,13 @@
                 </label>
                 <label class="feature-toggle-row">
                   <span class="feature-toggle-label">
+                    <span>Sync Projects &amp; Multi-Day Spans</span>
+                    <span class="feature-toggle-hint">Push <code>@start..end</code> project spans as multi-day all-day events</span>
+                  </span>
+                  <input type="checkbox" id="gcal-sync-spans" checked />
+                </label>
+                <label class="feature-toggle-row">
+                  <span class="feature-toggle-label">
                     <span>Auto-sync</span>
                     <span class="feature-toggle-hint">Sync on startup, when opening Calendar, on edits, and every 5 min</span>
                   </span>
@@ -283,14 +290,64 @@
             </section>
 
             <section class="settings-section" id="gcal-calendars-section" hidden>
-              <label class="field-label" for="gcal-target-calendar-select">Push Antler Tasks &amp; Time Blocks To</label>
-              <select id="gcal-target-calendar-select" class="select-input"></select>
+              <span class="field-label">Target Calendars (Push from Antler)</span>
+              <div class="gcal-routing-grid">
+                <label class="gcal-routing-row">
+                  <span>Time Blocks</span>
+                  <select id="gcal-timeblock-calendar-select" class="select-input"></select>
+                </label>
+                <label class="gcal-routing-row">
+                  <span>Dated Tasks</span>
+                  <select id="gcal-task-calendar-select" class="select-input"></select>
+                </label>
+                <label class="gcal-routing-row">
+                  <span>Projects / Spans</span>
+                  <select id="gcal-span-calendar-select" class="select-input"></select>
+                </label>
+              </div>
+
+              <div class="gcal-tag-rules-wrap">
+                <span class="field-label" style="margin-top: 14px;">Tag-Based Calendar Routing</span>
+                <p class="field-hint" style="margin-top: 2px; margin-bottom: 8px;">
+                  Route items with a specific <code>#tag</code> (e.g. <code>#work</code>, <code>#personal</code>) to a specific Google Calendar.
+                </p>
+                <div id="gcal-tag-rules-list" class="gcal-tag-rules-list"></div>
+                <div class="gcal-rule-add-row">
+                  <input id="gcal-rule-tag-input" type="text" placeholder="#work" autocomplete="off" />
+                  <select id="gcal-rule-cal-select" class="select-input"></select>
+                  <button type="button" id="gcal-rule-add-btn" class="btn-secondary">Add</button>
+                </div>
+              </div>
 
               <div class="field-label-row" style="margin-top: 14px;">
                 <span class="field-label" style="margin-bottom: 0;">Calendars to Display &amp; Sync</span>
                 <button type="button" id="gcal-refresh-cals-btn" class="icon-btn" style="font-size: 12px;">Refresh</button>
               </div>
               <div id="gcal-calendars-list" class="gcal-calendars-list"></div>
+            </section>
+
+            <section class="settings-section" id="ical-feeds-section">
+              <div class="field-label-row">
+                <span class="field-label" style="margin-bottom: 0;">iCal Subscriptions (One-Way Sync)</span>
+                <button type="button" id="ical-sync-btn" class="icon-btn" style="font-size: 12px;">Refresh Feeds</button>
+              </div>
+              <p class="field-hint" style="margin-top: 4px; margin-bottom: 10px;">
+                Subscribe to read-only <code>.ics</code> / <code>webcal://</code> feeds (Outlook, Office 365, Apple iCloud, etc.).
+              </p>
+
+              <div id="ical-feeds-list" class="gcal-calendars-list"></div>
+
+              <div class="ical-add-box">
+                <div class="ical-add-row-top">
+                  <input id="ical-name-input" type="text" placeholder="Feed name (e.g. Work Outlook)" autocomplete="off" />
+                  <input id="ical-color-input" type="color" value="#0078d4" title="Calendar color" aria-label="Calendar color" class="ical-color-input" />
+                </div>
+                <div class="input-row" style="margin-top: 6px;">
+                  <input id="ical-url-input" type="url" placeholder="https://outlook.office365.com/.../reachcalendar.ics" autocomplete="off" />
+                  <button type="button" id="ical-add-btn" class="btn-secondary">Add</button>
+                </div>
+                <p id="ical-settings-error" class="field-hint field-hint-error" hidden></p>
+              </div>
             </section>
           </div>
 
@@ -380,15 +437,20 @@
             <select id="gcal-ev-calendar" class="select-input"></select>
           </div>
           <div>
-            <label class="field-label" for="gcal-ev-date">Date</label>
+            <label class="field-label" for="gcal-ev-date">Start Date</label>
             <input id="gcal-ev-date" type="date" required />
           </div>
         </div>
 
         <label class="gcal-ev-allday-row">
           <input id="gcal-ev-allday" type="checkbox" />
-          <span>All-day event</span>
+          <span>All-day / Multi-day event</span>
         </label>
+
+        <div id="gcal-ev-enddate-row" style="margin-top: 8px;" hidden>
+          <label class="field-label" for="gcal-ev-end-date">End Date (inclusive, for multi-day events)</label>
+          <input id="gcal-ev-end-date" type="date" />
+        </div>
 
         <div id="gcal-ev-time-row" class="gcal-ev-row-2">
           <div>
