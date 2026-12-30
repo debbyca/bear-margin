@@ -8695,3 +8695,335 @@ body.canvas-resizing * {
 .context-menu-item-danger:focus-visible {
   background: var(--accent-soft);
 }
+
+
+/* =========================================================================
+   Google Calendar Two-Way Sync (Settings, Calendar Views & Event Dialog)
+   ========================================================================= */
+
+.gcal-status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+}
+
+.gcal-status-badge.is-connected {
+  background: color-mix(in srgb, #2e9e5b 16%, transparent);
+  color: #2e9e5b;
+}
+
+.gcal-status-badge.is-syncing {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.gcal-connection-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-secondary);
+}
+
+.gcal-connection-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+.gcal-account-email {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gcal-last-sync-text {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.gcal-connection-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.gcal-oauth-details {
+  margin-top: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 8px 12px;
+  background: var(--bg-secondary);
+}
+
+.gcal-oauth-details summary {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.gcal-oauth-fields {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.gcal-calendars-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 6px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 4px;
+  background: var(--bg-secondary);
+  max-height: 200px;
+  overflow-y: auto;
+}
+
+.gcal-calendar-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.gcal-calendar-row:hover {
+  background: var(--bg-hover);
+}
+
+.gcal-calendar-row-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.gcal-calendar-row-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+
+.gcal-cal-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+  margin-left: 4px;
+}
+
+.gcal-cal-role {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+/* Shared Google Calendar dot */
+.cal-gcal-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: #4285f4;
+}
+
+/* Calendar Header Sync Spinner */
+.cal-filters-btn.is-syncing .cal-gcal-sync-icon {
+  animation: gcal-spin 0.9s linear infinite;
+}
+
+@keyframes gcal-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+/* Month Cell Google Calendar Events */
+.cal-cell-gcal-event {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  padding: 2px 5px;
+  border: none;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--gcal-color, #4285f4) 14%, transparent);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  line-height: 1.3;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  transition: background 0.12s ease;
+}
+
+.cal-cell-gcal-event:hover {
+  background: color-mix(in srgb, var(--gcal-color, #4285f4) 24%, transparent);
+}
+
+.cal-cell-gcal-event.is-allday {
+  border-left: 2.5px solid var(--gcal-color, #4285f4);
+}
+
+.cal-cell-gcal-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+
+.cal-cell-gcal-time {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.78;
+}
+
+/* Day View All-Day Google Calendar Pill */
+.cal-day-gcal-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid color-mix(in srgb, var(--gcal-color, #4285f4) 38%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--gcal-color, #4285f4) 12%, transparent);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.cal-day-gcal-pill:hover {
+  background: color-mix(in srgb, var(--gcal-color, #4285f4) 22%, transparent);
+}
+
+/* Day Timeline Google Calendar Event Card */
+.cal-time-block.is-gcal {
+  background: color-mix(in srgb, var(--gcal-color, #4285f4) 15%, var(--bg-primary));
+  border-left: 3px solid var(--gcal-color, #4285f4);
+  border-color: color-mix(in srgb, var(--gcal-color, #4285f4) 35%, transparent);
+  border-left-color: var(--gcal-color, #4285f4);
+}
+
+.cal-time-block.is-gcal:hover {
+  background: color-mix(in srgb, var(--gcal-color, #4285f4) 24%, var(--bg-primary));
+}
+
+.cal-schedule-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Upcoming Sidebar Google Calendar Event */
+.cal-upcoming-gcal {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.cal-upcoming-gcal:hover {
+  background: var(--bg-hover);
+}
+
+.cal-upcoming-gcal-time {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.cal-upcoming-gcal-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+
+/* Google Calendar Event Create / Edit Dialog */
+#gcal-event-dialog {
+  width: min(460px, calc(100vw - 32px));
+}
+
+.gcal-ev-row-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.gcal-ev-allday-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 13px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.gcal-ev-textarea {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 13px;
+  resize: vertical;
+}
+
+.gcal-ev-textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.gcal-ev-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.gcal-ev-footer-left,
+.gcal-ev-footer-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}

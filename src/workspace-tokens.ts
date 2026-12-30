@@ -871,3 +871,117 @@ export function updateTaskStatusInContent(
   lines[idx] = `${prefix}${bracketFromStatus(nextStatus)}${rest}`;
   return lines.join(eol);
 }
+
+/**
+ * Update a dated task line's title, due date (@YYYY-MM-DD), and optional status
+ * in place while preserving indentation, list marker, and inline #tags.
+ */
+export function updateTaskLineInContent(
+  content: string,
+  lineNumber: number,
+  patch: { title?: string; dueDate?: string; status?: TaskStatus },
+): string | null {
+  const eol = content.includes('\r\n') ? '\r\n' : '\n';
+  const lines = content.split(/\r?\n/);
+  const idx = lineNumber - 1;
+  if (idx < 0 || idx >= lines.length) return null;
+
+  const line = lines[idx];
+  const m = TASK_LINE_RE.exec(line);
+  if (!m) return null;
+
+  const prefix = m[1];
+  const currentStatus = statusFromBracket(m[2]);
+  const nextStatus = patch.status ?? currentStatus;
+  const rawBody = (m[3] ?? '').trim();
+
+  const existingTags = extractInlineTags(stripInlineCode(rawBody));
+  const tagSuffix = existingTags.length > 0 ? ` ${existingTags.map((t) => `#${t}`).join(' ')}` : '';
+
+  let nextDueDate = patch.dueDate;
+  if (!nextDueDate) {
+    TASK_DATE_RE.lastIndex = 0;
+    const dm = TASK_DATE_RE.exec(stripInlineCode(rawBody));
+    if (dm && isValidPlainDate(dm[1])) {
+      nextDueDate = dm[1];
+    }
+  }
+
+  let nextTitle = patch.title?.trim();
+  if (!nextTitle) {
+    nextTitle = rawBody
+      .replace(/(?:^|[\s([{"'])@\d{4}-\d{2}-\d{2}(?!\.\.)(?=$|[\s.,;:!?)\]}"'])/g, ' ')
+      .replace(/(?:^|[\s([{"'])#[\p{L}\p{N}_][\p{L}\p{N}_\-/]*/gu, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  const datePart = nextDueDate ? ` @${nextDueDate}` : '';
+  const updatedLine = `${prefix}${bracketFromStatus(nextStatus)} ${nextTitle}${datePart}${tagSuffix}`.replace(/\s+$/, '');
+  if (updatedLine === line) return null;
+
+  lines[idx] = updatedLine;
+  return lines.join(eol);
+}
+
+/**
+ * Update a time block line's start/end time, title, and optional explicit @YYYY-MM-DD date
+ * in place while preserving leading list markers, task checkbox, and inline #tags.
+ */
+export function updateTimeBlockLineInContent(
+  content: string,
+  lineNumber: number,
+  patch: {
+    startLabel: string;
+    endLabel: string;
+    title: string;
+    date?: string;
+    noteDailyDate?: string | null;
+  },
+): string | null {
+  const eol = content.includes('\r\n') ? '\r\n' : '\n';
+  const lines = content.split(/\r?\n/);
+  const idx = lineNumber - 1;
+  if (idx < 0 || idx >= lines.length) return null;
+
+  const line = lines[idx];
+  let leading = '';
+  let body = line;
+
+  const taskMatch = TASK_LINE_RE.exec(line);
+  if (taskMatch) {
+    leading = `${taskMatch[1]}[${taskMatch[2]}] `;
+    body = (taskMatch[3] ?? '').trim();
+  } else {
+    const listMatch = /^([ \t]*(?:[-*+]|\d+\.)[ \t]+)(.*)$/.exec(line);
+    if (listMatch) {
+      leading = listMatch[1];
+      body = listMatch[2].trim();
+    } else {
+      const indentMatch = /^([ \t]*)(.*)$/.exec(line);
+      leading = indentMatch ? indentMatch[1] : '';
+      body = indentMatch ? indentMatch[2].trim() : line.trim();
+    }
+  }
+
+  const parsed = parseTimeBlockCandidate(body);
+  if (!parsed) return null;
+
+  const tagSuffix = parsed.tags.length > 0 ? ` ${parsed.tags.map((t) => `#${t}`).join(' ')}` : '';
+  const cleanTitle = patch.title.trim() || parsed.title;
+
+  let datePart = '';
+  if (patch.date) {
+    if (!patch.noteDailyDate || patch.date !== patch.noteDailyDate) {
+      datePart = ` @${patch.date}`;
+    }
+  } else if (parsed.explicitDate) {
+    datePart = ` @${parsed.explicitDate}`;
+  }
+
+  const updatedLine = `${leading}${patch.startLabel}-${patch.endLabel}: ${cleanTitle}${datePart}${tagSuffix}`.replace(/\s+$/, '');
+  if (updatedLine === line) return null;
+
+  lines[idx] = updatedLine;
+  return lines.join(eol);
+}

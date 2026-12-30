@@ -65,6 +65,10 @@
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 7 4 4 20 4 20 7"/><line x1="9" y1="20" x2="15" y2="20"/><line x1="12" y1="4" x2="12" y2="20"/></svg>
             <span>Editor</span>
           </button>
+          <button type="button" class="settings-tab" role="tab" aria-selected="false" data-settings-tab="calendar" id="settings-calendar-tab">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+            <span>Calendar</span>
+          </button>
           <button type="button" class="settings-tab" role="tab" aria-selected="false" data-settings-tab="ai" id="settings-ai-tab">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/></svg>
             <span>Local AI</span>
@@ -203,6 +207,93 @@
             </section>
           </div>
 
+          <!-- Calendar Sync Tab -->
+          <div class="settings-panel" role="tabpanel" data-settings-panel="calendar" hidden>
+            <section class="settings-section">
+              <div class="field-label-row">
+                <span class="field-label" style="margin-bottom: 0;">Google Calendar</span>
+                <span id="gcal-status-badge" class="gcal-status-badge">Not connected</span>
+              </div>
+              <p class="field-hint" style="margin-top: 4px; margin-bottom: 10px;">
+                Two-way sync between Antler time blocks, dated tasks, and your Google Calendars.
+              </p>
+
+              <div class="gcal-connection-box">
+                <div class="gcal-connection-meta">
+                  <div id="gcal-account-email" class="gcal-account-email">Connect your Google account to sync events</div>
+                  <div id="gcal-last-sync-text" class="gcal-last-sync-text"></div>
+                </div>
+                <div class="gcal-connection-actions">
+                  <button type="button" id="gcal-sync-now-btn" class="btn-secondary" hidden>Sync Now</button>
+                  <button type="button" id="gcal-connect-btn" class="btn-primary">Connect</button>
+                  <button type="button" id="gcal-disconnect-btn" class="btn-danger-ghost" hidden>Disconnect</button>
+                </div>
+              </div>
+
+              <p id="gcal-settings-error" class="field-hint field-hint-error" hidden></p>
+
+              <details id="gcal-oauth-details" class="gcal-oauth-details">
+                <summary>Google OAuth Credentials</summary>
+                <div class="gcal-oauth-fields">
+                  <label class="field-label" for="gcal-client-id-input">Google OAuth Client ID</label>
+                  <input id="gcal-client-id-input" type="text" placeholder="1234567890-abc.apps.googleusercontent.com" autocomplete="off" />
+
+                  <label class="field-label" for="gcal-client-secret-input" style="margin-top: 10px;">Client Secret <span style="font-weight: 400; opacity: 0.7;">(optional, for Desktop background refresh)</span></label>
+                  <input id="gcal-client-secret-input" type="password" placeholder="GOCSPX-..." autocomplete="off" />
+
+                  <p id="gcal-redirect-hint" class="field-hint" style="margin-top: 8px;">
+                    Enable the <strong>Google Calendar API</strong> in Google Cloud Console. Shared with your Google Drive OAuth Client ID if already configured.
+                  </p>
+                </div>
+              </details>
+            </section>
+
+            <section class="settings-section" id="gcal-sync-options-section" hidden>
+              <span class="field-label">Two-Way Sync Options</span>
+              <div class="feature-toggles-list" role="group" aria-label="Google Calendar sync options">
+                <label class="feature-toggle-row">
+                  <span class="feature-toggle-label">
+                    <span>Enable two-way sync</span>
+                    <span class="feature-toggle-hint">Show Google events in Calendar and sync edits both ways</span>
+                  </span>
+                  <input type="checkbox" id="gcal-sync-enabled" checked />
+                </label>
+                <label class="feature-toggle-row">
+                  <span class="feature-toggle-label">
+                    <span>Sync Time Blocks</span>
+                    <span class="feature-toggle-hint">Push <code>HH:MM-HH:MM</code> blocks as timed events and pull edits back</span>
+                  </span>
+                  <input type="checkbox" id="gcal-sync-timeblocks" checked />
+                </label>
+                <label class="feature-toggle-row">
+                  <span class="feature-toggle-label">
+                    <span>Sync Dated Tasks</span>
+                    <span class="feature-toggle-hint">Push <code>@YYYY-MM-DD</code> tasks as all-day events and pull edits back</span>
+                  </span>
+                  <input type="checkbox" id="gcal-sync-tasks" checked />
+                </label>
+                <label class="feature-toggle-row">
+                  <span class="feature-toggle-label">
+                    <span>Auto-sync</span>
+                    <span class="feature-toggle-hint">Sync on startup, when opening Calendar, on edits, and every 5 min</span>
+                  </span>
+                  <input type="checkbox" id="gcal-sync-auto" checked />
+                </label>
+              </div>
+            </section>
+
+            <section class="settings-section" id="gcal-calendars-section" hidden>
+              <label class="field-label" for="gcal-target-calendar-select">Push Antler Tasks &amp; Time Blocks To</label>
+              <select id="gcal-target-calendar-select" class="select-input"></select>
+
+              <div class="field-label-row" style="margin-top: 14px;">
+                <span class="field-label" style="margin-bottom: 0;">Calendars to Display &amp; Sync</span>
+                <button type="button" id="gcal-refresh-cals-btn" class="icon-btn" style="font-size: 12px;">Refresh</button>
+              </div>
+              <div id="gcal-calendars-list" class="gcal-calendars-list"></div>
+            </section>
+          </div>
+
           <!-- Local AI Tab (Desktop) -->
           <div class="settings-panel" role="tabpanel" data-settings-panel="ai" hidden>
             <section class="settings-section" id="settings-local-ai-section" hidden>
@@ -269,6 +360,68 @@
           <button type="button" id="delete-confirm-btn" class="btn-danger">Delete</button>
         </div>
       </div>
+    </dialog>
+
+    <!-- Google Calendar Event Create / Edit Dialog -->
+    <dialog id="gcal-event-dialog" closedby="any" aria-labelledby="gcal-event-dialog-title">
+      <div class="dialog-header">
+        <h1 id="gcal-event-dialog-title">New Calendar Event</h1>
+        <form method="dialog">
+          <button type="submit" class="icon-btn" value="close" aria-label="Close">&times;</button>
+        </form>
+      </div>
+      <form id="gcal-event-form" class="dialog-body">
+        <label class="field-label" for="gcal-ev-title">Title</label>
+        <input id="gcal-ev-title" type="text" placeholder="Team sync, Dentist, Focus block..." required autocomplete="off" />
+
+        <div class="gcal-ev-row-2">
+          <div>
+            <label class="field-label" for="gcal-ev-calendar">Calendar</label>
+            <select id="gcal-ev-calendar" class="select-input"></select>
+          </div>
+          <div>
+            <label class="field-label" for="gcal-ev-date">Date</label>
+            <input id="gcal-ev-date" type="date" required />
+          </div>
+        </div>
+
+        <label class="gcal-ev-allday-row">
+          <input id="gcal-ev-allday" type="checkbox" />
+          <span>All-day event</span>
+        </label>
+
+        <div id="gcal-ev-time-row" class="gcal-ev-row-2">
+          <div>
+            <label class="field-label" for="gcal-ev-start">Start Time</label>
+            <input id="gcal-ev-start" type="time" value="09:00" />
+          </div>
+          <div>
+            <label class="field-label" for="gcal-ev-end">End Time</label>
+            <input id="gcal-ev-end" type="time" value="10:00" />
+          </div>
+        </div>
+
+        <label class="field-label" for="gcal-ev-location">Location (optional)</label>
+        <input id="gcal-ev-location" type="text" placeholder="Zoom, Office, Conference Room..." autocomplete="off" />
+
+        <label class="field-label" for="gcal-ev-description">Notes (optional)</label>
+        <textarea id="gcal-ev-description" class="gcal-ev-textarea" rows="3" placeholder="Agenda or details..."></textarea>
+
+        <p id="gcal-ev-readonly-hint" class="field-hint" hidden>This event is on a read-only calendar and cannot be edited.</p>
+        <p id="gcal-ev-error" class="field-hint field-hint-error" hidden></p>
+
+        <div class="gcal-ev-footer">
+          <div class="gcal-ev-footer-left">
+            <button type="button" id="gcal-ev-delete-btn" class="btn-danger-ghost" hidden>Delete</button>
+            <button type="button" id="gcal-ev-copy-note-btn" class="btn-secondary" hidden title="Add a time block for this event to the daily note">Add to Note</button>
+            <button type="button" id="gcal-ev-open-link" class="btn-secondary" hidden>Open in Google</button>
+          </div>
+          <div class="gcal-ev-footer-right">
+            <button type="button" id="gcal-ev-cancel-btn" class="btn-secondary">Cancel</button>
+            <button type="submit" id="gcal-ev-save-btn" class="btn-primary">Save</button>
+          </div>
+        </div>
+      </form>
     </dialog>
 
     <!-- Conflict Resolution Dialog -->

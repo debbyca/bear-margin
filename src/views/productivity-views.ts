@@ -22,6 +22,7 @@ import {
   tagMatchesExclude,
   tagMatchesInclude,
 } from '../search';
+import type { GcalEvent } from '../gcal-api';
 import type { Note, SortOrder } from '../types';
 import {
   formatDurationLabel,
@@ -657,6 +658,7 @@ export interface CalendarFilters {
   showTasks: boolean;
   showTargetDates: boolean;
   showCompleted: boolean;
+  showGoogleEvents: boolean;
 }
 
 export interface CalendarRenderContext {
@@ -669,6 +671,9 @@ export interface CalendarRenderContext {
   tasks: IndexedTask[];
   targetMarkers: TargetDateMarker[];
   timeBlocks: TimeBlock[];
+  googleEvents: GcalEvent[];
+  gcalConnected: boolean;
+  gcalSyncing: boolean;
   dailyNotesMap: Map<string, Note[]>;
 }
 
@@ -712,12 +717,12 @@ export function buildCalendarSidebarHtml(ctx: CalendarRenderContext): string {
   // Upcoming agenda items (from today or start of viewed month, whichever is more relevant)
   const upcomingDatesMap = new Map<
     string,
-    { tasks: IndexedTask[]; targets: TargetDateMarker[] }
+    { tasks: IndexedTask[]; targets: TargetDateMarker[]; gcalEvents: GcalEvent[] }
   >();
   const ensureDateBucket = (dateIso: string) => {
     let b = upcomingDatesMap.get(dateIso);
     if (!b) {
-      b = { tasks: [], targets: [] };
+      b = { tasks: [], targets: [], gcalEvents: [] };
       upcomingDatesMap.set(dateIso, b);
     }
     return b;
@@ -725,13 +730,14 @@ export function buildCalendarSidebarHtml(ctx: CalendarRenderContext): string {
 
   const monthPrefix = `${String(ctx.year).padStart(4, '0')}-${String(ctx.month).padStart(2, '0')}-`;
   const agendaFloor = todayIso.startsWith(monthPrefix) ? todayIso : `${monthPrefix}01`;
+  const agendaCeiling = addDays(gridEnd, 7);
 
   for (const t of ctx.tasks) {
     if (!t.dueDate) continue;
     if (!ctx.filters.showCompleted && t.status === 'done') continue;
     if (
       comparePlainDates(t.dueDate, agendaFloor) >= 0 &&
-      comparePlainDates(t.dueDate, addDays(gridEnd, 7)) <= 0
+      comparePlainDates(t.dueDate, agendaCeiling) <= 0
     ) {
       ensureDateBucket(t.dueDate).tasks.push(t);
     }
@@ -739,9 +745,19 @@ export function buildCalendarSidebarHtml(ctx: CalendarRenderContext): string {
   for (const m of ctx.targetMarkers) {
     if (
       comparePlainDates(m.date, agendaFloor) >= 0 &&
-      comparePlainDates(m.date, addDays(gridEnd, 7)) <= 0
+      comparePlainDates(m.date, agendaCeiling) <= 0
     ) {
       ensureDateBucket(m.date).targets.push(m);
+    }
+  }
+  if (ctx.filters.showGoogleEvents) {
+    for (const ev of ctx.googleEvents) {
+      if (
+        comparePlainDates(ev.date, agendaFloor) >= 0 &&
+        comparePlainDates(ev.date, agendaCeiling) <= 0
+      ) {
+        ensureDateBucket(ev.date).gcalEvents.push(ev);
+      }
     }
   }
 
@@ -753,6 +769,27 @@ export function buildCalendarSidebarHtml(ctx: CalendarRenderContext): string {
           .slice(0, 14)
           .map((dateIso) => {
             const bucket = upcomingDatesMap.get(dateIso)!;
+            const gcalHtml = bucket.gcalEvents
+              .map((ev) => {
+                const timePrefix =
+                  !ev.isAllDay && ev.startMinutes !== undefined
+                    ? `<span class="cal-upcoming-gcal-time">${escapeHtml(formatMinutesHHMM(ev.startMinutes))}</span>`
+                    : '';
+                return `
+                  <button
+                    type="button"
+                    class="cal-upcoming-gcal"
+                    data-gcal-event-id="${escapeHtml(ev.id)}"
+                    data-gcal-cal-id="${escapeHtml(ev.calendarId)}"
+                    title="${escapeHtml(`${ev.summary} (${ev.calendarSummary})`)}"
+                  >
+                    <span class="cal-gcal-dot" style="background: ${escapeHtml(ev.calendarColor)};" aria-hidden="true"></span>
+                    ${timePrefix}
+                    <span class="cal-upcoming-gcal-title">${escapeHtml(ev.summary)}</span>
+                  </button>
+                `;
+              })
+              .join('');
             const tasksHtml = bucket.tasks
               .map(
                 (t) => `
@@ -789,6 +826,7 @@ export function buildCalendarSidebarHtml(ctx: CalendarRenderContext): string {
                 <button type="button" class="cal-upcoming-date-heading" data-cal-select-day="${dateIso}">
                   ${escapeHtml(formatWeekdayShortDate(dateIso, todayIso))}
                 </button>
+                ${gcalHtml}
                 ${tasksHtml}
                 ${targetsHtml}
               </div>
@@ -904,6 +942,20 @@ export function buildCalendarMainHtml(ctx: CalendarRenderContext): string {
         <span class="cal-breadcrumb-current">${escapeHtml(breadcrumbTitle)}</span>
       </div>
       <div class="cal-main-actions">
+        ${
+          ctx.gcalConnected
+            ? `
+              <button type="button" id="cal-new-gcal-event-btn" class="cal-filters-btn" title="Create Google Calendar event">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                <span>Event</span>
+              </button>
+              <button type="button" id="cal-gcal-sync-btn" class="cal-filters-btn ${ctx.gcalSyncing ? 'is-syncing' : ''}" title="Sync Google Calendar now" ${ctx.gcalSyncing ? 'disabled' : ''}>
+                <svg class="cal-gcal-sync-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+                <span>${ctx.gcalSyncing ? 'Syncing…' : 'Sync'}</span>
+              </button>
+            `
+            : ''
+        }
         <div class="segmented" role="group" aria-label="Calendar view mode">
           <button type="button" data-cal-view="month" class="${ctx.viewMode === 'month' ? 'active' : ''}">Month</button>
           <button type="button" data-cal-view="day" class="${ctx.viewMode === 'day' ? 'active' : ''}">Day</button>
@@ -919,6 +971,10 @@ export function buildCalendarMainHtml(ctx: CalendarRenderContext): string {
         </button>
         <div id="cal-filters-popover" popover="auto" class="cal-filters-popover">
           <div class="cal-filters-title">Show on Calendar</div>
+          <label class="cal-filter-option">
+            <input type="checkbox" data-cal-filter="showGoogleEvents" ${ctx.filters.showGoogleEvents ? 'checked' : ''} />
+            <span>Google Calendar</span>
+          </label>
           <label class="cal-filter-option">
             <input type="checkbox" data-cal-filter="showSpans" ${ctx.filters.showSpans ? 'checked' : ''} />
             <span>Calendar Spans</span>
@@ -975,6 +1031,32 @@ function buildCalendarMonthGridHtml(ctx: CalendarRenderContext, todayIso: string
         targetsByDate.set(m.date, arr);
       }
       arr.push(m);
+    }
+  }
+
+  const gcalByDate = new Map<string, GcalEvent[]>();
+  if (ctx.filters.showGoogleEvents && ctx.googleEvents.length > 0) {
+    const gridStart = weeks[0][0];
+    const gridEnd = weeks[weeks.length - 1][6];
+    for (const ev of ctx.googleEvents) {
+      if (comparePlainDates(ev.endDate, gridStart) < 0 || comparePlainDates(ev.date, gridEnd) > 0) {
+        continue;
+      }
+      const startIso = comparePlainDates(ev.date, gridStart) < 0 ? gridStart : ev.date;
+      const endIso = comparePlainDates(ev.endDate, gridEnd) > 0 ? gridEnd : ev.endDate;
+      let cursor = startIso;
+      let guard = 0;
+      while (comparePlainDates(cursor, endIso) <= 0 && guard < 42) {
+        let arr = gcalByDate.get(cursor);
+        if (!arr) {
+          arr = [];
+          gcalByDate.set(cursor, arr);
+        }
+        arr.push(ev);
+        if (!ev.isAllDay) break;
+        cursor = addDays(cursor, 1);
+        guard++;
+      }
     }
   }
 
@@ -1035,9 +1117,34 @@ function buildCalendarMonthGridHtml(ctx: CalendarRenderContext, todayIso: string
           const inMonth = iso.startsWith(monthPrefix);
           const dayTasks = tasksByDate.get(iso) ?? [];
           const dayTargets = targetsByDate.get(iso) ?? [];
+          const dayGcal = gcalByDate.get(iso) ?? [];
 
+          const gcalItemsHtml = dayGcal
+            .slice(0, 2)
+            .map((ev) => {
+              const timeStr =
+                !ev.isAllDay && ev.startMinutes !== undefined
+                  ? `${formatMinutesHHMM(ev.startMinutes)} `
+                  : '';
+              return `
+                <button
+                  type="button"
+                  class="cal-cell-gcal-event ${ev.isAllDay ? 'is-allday' : ''}"
+                  style="--gcal-color: ${escapeHtml(ev.calendarColor)};"
+                  data-gcal-event-id="${escapeHtml(ev.id)}"
+                  data-gcal-cal-id="${escapeHtml(ev.calendarId)}"
+                  title="${escapeHtml(`${timeStr}${ev.summary} · ${ev.calendarSummary}`)}"
+                >
+                  <span class="cal-gcal-dot" style="background: ${escapeHtml(ev.calendarColor)};" aria-hidden="true"></span>
+                  <span class="cal-cell-gcal-text">${timeStr ? `<span class="cal-cell-gcal-time">${escapeHtml(timeStr)}</span>` : ''}${escapeHtml(ev.summary)}</span>
+                </button>
+              `;
+            })
+            .join('');
+
+          const maxTasks = dayGcal.length > 0 ? 2 : 3;
           const taskItemsHtml = dayTasks
-            .slice(0, 3)
+            .slice(0, maxTasks)
             .map(
               (t) => `
                 <div class="cal-cell-task ${t.status === 'done' ? 'is-done' : ''}">
@@ -1069,7 +1176,10 @@ function buildCalendarMonthGridHtml(ctx: CalendarRenderContext, todayIso: string
             )
             .join('');
 
-          const overflowCount = Math.max(0, dayTasks.length - 3) + Math.max(0, dayTargets.length - 2);
+          const overflowCount =
+            Math.max(0, dayGcal.length - 2) +
+            Math.max(0, dayTasks.length - maxTasks) +
+            Math.max(0, dayTargets.length - 2);
           const overflowHtml =
             overflowCount > 0
               ? `<button type="button" class="cal-cell-more" data-cal-open-day="${iso}">+${overflowCount} more</button>`
@@ -1077,6 +1187,7 @@ function buildCalendarMonthGridHtml(ctx: CalendarRenderContext, todayIso: string
 
           return `
             <div class="cal-day-body ${inMonth ? '' : 'is-outside'}" data-cal-cell-date="${iso}">
+              ${gcalItemsHtml}
               ${taskItemsHtml}
               ${targetItemsHtml}
               ${overflowHtml}
@@ -1120,8 +1231,34 @@ export function buildCalendarDayPillsHtml(ctx: CalendarRenderContext, dateIso: s
   const dayTargets = ctx.filters.showTargetDates
     ? ctx.targetMarkers.filter((m) => m.date === dateIso)
     : [];
+  const dayAllDayGcal = ctx.filters.showGoogleEvents
+    ? ctx.googleEvents.filter(
+        (ev) =>
+          ev.isAllDay &&
+          comparePlainDates(ev.date, dateIso) <= 0 &&
+          comparePlainDates(ev.endDate, dateIso) >= 0,
+      )
+    : [];
 
-  if (daySpans.length === 0 && dayTargets.length === 0) return '';
+  if (daySpans.length === 0 && dayTargets.length === 0 && dayAllDayGcal.length === 0) return '';
+
+  const gcalPills = dayAllDayGcal
+    .map(
+      (ev) => `
+        <button
+          type="button"
+          class="cal-day-gcal-pill"
+          style="--gcal-color: ${escapeHtml(ev.calendarColor)};"
+          data-gcal-event-id="${escapeHtml(ev.id)}"
+          data-gcal-cal-id="${escapeHtml(ev.calendarId)}"
+          title="${escapeHtml(`${ev.summary} · ${ev.calendarSummary} (All day)`)}"
+        >
+          <span class="cal-gcal-dot" style="background: ${escapeHtml(ev.calendarColor)};" aria-hidden="true"></span>
+          <span class="cal-day-gcal-name">${escapeHtml(ev.summary)}</span>
+        </button>
+      `,
+    )
+    .join('');
 
   const spanPills = daySpans
     .map((s) => {
@@ -1160,7 +1297,7 @@ export function buildCalendarDayPillsHtml(ctx: CalendarRenderContext, dateIso: s
     )
     .join('');
 
-  return `<div class="cal-day-pills">${spanPills}${targetPills}</div>`;
+  return `<div class="cal-day-pills">${gcalPills}${spanPills}${targetPills}</div>`;
 }
 
 export function buildCalendarDayTasksHtml(ctx: CalendarRenderContext, dateIso: string): string {
@@ -1255,8 +1392,24 @@ export function buildCalendarDayNoteFooterHtml(dailyNotes: Note[], saveStateText
   `;
 }
 
-interface PlacedTimeBlock {
-  block: TimeBlock;
+type TimelineEntry =
+  | {
+      kind: 'block';
+      startMinutes: number;
+      endMinutes: number;
+      sortOrder: number;
+      block: TimeBlock;
+    }
+  | {
+      kind: 'gcal';
+      startMinutes: number;
+      endMinutes: number;
+      sortOrder: number;
+      event: GcalEvent;
+    };
+
+interface PlacedTimelineEntry {
+  entry: TimelineEntry;
   col: number;
   colCount: number;
   toneIdx: number;
@@ -1264,48 +1417,48 @@ interface PlacedTimeBlock {
 
 const TIMELINE_HOUR_HEIGHT = 52;
 
-function assignTimeBlockLayout(blocks: TimeBlock[]): PlacedTimeBlock[] {
-  if (blocks.length === 0) return [];
-  const sorted = [...blocks].sort(
+function assignTimelineLayout(entries: TimelineEntry[]): PlacedTimelineEntry[] {
+  if (entries.length === 0) return [];
+  const sorted = [...entries].sort(
     (a, b) =>
       a.startMinutes - b.startMinutes ||
       b.endMinutes - a.endMinutes ||
-      a.lineNumber - b.lineNumber,
+      a.sortOrder - b.sortOrder,
   );
 
   // Partition into overlap clusters so each cluster computes its own column count
-  const clusters: TimeBlock[][] = [];
-  let currentCluster: TimeBlock[] = [];
+  const clusters: TimelineEntry[][] = [];
+  let currentCluster: TimelineEntry[] = [];
   let clusterEnd = -1;
 
-  for (const b of sorted) {
-    if (currentCluster.length === 0 || b.startMinutes < clusterEnd) {
-      currentCluster.push(b);
-      clusterEnd = Math.max(clusterEnd, b.endMinutes);
+  for (const item of sorted) {
+    if (currentCluster.length === 0 || item.startMinutes < clusterEnd) {
+      currentCluster.push(item);
+      clusterEnd = Math.max(clusterEnd, item.endMinutes);
     } else {
       clusters.push(currentCluster);
-      currentCluster = [b];
-      clusterEnd = b.endMinutes;
+      currentCluster = [item];
+      clusterEnd = item.endMinutes;
     }
   }
   if (currentCluster.length > 0) clusters.push(currentCluster);
 
-  const placed: PlacedTimeBlock[] = [];
+  const placed: PlacedTimelineEntry[] = [];
   let toneCounter = 0;
 
   for (const cluster of clusters) {
     const colEnds: number[] = [];
-    const clusterPlaced: { block: TimeBlock; col: number; toneIdx: number }[] = [];
+    const clusterPlaced: { entry: TimelineEntry; col: number; toneIdx: number }[] = [];
 
-    for (const block of cluster) {
-      let col = colEnds.findIndex((end) => end <= block.startMinutes);
+    for (const entry of cluster) {
+      let col = colEnds.findIndex((end) => end <= entry.startMinutes);
       if (col === -1) {
         col = colEnds.length;
-        colEnds.push(block.endMinutes);
+        colEnds.push(entry.endMinutes);
       } else {
-        colEnds[col] = block.endMinutes;
+        colEnds[col] = entry.endMinutes;
       }
-      clusterPlaced.push({ block, col, toneIdx: toneCounter++ % 4 });
+      clusterPlaced.push({ entry, col, toneIdx: toneCounter++ % 4 });
     }
 
     const colCount = Math.max(1, colEnds.length);
@@ -1365,23 +1518,56 @@ export function buildCalendarDayScheduleHtml(
   const dayBlocks = ctx.timeBlocks.filter(
     (b) => b.date === dateIso && (ctx.filters.showCompleted || b.status !== 'done'),
   );
+  const dayGcalTimed = ctx.filters.showGoogleEvents
+    ? ctx.googleEvents.filter(
+        (ev) =>
+          !ev.isAllDay &&
+          ev.date === dateIso &&
+          ev.startMinutes !== undefined &&
+          ev.endMinutes !== undefined,
+      )
+    : [];
 
-  // Compute total scheduled minutes (simple sum of block durations)
-  const totalMinutes = dayBlocks.reduce((sum, b) => sum + (b.endMinutes - b.startMinutes), 0);
+  const timelineEntries: TimelineEntry[] = [
+    ...dayBlocks.map(
+      (block): TimelineEntry => ({
+        kind: 'block',
+        startMinutes: block.startMinutes,
+        endMinutes: block.endMinutes,
+        sortOrder: block.lineNumber,
+        block,
+      }),
+    ),
+    ...dayGcalTimed.map(
+      (event, idx): TimelineEntry => ({
+        kind: 'gcal',
+        startMinutes: event.startMinutes!,
+        endMinutes: event.endMinutes!,
+        sortOrder: 100000 + idx,
+        event,
+      }),
+    ),
+  ];
+
+  // Compute total scheduled minutes (simple sum of block + meeting durations)
+  const totalMinutes = timelineEntries.reduce(
+    (sum, item) => sum + (item.endMinutes - item.startMinutes),
+    0,
+  );
 
   // Visible hour window: default 06:00–22:00, auto-expanding if blocks fall outside
   let startHour = 6;
   let endHour = 22;
-  for (const b of dayBlocks) {
-    startHour = Math.min(startHour, Math.floor(b.startMinutes / 60));
-    endHour = Math.max(endHour, Math.ceil(b.endMinutes / 60));
+  for (const item of timelineEntries) {
+    startHour = Math.min(startHour, Math.floor(item.startMinutes / 60));
+    endHour = Math.max(endHour, Math.ceil(item.endMinutes / 60));
   }
   startHour = Math.max(0, startHour);
   endHour = Math.min(24, Math.max(startHour + 1, endHour));
 
   const totalHours = endHour - startHour;
   const gridHeightPx = totalHours * TIMELINE_HOUR_HEIGHT;
-  const placed = assignTimeBlockLayout(dayBlocks);
+  const placed = assignTimelineLayout(timelineEntries);
 
   // Hour slot rows
   const slotsHtml: string[] = [];
@@ -1418,21 +1604,50 @@ export function buildCalendarDayScheduleHtml(
     }
   }
 
-  // Positioned time block cards
+  // Positioned time block & Google Calendar event cards
   const blocksHtml = placed
-    .map(({ block, col, colCount, toneIdx }) => {
-      const duration = block.endMinutes - block.startMinutes;
-      const topPx = ((block.startMinutes - startHour * 60) / 60) * TIMELINE_HOUR_HEIGHT;
+    .map(({ entry, col, colCount, toneIdx }) => {
+      const duration = entry.endMinutes - entry.startMinutes;
+      const topPx = ((entry.startMinutes - startHour * 60) / 60) * TIMELINE_HOUR_HEIGHT;
       const rawHeightPx = (duration / 60) * TIMELINE_HOUR_HEIGHT - 2;
       const heightPx = Math.max(22, rawHeightPx);
       const isCompact = heightPx < 38;
       const widthPct = 100 / colCount;
       const leftPct = col * widthPct;
-      const doneClass = block.status === 'done' ? ' is-done' : '';
       const compactClass = isCompact ? ' is-compact' : '';
+      const durationText = formatDurationLabel(duration);
+
+      if (entry.kind === 'gcal') {
+        const ev = entry.event;
+        const timeRange = `${formatMinutesHHMM(entry.startMinutes)}–${formatMinutesHHMM(entry.endMinutes)}`;
+        return `
+          <div
+            class="cal-time-block is-gcal${compactClass}"
+            style="--gcal-color: ${escapeHtml(ev.calendarColor)}; top: ${topPx.toFixed(1)}px; height: ${heightPx.toFixed(1)}px; left: calc(${leftPct.toFixed(2)}% + 2px); width: calc(${widthPct.toFixed(2)}% - 4px);"
+            title="${escapeHtml(`${timeRange} (${durationText}) · ${ev.summary} (${ev.calendarSummary})`)}"
+          >
+            <button
+              type="button"
+              class="cal-time-block-btn"
+              data-gcal-event-id="${escapeHtml(ev.id)}"
+              data-gcal-cal-id="${escapeHtml(ev.calendarId)}"
+            >
+              <span class="cal-time-block-time">${escapeHtml(timeRange)}</span>
+              <span class="cal-time-block-title">${escapeHtml(ev.summary)}</span>
+              ${
+                !isCompact && ev.location
+                  ? `<span class="cal-time-block-tags"><span class="cal-time-block-tag">${escapeHtml(ev.location)}</span></span>`
+                  : ''
+              }
+            </button>
+          </div>
+        `;
+      }
+
+      const block = entry.block;
+      const doneClass = block.status === 'done' ? ' is-done' : '';
       const checkHtml = renderTimeBlockTaskCheckbox(block);
       const timeRange = `${block.startLabel}–${block.endLabel}`;
-      const durationText = formatDurationLabel(duration);
 
       return `
         <div
@@ -1470,14 +1685,21 @@ export function buildCalendarDayScheduleHtml(
   return `
     <div class="cal-schedule-header">
       <div class="cal-schedule-title-wrap">
-        <h2 class="cal-schedule-title">Time Blocks</h2>
+        <h2 class="cal-schedule-title">Schedule</h2>
         ${
           totalMinutes > 0
-            ? `<span class="cal-schedule-total" title="${dayBlocks.length} block${dayBlocks.length === 1 ? '' : 's'} scheduled">${escapeHtml(formatDurationLabel(totalMinutes))}</span>`
+            ? `<span class="cal-schedule-total" title="${timelineEntries.length} item${timelineEntries.length === 1 ? '' : 's'} scheduled">${escapeHtml(formatDurationLabel(totalMinutes))}</span>`
             : ''
         }
       </div>
-      <button type="button" class="cal-day-add-task-trigger" id="cal-day-add-block-btn">+ Add block</button>
+      <div class="cal-schedule-header-actions">
+        ${
+          ctx.gcalConnected
+            ? '<button type="button" class="cal-day-add-task-trigger" id="cal-day-add-gcal-btn">+ Event</button>'
+            : ''
+        }
+        <button type="button" class="cal-day-add-task-trigger" id="cal-day-add-block-btn">+ Block</button>
+      </div>
     </div>
 
     <form class="cal-day-add-block-form" id="cal-day-add-block-form" hidden>
@@ -1507,7 +1729,7 @@ export function buildCalendarDayScheduleHtml(
     </form>
 
     ${
-      dayBlocks.length === 0
+      timelineEntries.length === 0
         ? '<p class="cal-schedule-hint">Write <code>08:00-09:00: Commute</code> in your daily note, or click any hour slot below.</p>'
         : ''
     }
