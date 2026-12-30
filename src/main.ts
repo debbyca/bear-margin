@@ -126,6 +126,7 @@ import {
   applyNoteWidth,
   applyParagraphSpacing,
   applyTheme,
+  syncThemeColorMeta,
   DEFAULT_FONT_SIZE,
   DEFAULT_LINE_HEIGHT,
   DEFAULT_NOTE_WIDTH,
@@ -7334,6 +7335,64 @@ function getNewNoteShortcutLabel(): string {
   return isApplePlatform() ? '⌘N' : 'Ctrl+N';
 }
 
+function canToggleBrowserFullscreen(): boolean {
+  return !isTauri() && Boolean(document.fullscreenEnabled);
+}
+
+function isBrowserFullscreen(): boolean {
+  return Boolean(document.fullscreenElement);
+}
+
+function renderFullscreenIconSvg(active: boolean): string {
+  return active
+    ? `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v3a2 2 0 0 1-2 2H3"/><path d="M21 8h-3a2 2 0 0 1-2-2V3"/><path d="M3 16h3a2 2 0 0 1 2 2v3"/><path d="M16 21v-3a2 2 0 0 1 2-2h3"/></svg>`
+    : `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>`;
+}
+
+function renderBrowserFullscreenButton(id: string): string {
+  if (!canToggleBrowserFullscreen()) return '';
+  const active = isBrowserFullscreen();
+  const label = active ? 'Exit fullscreen' : 'Enter fullscreen';
+  return `<button
+    type="button"
+    id="${id}"
+    class="icon-btn ${active ? 'active' : ''}"
+    data-fullscreen-toggle="true"
+    title="${label}"
+    aria-label="${label}"
+    aria-pressed="${active}"
+  >${renderFullscreenIconSvg(active)}</button>`;
+}
+
+function syncFullscreenButtons(): void {
+  const active = isBrowserFullscreen();
+  const label = active ? 'Exit fullscreen' : 'Enter fullscreen';
+  document.querySelectorAll<HTMLButtonElement>('[data-fullscreen-toggle="true"]').forEach((btn) => {
+    btn.classList.toggle('active', active);
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+    btn.setAttribute('aria-pressed', String(active));
+    btn.innerHTML = renderFullscreenIconSvg(active);
+  });
+}
+
+async function toggleBrowserFullscreen(): Promise<void> {
+  if (!canToggleBrowserFullscreen()) return;
+  try {
+    if (document.fullscreenElement) {
+      await document.exitFullscreen();
+    } else {
+      await document.documentElement.requestFullscreen({ navigationUI: 'hide' });
+    }
+  } catch {
+    // Ignore browser rejection (e.g. unsupported navigationUI or blocked gesture)
+  } finally {
+    syncFullscreenButtons();
+  }
+}
+
+document.addEventListener('fullscreenchange', syncFullscreenButtons);
+
 function buildEditorPaneHtml(activeNote: Note | null): string {
   if (!activeNote) {
     const hasNotes = state.notes.length > 0;
@@ -7363,6 +7422,7 @@ function buildEditorPaneHtml(activeNote: Note | null): string {
             >
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
             </button>
+            ${renderBrowserFullscreenButton('editor-fullscreen-btn')}
           </span>
         </div>
         <div class="editor-toolbar-right">
@@ -7430,6 +7490,7 @@ function buildEditorPaneHtml(activeNote: Note | null): string {
           >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
           </button>
+          ${renderBrowserFullscreenButton('editor-fullscreen-btn')}
         </span>
         <span class="nav-history-group" role="group" aria-label="Note history">
           <button
@@ -7579,6 +7640,9 @@ function wireEditorPane(activeNote: Note | null): void {
     if (ws) ws.dataset.mobilePane = 'list';
   });
   document.getElementById('toggle-focus-btn')?.addEventListener('click', toggleFocusMode);
+  document.getElementById('editor-fullscreen-btn')?.addEventListener('click', () => {
+    void toggleBrowserFullscreen();
+  });
   document.getElementById('toggle-sidebar-btn')?.addEventListener('click', toggleSidebarPane);
   document.getElementById('toggle-ai-btn')?.addEventListener('click', () => {
     toggleAiPane();
@@ -8836,6 +8900,7 @@ function renderWorkspace(): void {
             </button>`
                 : ''
             }
+            ${renderBrowserFullscreenButton('sidebar-fullscreen-btn')}
             <button type="button" id="open-settings-btn" class="icon-btn" title="Settings" aria-label="Open settings">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
             </button>
@@ -8952,6 +9017,9 @@ function renderWorkspace(): void {
   wireSidebarPaneResizer();
   wireListPaneResizer();
   document.getElementById('open-settings-btn')?.addEventListener('click', openSettingsDialog);
+  document.getElementById('sidebar-fullscreen-btn')?.addEventListener('click', () => {
+    void toggleBrowserFullscreen();
+  });
   document.getElementById('sidebar-ai-btn')?.addEventListener('click', () => {
     toggleAiPane();
   });
@@ -9468,6 +9536,8 @@ async function init(): Promise<void> {
   applyNoteWidth(getStoredNoteWidth());
   applyFont(getStoredFont());
   setNativeWindowTheme(getStoredTheme());
+  syncThemeColorMeta();
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', syncThemeColorMeta);
   setupDialogClosedByFallback();
   wireDialogs();
 

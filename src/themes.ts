@@ -62,6 +62,23 @@ export function getStoredTheme(): ThemeId {
   return 'system';
 }
 
+export function syncThemeColorMeta(): void {
+  const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+  if (!meta) return;
+  const resolved = document.body ? getComputedStyle(document.body).backgroundColor : '';
+  if (resolved && resolved !== 'rgba(0, 0, 0, 0)' && resolved !== 'transparent') {
+    meta.content = resolved;
+    return;
+  }
+  const current = getStoredTheme();
+  const def = THEMES.find((t) => t.id === current) ?? THEMES[0];
+  if (def.id === 'system') {
+    meta.content = window.matchMedia('(prefers-color-scheme: dark)').matches ? '#191a1d' : '#ffffff';
+  } else {
+    meta.content = def.swatches[0];
+  }
+}
+
 export function applyTheme(themeId: ThemeId): void {
   const def = THEMES.find((t) => t.id === themeId) ?? THEMES[0];
   const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
@@ -85,6 +102,8 @@ export function applyTheme(themeId: ThemeId): void {
       // ignore
     }
   }
+
+  syncThemeColorMeta();
 }
 
 export function isActiveThemeDark(): boolean {
