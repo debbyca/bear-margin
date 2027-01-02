@@ -1,8 +1,8 @@
 cask "antler" do
   arch arm: "aarch64"
 
-  version "1.7.0"
-  sha256 "c1520742ed9794dee5486375b64db21512bfccff9a1de8e20bc12be003574133"
+  version "1.7.1"
+  sha256 "604d94afb020f644d59841741ab3588c941452ef80defb0edb06b4e98854fc6c"
 
   url "https://github.com/debbyca/bear-margin/releases/download/mac-#{version}/Antler_#{version}_#{arch}.dmg"
   name "Antler"

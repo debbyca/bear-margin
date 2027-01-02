@@ -93,6 +93,21 @@ pub fn run() {
       #[cfg(not(target_os = "windows"))]
       if let Ok(menu) = Menu::default(app.handle()) {
         if let Ok(items) = menu.items() {
+          #[cfg(target_os = "macos")]
+          if let Some(MenuItemKind::Submenu(app_submenu)) = items.first() {
+            let settings_item = MenuItemBuilder::with_id("open-settings", "Settings…")
+              .accelerator("CmdOrCtrl+,")
+              .build(app.handle())?;
+            let settings_sep = PredefinedMenuItem::separator(app.handle())?;
+            let item_count = app_submenu.items().map(|v| v.len()).unwrap_or(0);
+            if item_count >= 2 {
+              let _ = app_submenu.insert(&settings_item, 2);
+              let _ = app_submenu.insert(&settings_sep, 3);
+            } else {
+              let _ = app_submenu.append_items(&[&settings_item, &settings_sep]);
+            }
+          }
+
           for item in items {
             if let MenuItemKind::Submenu(edit_submenu) = item {
               if edit_submenu.text().map(|t| t == "Edit").unwrap_or(false) {
@@ -135,6 +150,15 @@ pub fn run() {
                   .accelerator("CmdOrCtrl+Shift+G")
                   .build(app.handle())?;
                 let _ = edit_submenu.append_items(&[&sep, &find_item, &find_next, &find_prev]);
+
+                #[cfg(not(target_os = "macos"))]
+                {
+                  let settings_sep = PredefinedMenuItem::separator(app.handle())?;
+                  let settings_item = MenuItemBuilder::with_id("open-settings", "Settings…")
+                    .accelerator("CmdOrCtrl+,")
+                    .build(app.handle())?;
+                  let _ = edit_submenu.append_items(&[&settings_sep, &settings_item]);
+                }
                 break;
               }
             }
@@ -154,7 +178,7 @@ pub fn run() {
             let _ = handle.emit("paste-plain-text", text);
           }
         });
-      } else if id == "in-note-find" || id == "in-note-find-next" || id == "in-note-find-prev" {
+      } else if id == "in-note-find" || id == "in-note-find-next" || id == "in-note-find-prev" || id == "open-settings" {
         let _ = app_handle.emit(id, ());
       }
     })

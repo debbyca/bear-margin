@@ -1,6 +1,6 @@
 [package]
 name = "dropbox-bear"
-version = "1.7.0"
+version = "1.7.1"
 description = "Antler - Connect and organize your thoughts, projects, and tasks"
 authors = ["you"]
 license = ""

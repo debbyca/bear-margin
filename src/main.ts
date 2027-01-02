@@ -9290,6 +9290,12 @@ window.addEventListener(
     } else if (mod && lowerKey === 'n') {
       e.preventDefault();
       openNewNoteDialog();
+    } else if (mod && !e.shiftKey && !e.altKey && e.key === ',') {
+      e.preventDefault();
+      const settingsDialog = document.getElementById('settings-dialog') as HTMLDialogElement | null;
+      if (settingsDialog && !settingsDialog.open) {
+        openSettingsDialog();
+      }
     } else if (mod && (e.key === '=' || e.key === '+')) {
       e.preventDefault();
       syncFontSizeControls(applyFontSize(getStoredFontSize() + 1));
@@ -9392,6 +9398,13 @@ if (isTauri()) {
   void listen('in-note-find-prev', () => {
     if (inNoteFind.open) inNoteFind.step(-1);
     else triggerInNoteFind();
+  });
+  void listen('open-settings', () => {
+    if (state.mode === 'auth') return;
+    const settingsDialog = document.getElementById('settings-dialog') as HTMLDialogElement | null;
+    if (settingsDialog && !settingsDialog.open) {
+      openSettingsDialog();
+    }
   });
 }
 
